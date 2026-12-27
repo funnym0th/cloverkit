@@ -1,0 +1,166 @@
+cmake_minimum_required(VERSION 3.21)
+project(cloverkit VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTOUIC ON)
+set(CMAKE_AUTORCC ON)
+
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network Test)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(LIBUSB REQUIRED IMPORTED_TARGET libusb-1.0)
+pkg_check_modules(LIBSSH REQUIRED IMPORTED_TARGET libssh)
+find_package(ZLIB REQUIRED)
+
+# Core library (non-GUI, testable without display server)
+add_library(hakchi_core STATIC
+    src/core/ConsoleTypes.h
+    src/core/ConsoleTypes.cpp
+    src/core/NandInfo.h
+    src/core/NandInfo.cpp
+    src/core/HakchiAssets.h
+    src/core/HakchiAssets.cpp
+    src/core/HakchiManager.h
+    src/core/HakchiManager.cpp
+    src/core/TaskRunner.h
+    src/core/TaskRunner.cpp
+    src/games/DesktopFile.h
+    src/games/DesktopFile.cpp
+    src/games/CartDatabase.h
+    src/games/CartDatabase.cpp
+    src/games/CoreRegistry.h
+    src/games/CoreRegistry.cpp
+    src/games/FolderStructure.h
+    src/games/FolderStructure.cpp
+    src/games/GameGenie.h
+    src/games/GameGenie.cpp
+    src/games/RomPatcher.h
+    src/games/RomPatcher.cpp
+    src/games/SfromHeader.h
+    src/games/SfromHeader.cpp
+    src/games/TarBuilder.h
+    src/games/TarBuilder.cpp
+    src/games/GameLibrary.h
+    src/games/GameLibrary.cpp
+    src/tasks/BackupTasks.h
+    src/tasks/BackupTasks.cpp
+    src/tasks/ConsoleToolsTasks.h
+    src/tasks/ConsoleToolsTasks.cpp
+    src/tasks/ControllerBridge.h
+    src/tasks/ControllerBridge.cpp
+    src/tasks/KernelTasks.h
+    src/tasks/KernelTasks.cpp
+    src/tasks/ModTasks.h
+    src/tasks/ModTasks.cpp
+    src/tasks/SaveTasks.h
+    src/tasks/SaveTasks.cpp
+    src/tasks/SyncTasks.h
+    src/tasks/SyncTasks.cpp
+    src/fel/FelProtocol.h
+    src/fel/FelDevice.h
+    src/fel/FelDevice.cpp
+    src/shell/ISystemShell.h
+    src/shell/MdnsDiscovery.h
+    src/shell/MdnsDiscovery.cpp
+    src/shell/SshShell.h
+    src/shell/SshShell.cpp
+)
+
+target_include_directories(hakchi_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_link_libraries(hakchi_core PUBLIC
+    Qt6::Core
+    Qt6::Gui
+    Qt6::Network
+    PkgConfig::LIBUSB
+    PkgConfig::LIBSSH
+    ZLIB::ZLIB
+)
+
+# Native Linux Qt6 GUI application
+add_executable(cloverkit
+    src/main.cpp
+    src/ui/MainWindow.h
+    src/ui/MainWindow.cpp
+    src/ui/AboutDialog.h
+    src/ui/AboutDialog.cpp
+    src/ui/GamesPage.h
+    src/ui/GamesPage.cpp
+    src/ui/ControllerBridgeDialog.h
+    src/ui/ControllerBridgeDialog.cpp
+    src/ui/CoverSearchDialog.h
+    src/ui/CoverSearchDialog.cpp
+    src/ui/FolderManagerDialog.h
+    src/ui/FolderManagerDialog.cpp
+    src/ui/GameGenieDialog.h
+    src/ui/GameGenieDialog.cpp
+    src/ui/ModHubDialog.h
+    src/ui/ModHubDialog.cpp
+    src/ui/SaveStateDialog.h
+    src/ui/SaveStateDialog.cpp
+    src/ui/ScreenshotDialog.h
+    src/ui/ScreenshotDialog.cpp
+    src/ui/SfromEditorDialog.h
+    src/ui/SfromEditorDialog.cpp
+    src/ui/SettingsDialog.h
+    src/ui/SettingsDialog.cpp
+    src/ui/UsbDriveDialog.h
+    src/ui/UsbDriveDialog.cpp
+    src/ui/LinuxSetupDialog.h
+    src/ui/LinuxSetupDialog.cpp
+    src/ui/WaitingConsoleDialog.h
+    src/ui/WaitingConsoleDialog.cpp
+    src/resources.qrc
+)
+
+target_link_libraries(cloverkit PRIVATE
+    hakchi_core
+    Qt6::Widgets
+    Qt6::Gui
+)
+
+# Unit tests
+enable_testing()
+
+add_executable(test_fel_protocol
+    tests/test_fel_protocol.cpp
+)
+target_link_libraries(test_fel_protocol PRIVATE hakchi_core Qt6::Test)
+add_test(NAME test_fel_protocol COMMAND test_fel_protocol)
+
+add_executable(test_core_parsers
+    tests/test_core_parsers.cpp
+)
+target_link_libraries(test_core_parsers PRIVATE hakchi_core Qt6::Test)
+add_test(NAME test_core_parsers COMMAND test_core_parsers)
+
+add_executable(test_games_sync
+    tests/test_games_sync.cpp
+)
+target_link_libraries(test_games_sync PRIVATE hakchi_core Qt6::Test)
+add_test(NAME test_games_sync COMMAND test_games_sync)
+
+# Linux Desktop Integration (cmake --install build --prefix /usr/local)
+include(GNUInstallDirs)
+install(TARGETS cloverkit RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES data/cloverkit.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(FILES data/icons/cloverkit.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+install(FILES udev/99-hakchi.rules DESTINATION ${CMAKE_INSTALL_DATADIR}/cloverkit/udev)
+install(FILES
+    data/fes1.bin
+    data/splash.gz
+    data/snescarts.xml
+    data/nescarts.xml
+    data/GameGenieDB.xml
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/cloverkit/data)
+install(DIRECTORY data/desktop_entries DESTINATION ${CMAKE_INSTALL_DATADIR}/cloverkit/data)
+install(DIRECTORY data/folder_images DESTINATION ${CMAKE_INSTALL_DATADIR}/cloverkit/data)
+install(DIRECTORY data/patches DESTINATION ${CMAKE_INSTALL_DATADIR}/cloverkit/data)
+install(DIRECTORY data/mods DESTINATION ${CMAKE_INSTALL_DATADIR}/cloverkit/data)
+install(DIRECTORY data/tools DESTINATION ${CMAKE_INSTALL_DATADIR}/cloverkit/data)
+install(FILES LICENSE NOTICE.md DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/cloverkit)

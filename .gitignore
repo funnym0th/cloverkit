@@ -1,0 +1,10 @@
+build/
+cmake-build-*/
+.cache/
+*.user
+*.autosave
+.vscode/
+.idea/
+data/hakchi*.hmod
+data/detached-fallback
+data/*.meta

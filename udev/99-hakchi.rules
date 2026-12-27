@@ -1,0 +1,12 @@
+# CloverKit - USB access rules for NES/SNES Classic Mini (Allwinner R16)
+# Install with:
+#   sudo cp 99-hakchi.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+
+# Allwinner FEL mode & Legacy Clovershell (VID 1f3a, PID efe8)
+SUBSYSTEM=="usb", ATTR{idVendor}=="1f3a", ATTR{idProduct}=="efe8", MODE="0666", TAG+="uaccess"
+
+# Hakchi USB RNDIS Gadget (Composite / Ethernet gadget & Samsung tethering VID:PID)
+SUBSYSTEM=="usb", ATTR{idVendor}=="1f3a", ATTR{idProduct}=="1010", MODE="0666", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0525", ATTR{idProduct}=="a4a2", MODE="0666", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="04e8", ATTR{idProduct}=="6863", MODE="0666", TAG+="uaccess"

@@ -1,0 +1,1704 @@
+#include "core/HakchiAssets.h"
+#include "games/CartDatabase.h"
+#include "games/CoreRegistry.h"
+#include "games/DesktopFile.h"
+#include "games/FolderStructure.h"
+#include "games/GameGenie.h"
+#include "games/GameLibrary.h"
+#include "games/RomPatcher.h"
+#include "games/SfromHeader.h"
+#include "games/TarBuilder.h"
+#include "tasks/ConsoleToolsTasks.h"
+#include "tasks/SaveTasks.h"
+#include "tasks/SyncTasks.h"
+
+#include <QThread>
+#include <QtTest/QtTest>
+#include <zlib.h>
+
+using namespace hakchi::games;
+using namespace hakchi::tasks;
+using namespace hakchi::core;
+
+class TestGamesSync : public QObject {
+    Q_OBJECT
+
+private slots:
+    void testClvCodeAndCrc32() {
+        const QByteArray sample("123456789");
+        QCOMPARE(DesktopFile::computeCrc32(sample), 0xCBF43926u);
+
+        QString code = DesktopFile::generateClvCode(0xCBF43926u, 'U');
+        QVERIFY(code.startsWith(QStringLiteral("CLV-U-")));
+        QCOMPARE(code.size(), 11);
+    }
+
+    void testDesktopFileRoundTrip() {
+        DesktopFile df;
+        df.code = QStringLiteral("CLV-U-ABCDE");
+        df.name = QStringLiteral("Super Metroid");
+        df.sortName = QStringLiteral("super metroid");
+        df.exec = QStringLiteral("/bin/clover-canoe-shvc-wr -rom /var/games/CLV-U-ABCDE/CLV-U-ABCDE.sfrom");
+        df.profilePath = QStringLiteral("/var/saves");
+        df.iconPath = QStringLiteral("/var/games");
+        df.iconFilename = QStringLiteral("CLV-U-ABCDE.png");
+        df.players = 1;
+        df.simultaneous = false;
+        df.releaseDate = QStringLiteral("1994-03-19");
+        df.publisher = QStringLiteral("Nintendo");
+        df.saveCount = 3;
+
+        QString text = df.serialize(true, false);
+        DesktopFile parsed = DesktopFile::parse(text);
+        QCOMPARE(parsed.code, df.code);
+        QCOMPARE(parsed.name, df.name);
+        QCOMPARE(parsed.exec, df.exec);
+        QCOMPARE(parsed.profilePath, df.profilePath);
+        QCOMPARE(parsed.iconPath, df.iconPath);
+        QCOMPARE(parsed.iconFilename, df.iconFilename);
+        QCOMPARE(parsed.players, df.players);
+        QCOMPARE(parsed.releaseDate, df.releaseDate);
+        QCOMPARE(parsed.publisher, QStringLiteral("NINTENDO"));
+        QCOMPARE(parsed.saveCount, static_cast<uint8_t>(3));
+    }
+
+    void testSfromConversion() {
+        QByteArray fakeRom(65536, '\x00');
+        // Put valid LoROM checksum pair at 0x7FC0 + 28..31
+        fakeRom[0x7FC0 + 24] = 0x03; // SRAM present -> saveCount = 3
+        fakeRom[0x7FC0 + 28] = static_cast<char>(0xAA);
+        fakeRom[0x7FC0 + 29] = static_cast<char>(0x55);
+        fakeRom[0x7FC0 + 30] = static_cast<char>(0x55);
+        fakeRom[0x7FC0 + 31] = static_cast<char>(0xAA);
+
+        uint8_t saveCount = 0;
+        QByteArray sfrom = GameLibrary::convertSnesRomToSfrom(fakeRom, &saveCount);
+        QCOMPARE(saveCount, static_cast<uint8_t>(3));
+        QCOMPARE(sfrom.size(), fakeRom.size() + 96);
+        QCOMPARE(sfrom.mid(0x24, 8), QByteArray("WUP-XXXX"));
+    }
+
+    void testTarBuilderRoundTrip() {
+        TarBuilder tb;
+        QByteArray payload("hello hakchi tar");
+        tb.addFile(QStringLiteral("./000/CLV-U-ABCDE/test.txt"), payload, 1700000000);
+        QByteArray tarBytes = tb.finish();
+
+        std::vector<uint8_t> vec(tarBytes.begin(), tarBytes.end());
+        auto extracted = HakchiAssets::extractFromTar(vec, QStringLiteral("000/CLV-U-ABCDE/test.txt"));
+        QCOMPARE(QByteArray(reinterpret_cast<const char*>(extracted.data()), static_cast<qsizetype>(extracted.size())),
+                 payload);
+    }
+
+    void testRemoteStatParsingAndDiffTolerance() {
+        const QString statOut = QStringLiteral(
+            "./000/CLV-U-ABCDE/CLV-U-ABCDE.desktop 412 2020-04-03 11:12:31.000000000 +0000\n"
+            "./000/CLV-U-ABCDE/CLV-U-ABCDE.sfrom 1048672 2020-04-03 11:12:35\n");
+        auto files = SyncTasks::parseRemoteStatOutput(statOut);
+        QCOMPARE(files.size(), 2);
+        QCOMPARE(files[0].relativePath, QStringLiteral("./000/CLV-U-ABCDE/CLV-U-ABCDE.desktop"));
+        QCOMPARE(files[0].fileSize, 412LL);
+
+        SyncFileInfo localCopy = files[0];
+        localCopy.mtimeUnixSec += 2; // Within 3-second FAT32 tolerance
+        QVERIFY(localCopy.matches(files[0]));
+
+        localCopy.mtimeUnixSec += 5; // Outside 3-second tolerance
+        QVERIFY(!localCopy.matches(files[0]));
+    }
+
+    void testOriginalGamesLoad() {
+        QTemporaryDir tmpLib;
+        GameLibrary lib(tmpLib.path());
+        lib.setConsoleType(ConsoleType::SNES_USA);
+        lib.reload();
+        // SNES Classic USA has 21 built-in original games in desktop_entries/snes-usa
+        QCOMPARE(lib.games().size(), 21);
+        QVERIFY(lib.games().first().isOriginal);
+        QVERIFY(lib.games().first().code.startsWith(QStringLiteral("CLV-P-")));
+
+        // Disabling original games (used by USB Drive Manager) shows 0 stock games
+        lib.setIncludeOriginalGames(false);
+        QCOMPARE(lib.games().size(), 0);
+    }
+
+    void testCartDatabaseLookup() {
+        auto& db = CartDatabase::instance();
+        db.ensureLoaded();
+        QVERIFY(db.snesCount() > 100);
+        QVERIFY(db.nesCount() > 100);
+
+        // 2020 Super Baseball (CRC 0d77933e from snescarts.xml)
+        auto snes = db.lookupSnes(0x0d77933eu);
+        QVERIFY(snes.has_value());
+        QCOMPARE(snes->name, QStringLiteral("2020 Super Baseball"));
+        QCOMPARE(snes->publisher, QStringLiteral("SNK"));
+    }
+
+    void testFolderSplittingLayout() {
+        QTemporaryDir tmpLib;
+        GameLibrary lib(tmpLib.path());
+        lib.setConsoleType(ConsoleType::SNES_USA);
+        lib.reload(); // 21 built-in games
+
+        SyncOptions opts;
+        opts.maxGamesPerFolder = 10; // Forces 3 pages (10 + 10 + 1)
+        auto syncSet = SyncTasks::buildLocalSyncSet(lib, opts);
+
+        // Expect 3 root page entries (000/CLV-S-00001..3) + 3 back entries (001..003/CLV-S-00000) = 6 folder desktop files
+        QCOMPARE(syncSet.size(), 6);
+        QVERIFY(syncSet[0].relativePath.contains(QStringLiteral("./000/CLV-S-00001/")));
+        QVERIFY(syncSet[0].inlineData.contains("Exec=/bin/chmenu 001"));
+        QVERIFY(syncSet[1].relativePath.contains(QStringLiteral("./001/CLV-S-00000/")));
+        QVERIFY(syncSet[1].inlineData.contains("Exec=/bin/chmenu 000"));
+    }
+
+    void testCoreRegistryAndExecRewrite() {
+        auto gba = CoreRegistry::defaultCoreForExtension(QStringLiteral("gba"));
+        QVERIFY(gba.has_value());
+        QCOMPARE(gba->id, QStringLiteral("mgba"));
+        QCOMPARE(gba->clvPrefix, 'A');
+
+        const QString canoeExec =
+            QStringLiteral("/bin/clover-canoe-shvc-wr -rom /var/games/CLV-U-ABCDE/CLV-U-ABCDE.sfrom --volume 100");
+        auto matched = CoreRegistry::matchCoreFromExec(canoeExec);
+        QVERIFY(matched.has_value());
+        QCOMPARE(matched->id, QStringLiteral("canoe"));
+
+        auto snes9x = CoreRegistry::coresForExtension(QStringLiteral("sfc"))[1];
+        QString rewritten = CoreRegistry::applyCoreToExec(canoeExec, snes9x);
+        QCOMPARE(rewritten, QStringLiteral("/bin/snes9x2010 /var/games/CLV-U-ABCDE/CLV-U-ABCDE.sfrom"));
+    }
+
+    void testSaveTasksParsingAndValidation() {
+        QVERIFY(SaveTasks::isValidGameCode(QStringLiteral("CLV-P-SAAAE")));
+        QVERIFY(SaveTasks::isValidGameCode(QStringLiteral("CLV-U-MOCK_1")));
+        QVERIFY(!SaveTasks::isValidGameCode(QStringLiteral("../etc/passwd")));
+        QVERIFY(!SaveTasks::isValidGameCode(QStringLiteral("CLV-P-SAAAE; rm -rf /")));
+
+        QCOMPARE(SaveTasks::sanitizeFileName(QStringLiteral("Super Mario: World?")),
+                 QStringLiteral("Super Mario World"));
+        QCOMPARE(SaveTasks::sanitizeFileName(QStringLiteral("///")),
+                 QStringLiteral("save"));
+
+        const QString raw =
+            "CLV-U-MOCKA 48 F-S-1 Chrono Trigger\n"
+            "CLV-P-SAAAE 16 F-S UNKNOWN\n"
+            "CLV-U-ORPHAN 128 F-2-4 UNKNOWN\n";
+        QMap<QString, QString> names;
+        names.insert(QStringLiteral("CLV-P-SAAAE"), QStringLiteral("Super Mario World"));
+
+        const auto parsed = SaveTasks::parseSaveListOutput(raw, names);
+        QCOMPARE(parsed.size(), 3);
+        // Sorted alphabetically by resolved name: Chrono Trigger, Super Mario World, Unknown Game
+        QCOMPARE(parsed[0].code, QStringLiteral("CLV-U-MOCKA"));
+        QCOMPARE(parsed[0].name, QStringLiteral("Chrono Trigger"));
+        QCOMPARE(parsed[0].sizeKb, 48);
+        QCOMPARE(parsed[0].flags, QStringLiteral("S 1"));
+
+        QCOMPARE(parsed[1].code, QStringLiteral("CLV-P-SAAAE"));
+        QCOMPARE(parsed[1].name, QStringLiteral("Super Mario World"));
+        QCOMPARE(parsed[1].sizeKb, 16);
+        QCOMPARE(parsed[1].flags, QStringLiteral("S"));
+
+        QCOMPARE(parsed[2].code, QStringLiteral("CLV-U-ORPHAN"));
+        QCOMPARE(parsed[2].name, QStringLiteral("Unknown Game"));
+        QCOMPARE(parsed[2].sizeKb, 128);
+        QCOMPARE(parsed[2].flags, QStringLiteral("2 4"));
+    }
+
+    void testCustomFolderStructureAndSync() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        FolderStructure fs;
+        fs.enabled = true;
+        FolderNode rpgs{QStringLiteral("RPGs"), {}, {QStringLiteral("CLV-U-AAAA1")}, {}};
+        FolderNode nested{QStringLiteral("Action RPGs"), {}, {}, {}};
+        rpgs.subfolders.push_back(nested);
+        fs.root.subfolders.push_back(rpgs);
+
+        const QString jsonPath = tmp.filePath(QStringLiteral("folders_snes-usa.json"));
+        QVERIFY(fs.save(jsonPath));
+
+        FolderStructure loaded;
+        QVERIFY(loaded.load(jsonPath));
+        QVERIFY(loaded.enabled);
+        QCOMPARE(loaded.root.subfolders.size(), 1);
+        QCOMPARE(loaded.root.subfolders[0].name, QStringLiteral("RPGs"));
+        QCOMPARE(loaded.root.subfolders[0].subfolders.size(), 1);
+        QCOMPARE(loaded.root.subfolders[0].subfolders[0].name, QStringLiteral("Action RPGs"));
+
+        // Verify SyncTasks::buildLocalSyncSet generates chmenu entries for custom folders
+        GameLibrary lib(tmp.filePath(QStringLiteral("lib")));
+        lib.setConsoleType(ConsoleType::SNES_USA);
+        lib.reload();
+
+        SyncOptions opts;
+        opts.customFolders = loaded;
+        const auto syncSet = SyncTasks::buildLocalSyncSet(lib, opts);
+
+        // Expect: 000/CLV-S-00001 (RPGs -> 001), 001/CLV-S-00000 (Back -> 000),
+        //         001/CLV-S-00002 (Action RPGs -> 002), 002/CLV-S-00000 (Back -> 001)
+        QCOMPARE(syncSet.size(), 4);
+        QVERIFY(syncSet[0].relativePath.contains(QStringLiteral("./000/CLV-S-00001/")));
+        QVERIFY(syncSet[0].inlineData.contains("Exec=/bin/chmenu 001"));
+        QVERIFY(syncSet[0].inlineData.contains("Name=RPGs"));
+        QVERIFY(syncSet[1].relativePath.contains(QStringLiteral("./001/CLV-S-00000/")));
+        QVERIFY(syncSet[1].inlineData.contains("Exec=/bin/chmenu 000"));
+        QVERIFY(syncSet[2].relativePath.contains(QStringLiteral("./001/CLV-S-00002/")));
+        QVERIFY(syncSet[2].inlineData.contains("Exec=/bin/chmenu 002"));
+        QVERIFY(syncSet[3].relativePath.contains(QStringLiteral("./002/CLV-S-00000/")));
+        QVERIFY(syncSet[3].inlineData.contains("Exec=/bin/chmenu 001"));
+    }
+
+    void testFramebufferDecodeAndBootSplash() {
+        // 2x2 BGRX pixel buffer: pixel (0,0) = (B=10, G=20, R=30, X=255)
+        QByteArray raw(2 * 2 * 4, '\x00');
+        raw[0] = 10; raw[1] = 20; raw[2] = 30; raw[3] = static_cast<char>(0xFF);
+        QImage img = ConsoleToolsTasks::decodeFramebuffer(raw, 2, 2);
+        QVERIFY(!img.isNull());
+        QCOMPARE(img.width(), 2);
+        QCOMPARE(img.height(), 2);
+        QCOMPARE(img.pixelColor(0, 0), QColor(30, 20, 10));
+
+        // Boot splash always encodes to 1280x720 PNG
+        QByteArray png = ConsoleToolsTasks::encodeBootSplashPng(img);
+        QVERIFY(!png.isEmpty());
+        QImage decoded;
+        QVERIFY(decoded.loadFromData(png, "PNG"));
+        QCOMPARE(decoded.width(), 1280);
+        QCOMPARE(decoded.height(), 720);
+    }
+
+    void testSfromHeaderReadWrite() {
+        QByteArray rawSnes(65536, '\x00');
+        QByteArray sfrom = GameLibrary::convertSnesRomToSfrom(rawSnes);
+
+        QString err;
+        auto hdr = SfromHeader::readFromBytes(sfrom, &err);
+        QVERIFY2(hdr.has_value(), qPrintable(err));
+        QCOMPARE(hdr->fps, static_cast<uint8_t>(60));
+        QCOMPARE(hdr->volume, static_cast<uint8_t>(0x5A));
+
+        hdr->presetId = 0x10BD;
+        hdr->chip = 0x0C;
+        hdr->volume = 110;
+        hdr->fps = 50;
+        QVERIFY2(SfromHeader::writeToBytes(sfrom, *hdr, &err), qPrintable(err));
+
+        auto hdr2 = SfromHeader::readFromBytes(sfrom, &err);
+        QVERIFY(hdr2.has_value());
+        QCOMPARE(hdr2->presetId, static_cast<uint16_t>(0x10BD));
+        QCOMPARE(hdr2->chip, static_cast<uint8_t>(0x0C));
+        QCOMPARE(hdr2->volume, static_cast<uint8_t>(110));
+        QCOMPARE(hdr2->fps, static_cast<uint8_t>(50));
+    }
+
+    void testIpsAndBpsPatcher() {
+        // 1. IPS test (standard write + RLE write)
+        QByteArray src("ABCDEFGHIJ");
+        QByteArray ips;
+        ips.append("PATCH");
+        // Write "XY" at offset 2
+        ips.append("\x00\x00\x02", 3);
+        ips.append("\x00\x02", 2);
+        ips.append("XY");
+        // RLE fill 3 bytes of 'Z' at offset 6
+        ips.append("\x00\x00\x06", 3);
+        ips.append("\x00\x00", 2);
+        ips.append("\x00\x03", 2);
+        ips.append('Z');
+        ips.append("EOF");
+
+        QByteArray outIps;
+        QString err;
+        QVERIFY2(RomPatcher::applyPatchBytes(src, ips, outIps, &err), qPrintable(err));
+        QCOMPARE(outIps, QByteArray("ABXYEFZZZJ"));
+
+        // 2. BPS test (SourceRead 2 bytes + TargetRead 2 bytes "!!" + SourceRead 2 bytes)
+        QByteArray bpsSrc("ABCDEF");
+        QByteArray bpsExpected("AB!!EF");
+        QByteArray bps;
+        bps.append("BPS1");
+        auto encVar = [&](uint64_t v) {
+            while (true) {
+                uint8_t x = static_cast<uint8_t>(v & 0x7Fu);
+                v >>= 7;
+                if (v == 0) {
+                    bps.append(static_cast<char>(0x80u | x));
+                    break;
+                }
+                bps.append(static_cast<char>(x));
+                v--;
+            }
+        };
+        encVar(6); // sourceSize
+        encVar(6); // targetSize
+        encVar(0); // metadataSize
+        encVar(((2 - 1) << 2) | 0); // SourceRead 2
+        encVar(((2 - 1) << 2) | 1); // TargetRead 2
+        bps.append("!!");
+        encVar(((2 - 1) << 2) | 0); // SourceRead 2
+
+        auto appendLe32 = [&](uint32_t v) {
+            char b[4] = {
+                static_cast<char>(v & 0xFFu),
+                static_cast<char>((v >> 8) & 0xFFu),
+                static_cast<char>((v >> 16) & 0xFFu),
+                static_cast<char>((v >> 24) & 0xFFu),
+            };
+            bps.append(b, 4);
+        };
+        uint32_t srcCrc = static_cast<uint32_t>(::crc32(0, reinterpret_cast<const Bytef*>(bpsSrc.constData()), bpsSrc.size()));
+        uint32_t tgtCrc = static_cast<uint32_t>(::crc32(0, reinterpret_cast<const Bytef*>(bpsExpected.constData()), bpsExpected.size()));
+        appendLe32(srcCrc);
+        appendLe32(tgtCrc);
+        uint32_t patchCrc = static_cast<uint32_t>(::crc32(0, reinterpret_cast<const Bytef*>(bps.constData()), bps.size()));
+        appendLe32(patchCrc);
+
+        QByteArray outBps;
+        QVERIFY2(RomPatcher::applyPatchBytes(bpsSrc, bps, outBps, &err), qPrintable(err));
+        QCOMPARE(outBps, bpsExpected);
+    }
+
+    void testCustomAppAndRomCompression() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        GameLibrary lib(tmp.filePath(QStringLiteral("lib")));
+        lib.setConsoleType(ConsoleType::SNES_USA);
+        lib.reload();
+
+        // 1. Custom app creation
+        auto app = lib.createCustomApp(QStringLiteral("RetroArch Menu"), QStringLiteral("/bin/retroarch-clover"));
+        QVERIFY(app.code.startsWith(QStringLiteral("CLV-Z-")));
+        QCOMPARE(app.desktop.name, QStringLiteral("RetroArch Menu"));
+        QCOMPARE(app.desktop.exec, QStringLiteral("/bin/retroarch-clover"));
+        QVERIFY(QFile::exists(app.desktopPath));
+
+        // 2. ROM compression & decompression round-trip (.7z)
+        const QString fakeRomPath = tmp.filePath(QStringLiteral("TestGame.sfc"));
+        QFile rf(fakeRomPath);
+        QVERIFY(rf.open(QIODevice::WriteOnly));
+        rf.write(QByteArray(131072, '\x55'));
+        rf.close();
+
+        auto game = lib.importRom(fakeRomPath, true);
+        QVERIFY(!lib.isGameCompressed(game.code));
+        const int64_t origSize = game.totalSize;
+
+        QString err;
+        QVERIFY2(lib.compressGame(game.code, &err), qPrintable(err));
+        QVERIFY(lib.isGameCompressed(game.code));
+        const auto* compEntry = lib.findByCode(game.code);
+        QVERIFY(compEntry != nullptr);
+        QVERIFY(compEntry->desktop.exec.contains(QStringLiteral(".sfrom.7z")));
+        QVERIFY(compEntry->totalSize < origSize);
+
+        QVERIFY2(lib.decompressGame(game.code, &err), qPrintable(err));
+        QVERIFY(!lib.isGameCompressed(game.code));
+        const auto* decompEntry = lib.findByCode(game.code);
+        QVERIFY(decompEntry != nullptr);
+        QVERIFY(!decompEntry->desktop.exec.contains(QStringLiteral(".7z")));
+        QCOMPARE(decompEntry->totalSize, origSize);
+    }
+
+    void testGameGeniePatchers() {
+        // SNES Game Genie (DD62-37A7 -> value 0xDD into LoROM)
+        QByteArray snesRom(262144, '\x00');
+        QByteArray patchedSnes;
+        QString err;
+        QVERIFY2(GameGenie::patchSnes(snesRom, QStringLiteral("DD62-37A7"), patchedSnes, &err), qPrintable(err));
+        QVERIFY(patchedSnes != snesRom);
+        QVERIFY(patchedSnes.contains(static_cast<char>(0xDD)));
+
+        // Invalid format rejected
+        QVERIFY(!GameGenie::patchSnes(snesRom, QStringLiteral("BADCODE"), patchedSnes, &err));
+
+        // NES 6-letter Game Genie ("SXIOPO" — Super Mario Bros infinite lives)
+        QByteArray nesPrg(32768, '\x00');
+        QByteArray patchedNes;
+        QVERIFY2(GameGenie::patchNes(nesPrg, QStringLiteral("SXIOPO"), patchedNes, &err), qPrintable(err));
+        QVERIFY(patchedNes != nesPrg);
+
+        // Empty NES PRG data must fail gracefully without divide-by-zero (SIGFPE)
+        QByteArray emptyPrg;
+        err.clear();
+        QVERIFY(!GameGenie::patchNes(emptyPrg, QStringLiteral("SXIOPO"), patchedNes, &err));
+        QVERIFY(!err.isEmpty());
+    }
+
+    void testSfromHeaderOverflowRejected() {
+        QByteArray rawSnes(1024, '\x00');
+        QByteArray sfrom = GameLibrary::convertSnesRomToSfrom(rawSnes);
+        // Corrupt header2Offset at 0x14 to 0xFFFFFFF0 (wraps uint32_t when + 48)
+        auto* p = reinterpret_cast<uint8_t*>(sfrom.data());
+        p[0x14] = 0xF0;
+        p[0x15] = 0xFF;
+        p[0x16] = 0xFF;
+        p[0x17] = 0xFF;
+
+        QString err;
+        QVERIFY(!SfromHeader::readFromBytes(sfrom, &err).has_value());
+        SfromHeader2Data dummy{};
+        QVERIFY(!SfromHeader::writeToBytes(sfrom, dummy, &err));
+    }
+
+    void testBpsOverflowAndErrorReporting() {
+        QByteArray src("ABCDEF");
+        const uint32_t srcCrc = static_cast<uint32_t>(
+            ::crc32(0, reinterpret_cast<const Bytef*>(src.constData()), src.size()));
+
+        auto finalizeBps = [&](QByteArray body) {
+            auto appendLe32 = [&](uint32_t v) {
+                char b[4] = {
+                    static_cast<char>(v & 0xFFu),
+                    static_cast<char>((v >> 8) & 0xFFu),
+                    static_cast<char>((v >> 16) & 0xFFu),
+                    static_cast<char>((v >> 24) & 0xFFu),
+                };
+                body.append(b, 4);
+            };
+            appendLe32(srcCrc);
+            appendLe32(0u);
+            const uint32_t patchCrc = static_cast<uint32_t>(
+                ::crc32(0, reinterpret_cast<const Bytef*>(body.constData()), body.size()));
+            appendLe32(patchCrc);
+            return body;
+        };
+
+        // 1. Overlong varint (>10 continuation bytes) rejected without shift UB
+        QByteArray badVarInt("BPS1");
+        badVarInt.append(12, '\x00'); // 12 continuation bytes
+        badVarInt.append('\x80');
+        badVarInt = finalizeBps(badVarInt);
+
+        QByteArray out;
+        QString err;
+        QVERIFY(!RomPatcher::applyBps(src, badVarInt, out, &err));
+        QVERIFY(!err.isEmpty());
+
+        // 2. Truncated SourceCopy relative offset populates errorOut
+        QByteArray truncCopy("BPS1");
+        truncCopy.append(static_cast<char>(0x80 | 6)); // sourceSize = 6
+        truncCopy.append(static_cast<char>(0x80 | 6)); // targetSize = 6
+        truncCopy.append(static_cast<char>(0x80 | 0)); // metadataSize = 0
+        truncCopy.append(static_cast<char>(0x80 | 2)); // SourceCopy, length 1, missing rel varint
+        truncCopy = finalizeBps(truncCopy);
+
+        err.clear();
+        QVERIFY(!RomPatcher::applyBps(src, truncCopy, out, &err));
+        QVERIFY(!err.isEmpty());
+    }
+
+    void testNonDestructiveReimportAndOriginalGuards() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        GameLibrary lib(tmp.filePath(QStringLiteral("lib")));
+        lib.setConsoleType(ConsoleType::SNES_USA);
+        lib.reload();
+
+        // Built-in original games must reject saveGame and setCoverImage
+        QString origCode;
+        for (const auto& g : lib.games()) {
+            if (g.isOriginal) {
+                origCode = g.code;
+                break;
+            }
+        }
+        QVERIFY(!origCode.isEmpty());
+        DesktopFile fakeUpdate;
+        fakeUpdate.code = origCode;
+        fakeUpdate.name = QStringLiteral("Should Not Overwrite Stock");
+        QVERIFY(!lib.saveGame(origCode, fakeUpdate, true));
+        QImage redImg(32, 32, QImage::Format_ARGB32);
+        redImg.fill(Qt::red);
+        QVERIFY(!lib.setCoverImage(origCode, redImg));
+
+        // Import custom ROM, attach cover + gamegenie.txt + custom title, then re-import same ROM
+        const QString romPath = tmp.filePath(QStringLiteral("MyCustomRom.sfc"));
+        QFile rf(romPath);
+        QVERIFY(rf.open(QIODevice::WriteOnly));
+        rf.write(QByteArray(65536, '\x33'));
+        rf.close();
+
+        auto imported = lib.importRom(romPath, true);
+        QVERIFY(lib.setCoverImage(imported.code, redImg));
+        QVERIFY(GameGenie::saveCodesFile(imported.directory, {QStringLiteral("DD62-37A7")}));
+
+        DesktopFile edited = lib.findByCode(imported.code)->desktop;
+        edited.name = QStringLiteral("Customized Title");
+        edited.publisher = QStringLiteral("CUSTOM PUB");
+        QVERIFY(lib.saveGame(imported.code, edited, true));
+
+        // Re-import without SFROM conversion: Exec updates to .sfc, while cover, cheats & custom title survive
+        auto reimported = lib.importRom(romPath, false);
+        QCOMPARE(reimported.code, imported.code);
+        QCOMPARE(reimported.desktop.name, QStringLiteral("Customized Title"));
+        QCOMPARE(reimported.desktop.publisher, QStringLiteral("CUSTOM PUB"));
+        QVERIFY(reimported.desktop.exec.contains(QStringLiteral(".sfc")));
+        QVERIFY(!reimported.coverPath.isEmpty());
+        QVERIFY(QFile::exists(reimported.coverPath));
+        QCOMPARE(GameGenie::loadCodesFile(reimported.directory), QStringList{QStringLiteral("DD62-37A7")});
+
+        // Compress with duplicate filename substring in args: only the ROM path token should get .7z
+        const QString romName = reimported.code + QStringLiteral(".sfc");
+        edited = reimported.desktop;
+        edited.exec = QStringLiteral("/bin/snes9x2010 --tag=%1 /var/games/%2/%1").arg(romName, reimported.code);
+        QVERIFY(lib.saveGame(reimported.code, edited, false));
+
+        QString err;
+        QVERIFY2(lib.compressGame(reimported.code, &err), qPrintable(err));
+        const QString compExec = lib.findByCode(reimported.code)->desktop.exec;
+        QVERIFY(compExec.contains(QStringLiteral("--tag=%1 ").arg(romName)));
+        QVERIFY(compExec.endsWith(romName + QStringLiteral(".7z")));
+
+        QVERIFY2(lib.decompressGame(reimported.code, &err), qPrintable(err));
+        const QString decompExec = lib.findByCode(reimported.code)->desktop.exec;
+        QCOMPARE(decompExec, edited.exec);
+
+        // Batch removeGames
+        auto app2 = lib.createCustomApp(QStringLiteral("Second App"), QStringLiteral("/bin/sh"));
+        QCOMPARE(lib.removeGames({reimported.code, app2.code}), 2);
+        QVERIFY(lib.findByCode(reimported.code) == nullptr);
+        QVERIFY(lib.findByCode(app2.code) == nullptr);
+    }
+
+    void testLibretroSystemClassification() {
+        QCOMPARE(CoreRegistry::libretroSystemForGame(
+                     QStringLiteral("CLV-U-ABCDE"),
+                     QStringLiteral("/bin/clover-canoe-shvc-wr -rom /var/games/CLV-U-ABCDE/CLV-U-ABCDE.sfrom")),
+                 QStringLiteral("Nintendo - Super Nintendo Entertainment System"));
+        QCOMPARE(CoreRegistry::libretroSystemForGame(
+                     QStringLiteral("CLV-H-ABCDE"),
+                     QStringLiteral("/bin/fceumm /var/games/CLV-H-ABCDE/CLV-H-ABCDE.nes")),
+                 QStringLiteral("Nintendo - Nintendo Entertainment System"));
+        QCOMPARE(CoreRegistry::libretroSystemForGame(
+                     QStringLiteral("CLV-A-ABCDE"),
+                     QStringLiteral("/bin/mgba /var/games/CLV-A-ABCDE/CLV-A-ABCDE.gba")),
+                 QStringLiteral("Nintendo - Game Boy Advance"));
+        QCOMPARE(CoreRegistry::libretroSystemForGame(
+                     QStringLiteral("CLV-C-ABCDE"),
+                     QStringLiteral("/bin/gambatte /var/games/CLV-C-ABCDE/CLV-C-ABCDE.gb")),
+                 QStringLiteral("Nintendo - Game Boy"));
+        QCOMPARE(CoreRegistry::libretroSystemForGame(
+                     QStringLiteral("CLV-C-ABCDE"),
+                     QStringLiteral("/bin/gambatte /var/games/CLV-C-ABCDE/CLV-C-ABCDE.gbc")),
+                 QStringLiteral("Nintendo - Game Boy Color"));
+        QCOMPARE(CoreRegistry::libretroSystemForGame(
+                     QStringLiteral("CLV-G-ABCDE"),
+                     QStringLiteral("/bin/genesis-plus-gx /var/games/CLV-G-ABCDE/CLV-G-ABCDE.md")),
+                 QStringLiteral("Sega - Mega Drive - Genesis"));
+        QCOMPARE(CoreRegistry::libretroSystemForGame(
+                     QStringLiteral("CLV-6-ABCDE"),
+                     QStringLiteral("/bin/glupen64 /var/games/CLV-6-ABCDE/CLV-6-ABCDE.z64")),
+                 QStringLiteral("Nintendo - Nintendo 64"));
+        QCOMPARE(CoreRegistry::libretroSystemForGame(
+                     QStringLiteral("CLV-P-12345"),
+                     QStringLiteral("/bin/pcsx /var/games/CLV-P-12345/CLV-P-12345.pbp")),
+                 QStringLiteral("Sony - PlayStation"));
+    }
+
+    void testCartDatabaseConcurrentAccess() {
+        QVector<QThread*> threads;
+        std::atomic<int> successCount{0};
+        for (int i = 0; i < 4; ++i) {
+            auto* t = QThread::create([&]() {
+                auto& db = CartDatabase::instance();
+                db.ensureLoaded();
+                auto hit = db.lookupSnes(0x0d77933eu);
+                if (hit.has_value() && hit->name == QStringLiteral("2020 Super Baseball")) {
+                    successCount.fetch_add(1);
+                }
+            });
+            threads.push_back(t);
+            t->start();
+        }
+        for (QThread* t : threads) {
+            t->wait();
+            delete t;
+        }
+        QCOMPARE(successCount.load(), 4);
+    }
+
+    void testAtomicFileWritesRoundTrip() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        // 1. SfromHeader::writeToFile atomic save round-trip
+        const QString sfromPath = tmp.filePath(QStringLiteral("test.sfrom"));
+        {
+            QFile f(sfromPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QByteArray rawSnes(65536, '\x00');
+            f.write(GameLibrary::convertSnesRomToSfrom(rawSnes));
+            f.close();
+        }
+        QString err;
+        auto hdr = SfromHeader::readFromFile(sfromPath, &err);
+        QVERIFY2(hdr.has_value(), qPrintable(err));
+        hdr->presetId = 0x109C;
+        QVERIFY2(SfromHeader::writeToFile(sfromPath, *hdr, &err), qPrintable(err));
+        auto hdr2 = SfromHeader::readFromFile(sfromPath, &err);
+        QVERIFY(hdr2.has_value());
+        QCOMPARE(hdr2->presetId, static_cast<uint16_t>(0x109C));
+
+        // 2. RomPatcher::patchRomFile atomic save round-trip
+        const QString romPath = tmp.filePath(QStringLiteral("patchme.bin"));
+        const QString ipsPath = tmp.filePath(QStringLiteral("fix.ips"));
+        {
+            QFile rf(romPath);
+            QVERIFY(rf.open(QIODevice::WriteOnly));
+            rf.write("ABCDEF");
+            rf.close();
+
+            QFile pf(ipsPath);
+            QVERIFY(pf.open(QIODevice::WriteOnly));
+            QByteArray ips("PATCH");
+            ips.append("\x00\x00\x01\x00\x02XYEOF", 10);
+            pf.write(ips);
+            pf.close();
+        }
+        QVERIFY2(RomPatcher::patchRomFile(romPath, ipsPath, &err), qPrintable(err));
+        QFile rfCheck(romPath);
+        QVERIFY(rfCheck.open(QIODevice::ReadOnly));
+        QCOMPARE(rfCheck.readAll(), QByteArray("AXYDEF"));
+    }
+
+    void testGameGenieDatabaseAndFirmwareListAndDesktopFields() {
+        // 1. GameGenie::parseDatabaseXml
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString xmlPath = tmp.filePath(QStringLiteral("GameGenieDB.xml"));
+        {
+            QFile xf(xmlPath);
+            QVERIFY(xf.open(QIODevice::WriteOnly));
+            xf.write(
+                "<database>\n"
+                "  <game code=\"CLV-H-TEST1\" name=\"Test Game\">\n"
+                "    <gamegenie code=\"sxiopo\" description=\"Infinite lives\" />\n"
+                "    <gamegenie code=\"AEUSGZAP\" description=\"Rapid fire\" />\n"
+                "  </game>\n"
+                "</database>\n");
+            xf.close();
+        }
+        const auto entries = GameGenie::parseDatabaseXml(xmlPath, QStringLiteral("clv-h-test1"));
+        QCOMPARE(entries.size(), 2);
+        QCOMPARE(entries[0].code, QStringLiteral("SXIOPO"));
+        QCOMPARE(entries[0].description, QStringLiteral("Infinite lives"));
+        QCOMPARE(entries[1].code, QStringLiteral("AEUSGZAP"));
+        QCOMPARE(entries[1].description, QStringLiteral("Rapid fire"));
+        QVERIFY(GameGenie::parseDatabaseXml(xmlPath, QStringLiteral("CLV-H-MISSING")).isEmpty());
+
+        // 2. ConsoleToolsTasks::parseFirmwareListOutput
+        const QString findOut = QStringLiteral(
+            "/media/hakchi/firmware/snes_eur.hsqs\n"
+            "/var/lib/hakchi/firmware/nes_usa.hsqs\n"
+            "/media/hakchi/firmware/snes_eur.hsqs\n"
+            "/media/hakchi/not_a_firmware.txt\n");
+        const auto fws = ConsoleToolsTasks::parseFirmwareListOutput(
+            findOut, QStringLiteral("/var/lib/hakchi/firmware/nes_usa.hsqs"));
+        QCOMPARE(fws.size(), 3);
+        QCOMPARE(fws[0].path, QStringLiteral("_nand_"));
+        QVERIFY(!fws[0].current);
+        QCOMPARE(fws[1].path, QStringLiteral("/media/hakchi/firmware/snes_eur.hsqs"));
+        QVERIFY(!fws[1].current);
+        QCOMPARE(fws[2].path, QStringLiteral("/var/lib/hakchi/firmware/nes_usa.hsqs"));
+        QVERIFY(fws[2].current);
+
+        // 3. DesktopFile Copyright & Description round-trip
+        DesktopFile df;
+        df.code = QStringLiteral("CLV-U-TEST1");
+        df.name = QStringLiteral("Chrono Trigger");
+        df.copyright = QStringLiteral("1995 Square");
+        df.description = QStringLiteral("A time-travel RPG.");
+        const DesktopFile parsed = DesktopFile::parse(df.serialize(true, false));
+        QCOMPARE(parsed.copyright, QStringLiteral("1995 Square"));
+        QCOMPARE(parsed.description, QStringLiteral("A time-travel RPG."));
+    }
+
+    void testCoverOptionsAutoCompressAndTechInfo() {
+        // 1. Centering produces exact 228x204 canvas; non-centered preserves scaled aspect ratio
+        QImage wide(200, 100, QImage::Format_RGB32);
+        wide.fill(Qt::blue);
+        const QImage centered = GameLibrary::prepareCoverImage(wide, 228, 204, true, false);
+        QCOMPARE(centered.size(), QSize(228, 204));
+        QCOMPARE(centered.pixelColor(0, 0).alpha(), 0); // transparent top padding
+
+        const QImage compressed = GameLibrary::prepareCoverImage(wide, 228, 204, false, true);
+        QCOMPARE(compressed.format(), QImage::Format_Indexed8);
+        QCOMPARE(compressed.width(), 228);
+
+        // 2. Auto-compress on import compresses RetroArch (.gba) and Canoe (.sfrom)
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        GameLibrary lib(tmp.filePath(QStringLiteral("lib")));
+
+        const QString gbaPath = tmp.filePath(QStringLiteral("TestGba.gba"));
+        {
+            QFile gf(gbaPath);
+            QVERIFY(gf.open(QIODevice::WriteOnly));
+            gf.write(QByteArray(65536, '\x22'));
+            gf.close();
+        }
+        const auto gbaEntry = lib.importRom(gbaPath, true, true);
+        QVERIFY(lib.isGameCompressed(gbaEntry.code));
+
+        const QString snesPath = tmp.filePath(QStringLiteral("TestSnes.sfc"));
+        {
+            QFile sf(snesPath);
+            QVERIFY(sf.open(QIODevice::WriteOnly));
+            sf.write(QByteArray(65536, '\x44'));
+            sf.close();
+        }
+        const auto snesEntry = lib.importRom(snesPath, true, true);
+        QVERIFY(lib.isGameCompressed(snesEntry.code));
+        const auto* compressedSnes = lib.findByCode(snesEntry.code);
+        QVERIFY(compressedSnes != nullptr);
+        QVERIFY(compressedSnes->desktop.exec.contains(QStringLiteral(".sfrom.7z")));
+
+        // 3. Technical Info formatting
+        ConsoleInfo ci;
+        ci.state = ConnectionState::Online;
+        ci.ipAddress = QStringLiteral("169.254.13.37");
+        ci.detectedConsole = ConsoleType::SNES_USA;
+        ci.systemCode = QStringLiteral("snes-usa");
+        ci.uniqueId = QStringLiteral("ABC123");
+        ci.rawBootVersion = QStringLiteral("1.0.3");
+        ci.rawKernelVersion = QStringLiteral("3.4.113");
+        ci.rawScriptVersion = QStringLiteral("v1.0.4-126");
+        NandInfo nand = NandInfo::parse(QStringLiteral("nandb:rootfs:614400\nnandc:data:409600\n"),
+                                        QStringLiteral("4096 64 2048"));
+        const QString dump = ConsoleToolsTasks::formatTechnicalInfo(
+            ci, nand, {QStringLiteral("clovercon"), QStringLiteral("retroarch")});
+        QVERIFY(dump.contains(QStringLiteral("169.254.13.37")));
+        QVERIFY(dump.contains(QStringLiteral("ABC123")));
+        QVERIFY(dump.contains(QStringLiteral("/dev/nandb")));
+        QVERIFY(dump.contains(QStringLiteral("Installed Modules (2)")));
+    }
+
+    void testCompressedRomCompatibilityWarnings() {
+        auto makeSnesRom = [](const QByteArray& title21, uint8_t chipByte, bool hiRom = false, uint8_t country = 0x01) {
+            QByteArray rom(hiRom ? 0x20000 : 0x10000, '\0');
+            const int off = hiRom ? 0xFFC0 : 0x7FC0;
+            QByteArray padded = title21.left(21);
+            while (padded.size() < 21) padded.append(' ');
+            std::memcpy(rom.data() + off, padded.constData(), 21);
+            rom[off + 21] = static_cast<char>(hiRom ? 0x21 : 0x20);
+            rom[off + 22] = static_cast<char>(chipByte);
+            rom[off + 25] = static_cast<char>(country);
+            rom[off + 28] = static_cast<char>(0xCB);
+            rom[off + 29] = static_cast<char>(0xED);
+            rom[off + 30] = static_cast<char>(0x34);
+            rom[off + 31] = static_cast<char>(0x12);
+            return rom;
+        };
+        auto makeNesRom = [](uint8_t mapper, bool fourScreen = false) {
+            QByteArray rom(16 + 16384, '\0');
+            rom[0] = 'N';
+            rom[1] = 'E';
+            rom[2] = 'S';
+            rom[3] = 0x1A;
+            rom[4] = 1;
+            rom[5] = 0;
+            rom[6] = static_cast<char>(((mapper & 0x0F) << 4) | (fourScreen ? 0x08 : 0x00));
+            rom[7] = static_cast<char>(mapper & 0xF0);
+            return rom;
+        };
+        auto writeFile = [](const QString& path, const QByteArray& data) {
+            QFile f(path);
+            if (!f.open(QIODevice::WriteOnly)) return false;
+            return f.write(data) == data.size();
+        };
+
+        const QString canoeChipWarning = QStringLiteral(
+            "Canoe does not emulate one or more chips used by this file and it will probably not work without a patch or a RetroArch core.");
+        const QString canoeProblemsWarning = QStringLiteral(
+            "Canoe has known emulation issues with this file and it will probably not work without a patch or a RetroArch core.");
+        const QString canoePalWarning = QStringLiteral(
+            "Canoe only runs at 60 Hz and this 50 Hz PAL file will probably fail region checks or run too fast without a patch or a RetroArch core.");
+        const QString kachikachiWarning = QStringLiteral(
+            "Kachikachi does not emulate one or more mappers used by this file and it will probably not work without a patch or a RetroArch core.");
+
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        GameLibrary lib(tmp.filePath(QStringLiteral("lib")));
+
+        // 1. Compressed Canoe SFROM (.sfrom.7z): unsupported chip warning survives compression
+        const QString sdd1Path = tmp.filePath(QStringLiteral("CompressedSdd1.sfc"));
+        QVERIFY(writeFile(sdd1Path, makeSnesRom("COMPRESSED SDD1", 0x45, true)));
+        const auto sdd1Entry = lib.importRom(sdd1Path, true, true);
+        QVERIFY(lib.isGameCompressed(sdd1Entry.code));
+        const auto* sdd1Comp = lib.findByCode(sdd1Entry.code);
+        QVERIFY(sdd1Comp != nullptr);
+        QVERIFY(sdd1Comp->desktop.exec.contains(QStringLiteral(".sfrom.7z")));
+        QCOMPARE(GameLibrary::compatibilityWarning(*sdd1Comp), canoeChipWarning);
+
+        // Decompressing still reports the same warning from the uncompressed ROM.
+        QString err;
+        QVERIFY2(lib.decompressGame(sdd1Comp->code, &err), qPrintable(err));
+        QCOMPARE(GameLibrary::compatibilityWarning(*lib.findByCode(sdd1Comp->code)), canoeChipWarning);
+
+        // 2. Compressed problem game and PAL ROM (.sfrom.7z) keep their warnings
+        const QString starPath = tmp.filePath(QStringLiteral("CompressedStarOcean.sfc"));
+        QVERIFY(writeFile(starPath, makeSnesRom("Star Ocean", 0x02, true)));
+        const auto starEntry = lib.importRom(starPath, true, true);
+        QVERIFY(lib.isGameCompressed(starEntry.code));
+        QCOMPARE(GameLibrary::compatibilityWarning(*lib.findByCode(starEntry.code)), canoeProblemsWarning);
+
+        const QString palPath = tmp.filePath(QStringLiteral("CompressedPal.sfc"));
+        QVERIFY(writeFile(palPath, makeSnesRom("COMPRESSED PAL", 0x02, false, 0x02)));
+        const auto palEntry = lib.importRom(palPath, true, true);
+        QVERIFY(lib.isGameCompressed(palEntry.code));
+        QCOMPARE(GameLibrary::compatibilityWarning(*lib.findByCode(palEntry.code)), canoePalWarning);
+
+        // 3. Compressed .sfc.7z and .smc.7z are inspected too when assigned to Canoe
+        const QString sfcPath = tmp.filePath(QStringLiteral("CompressedSfc.sfc"));
+        QVERIFY(writeFile(sfcPath, makeSnesRom("COMPRESSED SFC", 0x45, true)));
+        const auto sfcEntry = lib.importRom(sfcPath, false, true);
+        QVERIFY(lib.isGameCompressed(sfcEntry.code));
+        const auto* sfcComp = lib.findByCode(sfcEntry.code);
+        QVERIFY(sfcComp != nullptr);
+        QVERIFY(sfcComp->desktop.exec.contains(QStringLiteral(".sfc.7z")));
+        QCOMPARE(GameLibrary::compatibilityWarning(
+                     *sfcComp, QStringLiteral("/bin/clover-canoe-shvc-wr -rom /var/games/%1/%1.sfc.7z").arg(sfcComp->code)),
+                 canoeChipWarning);
+
+        const QString smcPath = tmp.filePath(QStringLiteral("CompressedSmc.smc"));
+        QVERIFY(writeFile(smcPath, makeSnesRom("COMPRESSED SMC", 0x45, true)));
+        const auto smcEntry = lib.importRom(smcPath, false, true);
+        QVERIFY(lib.isGameCompressed(smcEntry.code));
+        const auto* smcComp = lib.findByCode(smcEntry.code);
+        QVERIFY(smcComp != nullptr);
+        QVERIFY(smcComp->desktop.exec.contains(QStringLiteral(".smc.7z")));
+        QCOMPARE(GameLibrary::compatibilityWarning(
+                     *smcComp, QStringLiteral("/bin/clover-canoe-shvc-wr -rom /var/games/%1/%1.smc.7z").arg(smcComp->code)),
+                 canoeChipWarning);
+
+        // 4. Compressed NES ROM (.nes.7z) on NES console: mapper warning survives compression
+        lib.setConsoleType(ConsoleType::NES);
+        const QString vrc6Path = tmp.filePath(QStringLiteral("CompressedVrc6.nes"));
+        QVERIFY(writeFile(vrc6Path, makeNesRom(24)));
+        const auto vrc6Entry = lib.importRom(vrc6Path, true, true);
+        QVERIFY(lib.isGameCompressed(vrc6Entry.code));
+        const auto* vrc6Comp = lib.findByCode(vrc6Entry.code);
+        QVERIFY(vrc6Comp != nullptr);
+        QVERIFY(vrc6Comp->desktop.exec.contains(QStringLiteral(".nes.7z")));
+        QCOMPARE(GameLibrary::compatibilityWarning(*vrc6Comp), kachikachiWarning);
+        lib.setConsoleType(ConsoleType::SNES_USA);
+
+        // 5. Compressed S-DD1 SFROM with appended .sda payload stays compatible
+        QByteArray sfa2Sfrom = GameLibrary::convertSnesRomToSfrom(
+            makeSnesRom("STREET FIGHTER ALPHA2", 0x43, true, 0x01));
+        const uint32_t sdaOffset = static_cast<uint32_t>(sfa2Sfrom.size());
+        sfa2Sfrom.append(QByteArray(4096, '\x70'));
+        auto putLe32 = [](char* p, uint32_t v) {
+            p[0] = static_cast<char>(v & 0xFFu);
+            p[1] = static_cast<char>((v >> 8) & 0xFFu);
+            p[2] = static_cast<char>((v >> 16) & 0xFFu);
+            p[3] = static_cast<char>((v >> 24) & 0xFFu);
+        };
+        putLe32(sfa2Sfrom.data() + 0x04, static_cast<uint32_t>(sfa2Sfrom.size()));
+        putLe32(sfa2Sfrom.data() + 0x18, sdaOffset);
+        const QString sdaPath = tmp.filePath(QStringLiteral("CompressedSda.sfrom"));
+        QVERIFY(writeFile(sdaPath, sfa2Sfrom));
+        const auto sdaEntry = lib.importRom(sdaPath, true, true);
+        QVERIFY(lib.isGameCompressed(sdaEntry.code));
+        QVERIFY(GameLibrary::compatibilityWarning(*lib.findByCode(sdaEntry.code)).isEmpty());
+    }
+
+    void testRomPresetsAndCompatibilityWarnings() {
+        auto makeSnesRom = [](const QByteArray& title21, uint8_t chipByte, bool hiRom = false, uint8_t country = 0x01) {
+            QByteArray rom(hiRom ? 0x20000 : 0x10000, '\0');
+            const int off = hiRom ? 0xFFC0 : 0x7FC0;
+            QByteArray padded = title21.left(21);
+            while (padded.size() < 21) padded.append(' ');
+            std::memcpy(rom.data() + off, padded.constData(), 21);
+            rom[off + 21] = static_cast<char>(hiRom ? 0x21 : 0x20); // RomMakeup
+            rom[off + 22] = static_cast<char>(chipByte);            // RomType / chip
+            rom[off + 24] = 0x00;                                   // SramSize
+            rom[off + 25] = static_cast<char>(country);             // Destination / Region
+            // Valid checksum + complement (0x1234 ^ 0xFFFF = 0xEDCB)
+            rom[off + 28] = static_cast<char>(0xCB);
+            rom[off + 29] = static_cast<char>(0xED);
+            rom[off + 30] = static_cast<char>(0x34);
+            rom[off + 31] = static_cast<char>(0x12);
+            return rom;
+        };
+
+        // 1. MEGAMAN X2 (CX4 0xF3) -> Preset ID 0x1117 and compatible on Canoe
+        const QByteArray mmx2Rom = makeSnesRom("MEGAMAN X2", 0xF3, false);
+        const QByteArray mmx2Sfrom = GameLibrary::convertSnesRomToSfrom(mmx2Rom);
+        const auto hdr2 = SfromHeader::readFromBytes(mmx2Sfrom);
+        QVERIFY(hdr2.has_value());
+        QCOMPARE(hdr2->presetId, static_cast<uint16_t>(0x1117));
+
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        GameLibrary lib(tmp.filePath(QStringLiteral("lib")));
+
+        const QString mmx2Path = tmp.filePath(QStringLiteral("MegaManX2.sfc"));
+        {
+            QFile f(mmx2Path);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(mmx2Rom);
+        }
+        const auto mmx2Entry = lib.importRom(mmx2Path, true, false);
+        QVERIFY(GameLibrary::compatibilityWarning(mmx2Entry).isEmpty());
+
+        // 2. Unsupported SNES chip (S-DD1 0x45) -> Canoe chip warning, clears on Snes9x
+        const QString sdd1Path = tmp.filePath(QStringLiteral("Sdd1Game.sfc"));
+        {
+            QFile f(sdd1Path);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(makeSnesRom("CUSTOM SDD1 GAME", 0x45, true));
+        }
+        const auto sdd1Entry = lib.importRom(sdd1Path, true, false);
+        QCOMPARE(
+            GameLibrary::compatibilityWarning(sdd1Entry),
+            QStringLiteral("Canoe does not emulate one or more chips used by this file and it will probably not work without a patch or a RetroArch core."));
+        QVERIFY(GameLibrary::compatibilityWarning(
+                    sdd1Entry, QStringLiteral("/bin/snes9x /var/games/%1/%1.sfrom").arg(sdd1Entry.code))
+                    .isEmpty());
+
+        // 3. SNES problemGames ("Star Ocean") -> Canoe known-issue warning, clears on Snes9x
+        const QString starOceanPath = tmp.filePath(QStringLiteral("StarOcean.sfc"));
+        {
+            QFile f(starOceanPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(makeSnesRom("Star Ocean", 0x02, true));
+        }
+        const auto starOceanEntry = lib.importRom(starOceanPath, true, false);
+        QCOMPARE(
+            GameLibrary::compatibilityWarning(starOceanEntry),
+            QStringLiteral("Canoe has known emulation issues with this file and it will probably not work without a patch or a RetroArch core."));
+        QVERIFY(GameLibrary::compatibilityWarning(
+                    starOceanEntry, QStringLiteral("/bin/snes9x /var/games/%1/%1.sfrom").arg(starOceanEntry.code))
+                    .isEmpty());
+
+        // 4. NES VRC6 (mapper 24) -> Kachikachi warning, clears on FCEUmm; MMC3 (mapper 4) -> clean
+        auto makeNesRom = [](uint8_t mapper, bool fourScreen = false) {
+            QByteArray rom(16 + 16384, '\0');
+            rom[0] = 'N';
+            rom[1] = 'E';
+            rom[2] = 'S';
+            rom[3] = 0x1A;
+            rom[4] = 1; // 16KB PRG
+            rom[5] = 0; // CHR RAM
+            rom[6] = static_cast<char>(((mapper & 0x0F) << 4) | (fourScreen ? 0x08 : 0x00));
+            rom[7] = static_cast<char>(mapper & 0xF0);
+            return rom;
+        };
+
+        lib.setConsoleType(ConsoleType::NES);
+        const QString vrc6Path = tmp.filePath(QStringLiteral("AkumajouDensetsu.nes"));
+        {
+            QFile f(vrc6Path);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(makeNesRom(24));
+        }
+        const auto vrc6Entry = lib.importRom(vrc6Path, true, false);
+        QCOMPARE(
+            GameLibrary::compatibilityWarning(vrc6Entry),
+            QStringLiteral("Kachikachi does not emulate one or more mappers used by this file and it will probably not work without a patch or a RetroArch core."));
+        QVERIFY(GameLibrary::compatibilityWarning(
+                    vrc6Entry, QStringLiteral("/bin/fceumm /var/games/%1/%1.nes").arg(vrc6Entry.code))
+                    .isEmpty());
+
+        const QString mmc3Path = tmp.filePath(QStringLiteral("SuperMarioBros3.nes"));
+        {
+            QFile f(mmc3Path);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(makeNesRom(4, false));
+        }
+        const auto mmc3Entry = lib.importRom(mmc3Path, true, false);
+        QVERIFY(GameLibrary::compatibilityWarning(mmc3Entry).isEmpty());
+
+        const QString fourScreenPath = tmp.filePath(QStringLiteral("Gauntlet.nes"));
+        {
+            QFile f(fourScreenPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(makeNesRom(4, true));
+        }
+        const auto fourScreenEntry = lib.importRom(fourScreenPath, true, false);
+        QCOMPARE(
+            GameLibrary::compatibilityWarning(fourScreenEntry),
+            QStringLiteral("Kachikachi does not emulate one or more mappers used by this file and it will probably not work without a patch or a RetroArch core."));
+        lib.setConsoleType(ConsoleType::SNES_USA);
+
+        // 5. 50 Hz PAL SNES ROM (country = 0x02 Europe) warns on Canoe; NTSC (0x00/0x01) is clean;
+        //    switching to Snes9x or writing .patched clears the PAL warning.
+        const QString palPath = tmp.filePath(QStringLiteral("PalGame.sfc"));
+        {
+            QFile f(palPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(makeSnesRom("PAL TEST GAME", 0x00, false, 0x02));
+        }
+        const auto palEntry = lib.importRom(palPath, true, false);
+        QCOMPARE(
+            GameLibrary::compatibilityWarning(palEntry),
+            QStringLiteral("Canoe only runs at 60 Hz and this 50 Hz PAL file will probably fail region checks or run too fast without a patch or a RetroArch core."));
+        QVERIFY(GameLibrary::compatibilityWarning(
+                    palEntry, QStringLiteral("/bin/snes9x /var/games/%1/%1.sfrom").arg(palEntry.code))
+                    .isEmpty());
+
+        const QString jpnPath = tmp.filePath(QStringLiteral("JpnGame.sfc"));
+        {
+            QFile f(jpnPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(makeSnesRom("NTSC JPN GAME", 0x00, false, 0x00));
+        }
+        const auto jpnEntry = lib.importRom(jpnPath, true, false);
+        QVERIFY(GameLibrary::compatibilityWarning(jpnEntry).isEmpty());
+
+        {
+            QFile pf(QDir(palEntry.directory).filePath(QStringLiteral(".patched")));
+            QVERIFY(pf.open(QIODevice::WriteOnly));
+            pf.write("ntsc-fix.ips\n");
+        }
+        QVERIFY(GameLibrary::compatibilityWarning(palEntry).isEmpty());
+
+        // 6. Proper VC / SFROM Tool S-DD1 .sfrom (with appended .sda block & h1[0x18] < fileSize) -> no warning
+        //    (whereas naive convertSnesRomToSfrom() on S-DD1 0x43/0x45 still warns!)
+        QByteArray sfa2Sfrom = GameLibrary::convertSnesRomToSfrom(
+            makeSnesRom("STREET FIGHTER ALPHA2", 0x43, true, 0x01));
+        const uint32_t sdaOffset = static_cast<uint32_t>(sfa2Sfrom.size());
+        sfa2Sfrom.append(QByteArray(4096, '\x70')); // appended pre-decompressed S-DD1 .sda table
+        const uint32_t totalSize = static_cast<uint32_t>(sfa2Sfrom.size());
+        auto putLe32 = [](char* p, uint32_t v) {
+            p[0] = static_cast<char>(v & 0xFFu);
+            p[1] = static_cast<char>((v >> 8) & 0xFFu);
+            p[2] = static_cast<char>((v >> 16) & 0xFFu);
+            p[3] = static_cast<char>((v >> 24) & 0xFFu);
+        };
+        putLe32(sfa2Sfrom.data() + 0x04, totalSize);
+        putLe32(sfa2Sfrom.data() + 0x18, sdaOffset);
+
+        const QString sfa2VcPath = tmp.filePath(QStringLiteral("Sfa2Vc.sfrom"));
+        {
+            QFile f(sfa2VcPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(sfa2Sfrom);
+        }
+        const auto sfa2VcEntry = lib.importRom(sfa2VcPath, true, false);
+        QVERIFY(GameLibrary::compatibilityWarning(sfa2VcEntry).isEmpty());
+
+        // 7. ExHiROM (> 4 MB) header detection at 0x40FFC0 takes precedence over stale 0x7FC0 header
+        QByteArray exHiRom(0x420000, '\0');
+        // Stale unsupported-chip header at LoROM 0x7FC0
+        const QByteArray staleLo = makeSnesRom("STALE SDD1", 0x45, false, 0x01);
+        std::memcpy(exHiRom.data() + 0x7FC0, staleLo.constData() + 0x7FC0, 32);
+        // Valid ExHiROM header at 0x40FFC0 with mapMode=0x35 and supported chip=0x02
+        const int exOff = 0x40FFC0;
+        const QByteArray exTitle = QByteArray("DECOMPRESSED EXHIROM ").left(21);
+        std::memcpy(exHiRom.data() + exOff, exTitle.constData(), 21);
+        exHiRom[exOff + 21] = 0x35; // ExHiROM
+        exHiRom[exOff + 22] = 0x02; // ROM + RAM + Battery (supported)
+        exHiRom[exOff + 25] = 0x01; // USA
+        exHiRom[exOff + 28] = static_cast<char>(0xCB);
+        exHiRom[exOff + 29] = static_cast<char>(0xED);
+        exHiRom[exOff + 30] = static_cast<char>(0x34);
+        exHiRom[exOff + 31] = static_cast<char>(0x12);
+
+        const QString exHiPath = tmp.filePath(QStringLiteral("ExHiDecompressed.sfc"));
+        {
+            QFile f(exHiPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(exHiRom);
+        }
+        const auto exHiEntry = lib.importRom(exHiPath, true, false);
+        QVERIFY(GameLibrary::compatibilityWarning(exHiEntry).isEmpty());
+    }
+
+    void testAutoPatchOnImport() {
+        auto makeSimpleIps = [](uint32_t offset, const QByteArray& bytes) {
+            QByteArray ips("PATCH", 5);
+            ips.append(static_cast<char>((offset >> 16) & 0xFF));
+            ips.append(static_cast<char>((offset >> 8) & 0xFF));
+            ips.append(static_cast<char>(offset & 0xFF));
+            ips.append(static_cast<char>((bytes.size() >> 8) & 0xFF));
+            ips.append(static_cast<char>(bytes.size() & 0xFF));
+            ips.append(bytes);
+            ips.append("EOF", 3);
+            return ips;
+        };
+
+        auto makeSnesRom = [](const QByteArray& title21, uint8_t chipByte) {
+            QByteArray rom(0x20000, '\0');
+            const int off = 0xFFC0;
+            QByteArray padded = title21.left(21);
+            while (padded.size() < 21) padded.append(' ');
+            std::memcpy(rom.data() + off, padded.constData(), 21);
+            rom[off + 21] = 0x21;
+            rom[off + 22] = static_cast<char>(chipByte);
+            rom[off + 28] = static_cast<char>(0xCB);
+            rom[off + 29] = static_cast<char>(0xED);
+            rom[off + 30] = static_cast<char>(0x34);
+            rom[off + 31] = static_cast<char>(0x12);
+            return rom;
+        };
+
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString patchesDir = tmp.filePath(QStringLiteral("patches"));
+        QVERIFY(QDir().mkpath(patchesDir));
+
+        GameLibrary lib(tmp.filePath(QStringLiteral("lib")));
+        lib.setCustomPatchesDir(patchesDir);
+        lib.setAutoPatchOnImport(true);
+
+        // 1. problemGames SNES ROM ("Star Ocean", chip 0x02) patched by <crc32>-test.ips
+        const QByteArray starRom = makeSnesRom("Star Ocean", 0x02);
+        const uint32_t starCrc = DesktopFile::computeCrc32(starRom);
+        const QString starExpectedCode = DesktopFile::generateClvCode(starCrc, 'U');
+        const QString starPatchName =
+            QStringLiteral("%1-test.ips").arg(starCrc, 8, 16, QLatin1Char('0'));
+        {
+            QFile pf(QDir(patchesDir).filePath(starPatchName));
+            QVERIFY(pf.open(QIODevice::WriteOnly));
+            pf.write(makeSimpleIps(0x0010, QByteArray("\xDE\xAD\xBE\xEF", 4)));
+        }
+        const QString starPath = tmp.filePath(QStringLiteral("StarOcean.sfc"));
+        {
+            QFile rf(starPath);
+            QVERIFY(rf.open(QIODevice::WriteOnly));
+            rf.write(starRom);
+        }
+
+        const auto starEntry = lib.importRom(starPath, true, false);
+        QCOMPARE(starEntry.code, starExpectedCode);
+        QVERIFY(QFile::exists(QDir(starEntry.directory).filePath(QStringLiteral(".patched"))));
+        {
+            QFile sf(QDir(starEntry.directory).filePath(starEntry.code + QStringLiteral(".sfrom")));
+            QVERIFY(sf.open(QIODevice::ReadOnly));
+            const QByteArray sfromBytes = sf.readAll();
+            QCOMPARE(sfromBytes.mid(48 + 0x0010, 4), QByteArray("\xDE\xAD\xBE\xEF", 4));
+        }
+        // problemGames warning cleared because .patched exists
+        QVERIFY(GameLibrary::compatibilityWarning(starEntry).isEmpty());
+
+        // 2. Unsupported-chip SNES ROM (S-DD1 0x45) still warns even when patched
+        const QByteArray sdd1Rom = makeSnesRom("SDD1 PATCHED", 0x45);
+        const uint32_t sdd1Crc = DesktopFile::computeCrc32(sdd1Rom);
+        {
+            QFile pf(QDir(patchesDir).filePath(
+                QStringLiteral("%1-sdd1.ips").arg(sdd1Crc, 8, 16, QLatin1Char('0'))));
+            QVERIFY(pf.open(QIODevice::WriteOnly));
+            pf.write(makeSimpleIps(0x0020, QByteArray("\x42", 1)));
+        }
+        const QString sdd1Path = tmp.filePath(QStringLiteral("Sdd1Patched.sfc"));
+        {
+            QFile rf(sdd1Path);
+            QVERIFY(rf.open(QIODevice::WriteOnly));
+            rf.write(sdd1Rom);
+        }
+        const auto sdd1Entry = lib.importRom(sdd1Path, true, false);
+        QVERIFY(QFile::exists(QDir(sdd1Entry.directory).filePath(QStringLiteral(".patched"))));
+        QCOMPARE(
+            GameLibrary::compatibilityWarning(sdd1Entry),
+            QStringLiteral("Canoe does not emulate one or more chips used by this file and it will probably not work without a patch or a RetroArch core."));
+
+        // 3. NES ROM matched by inner PRG+CHR CRC32 (after 16-byte iNES header) patching mapper 24 -> mapper 4
+        QByteArray nesRom(16 + 16384, '\x11');
+        nesRom[0] = 'N';
+        nesRom[1] = 'E';
+        nesRom[2] = 'S';
+        nesRom[3] = 0x1A;
+        nesRom[4] = 1;
+        nesRom[5] = 0;
+        nesRom[6] = static_cast<char>((24 & 0x0F) << 4);
+        nesRom[7] = static_cast<char>(24 & 0xF0);
+        for (int i = 8; i < 16; ++i) nesRom[i] = 0;
+
+        const uint32_t nesInnerCrc = DesktopFile::computeCrc32(nesRom.mid(16));
+        {
+            QFile pf(QDir(patchesDir).filePath(
+                QStringLiteral("%1-mmc3.ips").arg(nesInnerCrc, 8, 16, QLatin1Char('0'))));
+            QVERIFY(pf.open(QIODevice::WriteOnly));
+            // Patch iNES flags6/flags7 at offset 6..7 from mapper 24 to mapper 4
+            pf.write(makeSimpleIps(6, QByteArray("\x40\x00", 2)));
+        }
+        const QString nesPath = tmp.filePath(QStringLiteral("MapperFix.nes"));
+        {
+            QFile rf(nesPath);
+            QVERIFY(rf.open(QIODevice::WriteOnly));
+            rf.write(nesRom);
+        }
+        const auto nesEntry = lib.importRom(nesPath, true, false);
+        QVERIFY(QFile::exists(QDir(nesEntry.directory).filePath(QStringLiteral(".patched"))));
+        QVERIFY(GameLibrary::compatibilityWarning(nesEntry).isEmpty());
+
+        // 4. NES ROM matched by inner PRG+CHR CRC32 with a BPS1 patch targeting headerless PRG+CHR
+        auto encodeBpsNum = [](QByteArray& out, uint64_t data) {
+            while (true) {
+                uint8_t x = static_cast<uint8_t>(data & 0x7Fu);
+                data >>= 7;
+                if (data == 0) {
+                    out.append(static_cast<char>(0x80u | x));
+                    break;
+                }
+                out.append(static_cast<char>(x));
+                --data;
+            }
+        };
+        auto appendLe32 = [](QByteArray& out, uint32_t v) {
+            out.append(static_cast<char>(v & 0xFFu));
+            out.append(static_cast<char>((v >> 8) & 0xFFu));
+            out.append(static_cast<char>((v >> 16) & 0xFFu));
+            out.append(static_cast<char>((v >> 24) & 0xFFu));
+        };
+
+        QByteArray nesBpsRom(16 + 16384, '\x22');
+        nesBpsRom[0] = 'N';
+        nesBpsRom[1] = 'E';
+        nesBpsRom[2] = 'S';
+        nesBpsRom[3] = 0x1A;
+        nesBpsRom[4] = 1;
+        nesBpsRom[5] = 0;
+        nesBpsRom[6] = 0x40; // mapper 4
+        nesBpsRom[7] = 0x00;
+        for (int i = 8; i < 16; ++i) nesBpsRom[i] = 0;
+
+        const QByteArray innerSrc = nesBpsRom.mid(16);
+        QByteArray innerDst = innerSrc;
+        innerDst[0] = '\x77';
+        innerDst[1] = '\x88';
+        QByteArray bps("BPS1", 4);
+        encodeBpsNum(bps, static_cast<uint64_t>(innerSrc.size()));
+        encodeBpsNum(bps, static_cast<uint64_t>(innerDst.size()));
+        encodeBpsNum(bps, 0); // metadata length
+        // TargetRead 2 bytes ("\x77\x88"), then SourceRead remaining bytes
+        encodeBpsNum(bps, ((2ull - 1ull) << 2) | 1ull);
+        bps.append("\x77\x88", 2);
+        encodeBpsNum(bps, ((static_cast<uint64_t>(innerSrc.size() - 2) - 1ull) << 2) | 0ull);
+        appendLe32(bps, DesktopFile::computeCrc32(innerSrc));
+        appendLe32(bps, DesktopFile::computeCrc32(innerDst));
+        appendLe32(bps, DesktopFile::computeCrc32(bps));
+
+        const uint32_t nesBpsInnerCrc = DesktopFile::computeCrc32(innerSrc);
+        {
+            QFile pf(QDir(patchesDir).filePath(
+                QStringLiteral("%1-headerless.bps").arg(nesBpsInnerCrc, 8, 16, QLatin1Char('0'))));
+            QVERIFY(pf.open(QIODevice::WriteOnly));
+            pf.write(bps);
+        }
+        const QString nesBpsPath = tmp.filePath(QStringLiteral("HeaderlessBps.nes"));
+        {
+            QFile rf(nesBpsPath);
+            QVERIFY(rf.open(QIODevice::WriteOnly));
+            rf.write(nesBpsRom);
+        }
+        const auto nesBpsEntry = lib.importRom(nesBpsPath, true, false);
+        QVERIFY(QFile::exists(QDir(nesBpsEntry.directory).filePath(QStringLiteral(".patched"))));
+        {
+            QFile outNes(QDir(nesBpsEntry.directory).filePath(nesBpsEntry.code + QStringLiteral(".nes")));
+            QVERIFY(outNes.open(QIODevice::ReadOnly));
+            const QByteArray bytes = outNes.readAll();
+            QCOMPARE(bytes.left(4), QByteArray("NES\x1a", 4));
+            QCOMPARE(bytes.mid(16, 2), QByteArray("\x77\x88", 2));
+        }
+
+        // 5. RomPatcher::patchRomFile on .sfrom with appended S-DD1 .sda payload preserves .sda & shifts offsets
+        QByteArray sdaSfrom = GameLibrary::convertSnesRomToSfrom(makeSnesRom("STREET FIGHTER ALPHA2", 0x43));
+        const uint32_t origRomSize = 0x20000;
+        const uint32_t origSdaOff = static_cast<uint32_t>(sdaSfrom.size());
+        const QByteArray sdaPayload = QByteArray("SDA_MAGIC_BLOCK", 15) + QByteArray(1009, '\x5A');
+        sdaSfrom.append(sdaPayload);
+        auto setLe32 = [](char* p, uint32_t v) {
+            p[0] = static_cast<char>(v & 0xFFu);
+            p[1] = static_cast<char>((v >> 8) & 0xFFu);
+            p[2] = static_cast<char>((v >> 16) & 0xFFu);
+            p[3] = static_cast<char>((v >> 24) & 0xFFu);
+        };
+        auto getLe32 = [](const char* p) -> uint32_t {
+            const auto* u = reinterpret_cast<const uint8_t*>(p);
+            return static_cast<uint32_t>(u[0]) | (static_cast<uint32_t>(u[1]) << 8)
+                   | (static_cast<uint32_t>(u[2]) << 16) | (static_cast<uint32_t>(u[3]) << 24);
+        };
+        setLe32(sdaSfrom.data() + 0x04, static_cast<uint32_t>(sdaSfrom.size()));
+        setLe32(sdaSfrom.data() + 0x18, origSdaOff);
+
+        const QString sdaGameDir = tmp.filePath(QStringLiteral("sda_game"));
+        QVERIFY(QDir().mkpath(sdaGameDir));
+        const QString sdaSfromPath = QDir(sdaGameDir).filePath(QStringLiteral("CLV-U-SDAT1.sfrom"));
+        {
+            QFile sf(sdaSfromPath);
+            QVERIFY(sf.open(QIODevice::WriteOnly));
+            sf.write(sdaSfrom);
+        }
+        // Expanding IPS patch: writes 16 bytes at end of ROM (+16 bytes delta)
+        const QString expandIpsPath = tmp.filePath(QStringLiteral("expand.ips"));
+        {
+            QFile pf(expandIpsPath);
+            QVERIFY(pf.open(QIODevice::WriteOnly));
+            pf.write(makeSimpleIps(origRomSize, QByteArray(16, '\xCC')));
+        }
+        QString patchErr;
+        QVERIFY2(RomPatcher::patchRomFile(sdaSfromPath, expandIpsPath, &patchErr), qPrintable(patchErr));
+        {
+            QFile sf(sdaSfromPath);
+            QVERIFY(sf.open(QIODevice::ReadOnly));
+            const QByteArray patchedSfrom = sf.readAll();
+            QCOMPARE(getLe32(patchedSfrom.constData() + 0x04), static_cast<uint32_t>(patchedSfrom.size()));
+            QCOMPARE(getLe32(patchedSfrom.constData() + 0x0C), 48u + origRomSize + 16u);
+            QCOMPARE(getLe32(patchedSfrom.constData() + 0x14), 48u + origRomSize + 16u);
+            const uint32_t newSdaOff = getLe32(patchedSfrom.constData() + 0x18);
+            QCOMPARE(newSdaOff, origSdaOff + 16u);
+            QCOMPARE(patchedSfrom.mid(static_cast<qsizetype>(newSdaOff)), sdaPayload);
+            auto h2 = SfromHeader::readFromBytes(patchedSfrom);
+            QVERIFY(h2.has_value());
+            QCOMPARE(h2->romSize, origRomSize + 16u);
+        }
+        GameEntry sdaEntry;
+        sdaEntry.code = QStringLiteral("CLV-U-SDAT1");
+        sdaEntry.directory = sdaGameDir;
+        sdaEntry.desktop.exec = QStringLiteral("/bin/clover-canoe-shvc-wr -rom /var/games/CLV-U-SDAT1/CLV-U-SDAT1.sfrom");
+        QVERIFY(GameLibrary::compatibilityWarning(sdaEntry).isEmpty());
+    }
+
+    void testMissingCoreModuleReminder() {
+        const QString canoeExec = QStringLiteral("/bin/clover-canoe-shvc-wr -rom /var/games/CLV-U-12345/CLV-U-12345.sfrom");
+        const QString kachiExec = QStringLiteral("/bin/clover-kachikachi-wr /var/games/CLV-H-12345/CLV-H-12345.nes");
+        const QString snes9xExec = QStringLiteral("/bin/snes9x2010 /var/games/CLV-U-12345/CLV-U-12345.sfc");
+        const QString genExec = QStringLiteral("/bin/genesis-plus-gx /var/games/CLV-G-12345/CLV-G-12345.md");
+        const QString faustExec = QStringLiteral("/bin/faust /var/games/CLV-U-12345/CLV-U-12345.sfc");
+
+        // Built-in cores never show a Mod Hub reminder
+        QVERIFY(CoreRegistry::missingCoreModuleReminder(canoeExec, {}, {}).isEmpty());
+        QVERIFY(CoreRegistry::missingCoreModuleReminder(kachiExec, {}, {}).isEmpty());
+
+        // Missing both RetroArch and core
+        QCOMPARE(CoreRegistry::missingCoreModuleReminder(snes9xExec, {}, {}),
+                 QStringLiteral("Requires RetroArch and this core's module from the Mod Hub."));
+
+        // RetroArch installed via /bin, core missing
+        QCOMPARE(CoreRegistry::missingCoreModuleReminder(genExec, {QStringLiteral("retroarch-clover")}, {}),
+                 QStringLiteral("Requires this core's module from the Mod Hub."));
+
+        // Core installed via hmod, RetroArch missing
+        QCOMPARE(CoreRegistry::missingCoreModuleReminder(genExec, {}, {QStringLiteral("km_genesis_plus_gx")}),
+                 QStringLiteral("Requires RetroArch from the Mod Hub."));
+
+        // Both installed via /bin -> empty reminder
+        QVERIFY(CoreRegistry::missingCoreModuleReminder(
+                    snes9xExec,
+                    {QStringLiteral("retroarch"), QStringLiteral("snes9x2010")},
+                    {})
+                    .isEmpty());
+
+        // Both installed via installedHmods (normalized -/_ matching) -> empty reminder
+        QVERIFY(CoreRegistry::missingCoreModuleReminder(
+                    genExec,
+                    {},
+                    {QStringLiteral("retroarch_184_ozone"), QStringLiteral("km_genesis_plus_gx")})
+                    .isEmpty());
+        QVERIFY(CoreRegistry::missingCoreModuleReminder(
+                    faustExec,
+                    {},
+                    {QStringLiteral("retroarch_184_ozone"), QStringLiteral("km_mednafen_supafaust")})
+                    .isEmpty());
+
+        // snes9x must NOT falsely match snes9x2010 / snes9x2018, but MUST match km_snes9x / km_snes9x_xtreme
+        const QString snes9xPlainExec = QStringLiteral("/bin/snes9x /var/games/CLV-U-12345/CLV-U-12345.sfc");
+        QCOMPARE(CoreRegistry::missingCoreModuleReminder(
+                     snes9xPlainExec,
+                     {},
+                     {QStringLiteral("retroarch"), QStringLiteral("snes9x2010")}),
+                 QStringLiteral("Requires this core's module from the Mod Hub."));
+        QVERIFY(CoreRegistry::missingCoreModuleReminder(
+                    snes9xPlainExec,
+                    {},
+                    {QStringLiteral("retroarch"), QStringLiteral("km_snes9x")})
+                    .isEmpty());
+        QVERIFY(CoreRegistry::missingCoreModuleReminder(
+                    snes9xPlainExec,
+                    {},
+                    {QStringLiteral("retroarch"), QStringLiteral("km_snes9x_xtreme")})
+                    .isEmpty());
+    }
+
+    void testCompatibleCoresForGame() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        auto idsOf = [](const QVector<CoreInfo>& cores) {
+            QStringList ids;
+            for (const auto& c : cores) ids.append(c.id);
+            return ids;
+        };
+
+        // 1. .sfrom -> only SNES cores (Canoe + 4 SNES RetroArch cores)
+        const QString snesDir = tmp.filePath(QStringLiteral("CLV-U-SNES1"));
+        QVERIFY(QDir().mkpath(snesDir));
+        {
+            QFile f(QDir(snesDir).filePath(QStringLiteral("CLV-U-SNES1.sfrom")));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("sfrom");
+        }
+        QCOMPARE(idsOf(CoreRegistry::compatibleCoresForGame(QStringLiteral("CLV-U-SNES1"), snesDir, {})),
+                 (QStringList{QStringLiteral("canoe"), QStringLiteral("snes9x2010"),
+                              QStringLiteral("snes9x2018"), QStringLiteral("snes9x"), QStringLiteral("faust")}));
+
+        // 2. Compressed .sfrom.7z -> still only SNES cores
+        const QString snes7zDir = tmp.filePath(QStringLiteral("CLV-U-SNES2"));
+        QVERIFY(QDir().mkpath(snes7zDir));
+        {
+            QFile f(QDir(snes7zDir).filePath(QStringLiteral("CLV-U-SNES2.sfrom.7z")));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("7z");
+        }
+        QCOMPARE(idsOf(CoreRegistry::compatibleCoresForGame(QStringLiteral("CLV-U-SNES2"), snes7zDir, {})),
+                 (QStringList{QStringLiteral("canoe"), QStringLiteral("snes9x2010"),
+                              QStringLiteral("snes9x2018"), QStringLiteral("snes9x"), QStringLiteral("faust")}));
+
+        // 3. .nes and .nes.7z -> only Kachikachi + FCEUmm + Nestopia
+        const QString nesDir = tmp.filePath(QStringLiteral("CLV-H-NES01"));
+        QVERIFY(QDir().mkpath(nesDir));
+        {
+            QFile f(QDir(nesDir).filePath(QStringLiteral("CLV-H-NES01.nes")));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("nes");
+        }
+        QCOMPARE(idsOf(CoreRegistry::compatibleCoresForGame(QStringLiteral("CLV-H-NES01"), nesDir, {})),
+                 (QStringList{QStringLiteral("kachikachi"), QStringLiteral("fceumm"), QStringLiteral("nestopia")}));
+
+        const QString nes7zDir = tmp.filePath(QStringLiteral("CLV-H-NES02"));
+        QVERIFY(QDir().mkpath(nes7zDir));
+        {
+            QFile f(QDir(nes7zDir).filePath(QStringLiteral("CLV-H-NES02.nes.7z")));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("7z");
+        }
+        QCOMPARE(idsOf(CoreRegistry::compatibleCoresForGame(QStringLiteral("CLV-H-NES02"), nes7zDir, {})),
+                 (QStringList{QStringLiteral("kachikachi"), QStringLiteral("fceumm"), QStringLiteral("nestopia")}));
+
+        // 4. CLV-U- fallback when .7z has no inner extension
+        const QString fallbackDir = tmp.filePath(QStringLiteral("CLV-U-FALL1"));
+        QVERIFY(QDir().mkpath(fallbackDir));
+        {
+            QFile f(QDir(fallbackDir).filePath(QStringLiteral("CLV-U-FALL1.7z")));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("7z");
+        }
+        QCOMPARE(idsOf(CoreRegistry::compatibleCoresForGame(QStringLiteral("CLV-U-FALL1"), fallbackDir, {})),
+                 (QStringList{QStringLiteral("canoe"), QStringLiteral("snes9x2010"),
+                              QStringLiteral("snes9x2018"), QStringLiteral("snes9x"), QStringLiteral("faust")}));
+
+        // 5. Custom app CLV-Z- with no ROM -> allCores()
+        QCOMPARE(CoreRegistry::compatibleCoresForGame(QStringLiteral("CLV-Z-APP01"), {}, QStringLiteral("/bin/sh")).size(),
+                 CoreRegistry::allCores().size());
+    }
+
+    void testConsoleAwareCoreSelection() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        auto idsOf = [](const QVector<CoreInfo>& cores) {
+            QStringList ids;
+            for (const auto& c : cores) ids.append(c.id);
+            return ids;
+        };
+
+        // 1. Importing .nes on SNES_USA defaults to FCEUmm (not Kachikachi)
+        QByteArray nesRom(16 + 16384, '\0');
+        nesRom[0] = 'N';
+        nesRom[1] = 'E';
+        nesRom[2] = 'S';
+        nesRom[3] = 0x1A;
+        nesRom[4] = 1;
+        const QString nesPath = tmp.filePath(QStringLiteral("CrossNes.nes"));
+        {
+            QFile f(nesPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(nesRom);
+        }
+
+        GameLibrary snesLib(tmp.filePath(QStringLiteral("snes_lib")));
+        snesLib.setConsoleType(ConsoleType::SNES_USA);
+        const auto nesOnSnes = snesLib.importRom(nesPath, true, false);
+        QVERIFY(nesOnSnes.desktop.exec.startsWith(QStringLiteral("/bin/fceumm ")));
+        QVERIFY(QFile::exists(QDir(nesOnSnes.directory).filePath(nesOnSnes.code + QStringLiteral(".nes"))));
+
+        // 2. Importing .sfc on NES defaults to snes9x2010 and does NOT convert to .sfrom
+        QByteArray snesRom(0x10000, '\0');
+        std::memcpy(snesRom.data() + 0x7FC0, "CROSS SNES TEST      ", 21);
+        snesRom[0x7FC0 + 21] = 0x20;
+        snesRom[0x7FC0 + 25] = 0x01;
+        snesRom[0x7FC0 + 28] = static_cast<char>(0xCB);
+        snesRom[0x7FC0 + 29] = static_cast<char>(0xED);
+        snesRom[0x7FC0 + 30] = static_cast<char>(0x34);
+        snesRom[0x7FC0 + 31] = static_cast<char>(0x12);
+        const QString sfcPath = tmp.filePath(QStringLiteral("CrossSnes.sfc"));
+        {
+            QFile f(sfcPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(snesRom);
+        }
+
+        GameLibrary nesLib(tmp.filePath(QStringLiteral("nes_lib")));
+        nesLib.setConsoleType(ConsoleType::NES);
+        const auto sfcOnNes = nesLib.importRom(sfcPath, true, false);
+        QVERIFY(sfcOnNes.desktop.exec.startsWith(QStringLiteral("/bin/snes9x2010 ")));
+        QVERIFY(QFile::exists(QDir(sfcOnNes.directory).filePath(sfcOnNes.code + QStringLiteral(".sfc"))));
+        QVERIFY(!QFile::exists(QDir(sfcOnNes.directory).filePath(sfcOnNes.code + QStringLiteral(".sfrom"))));
+
+        // 3. compatibleCoresForGame excludes unavailable built-ins unless dualboot binary is present
+        QCOMPARE(idsOf(CoreRegistry::compatibleCoresForGame(
+                     nesOnSnes.code, nesOnSnes.directory, nesOnSnes.desktop.exec, ConsoleType::SNES_USA)),
+                 (QStringList{QStringLiteral("fceumm"), QStringLiteral("nestopia")}));
+        QCOMPARE(idsOf(CoreRegistry::compatibleCoresForGame(
+                     nesOnSnes.code, nesOnSnes.directory, nesOnSnes.desktop.exec,
+                     ConsoleType::SNES_USA, {QStringLiteral("clover-kachikachi-wr")})),
+                 (QStringList{QStringLiteral("kachikachi"), QStringLiteral("fceumm"), QStringLiteral("nestopia")}));
+
+        QCOMPARE(idsOf(CoreRegistry::compatibleCoresForGame(
+                     sfcOnNes.code, sfcOnNes.directory, sfcOnNes.desktop.exec, ConsoleType::NES)),
+                 (QStringList{QStringLiteral("snes9x2010"), QStringLiteral("snes9x2018"),
+                              QStringLiteral("snes9x"), QStringLiteral("faust")}));
+        QCOMPARE(idsOf(CoreRegistry::compatibleCoresForGame(
+                     sfcOnNes.code, sfcOnNes.directory, sfcOnNes.desktop.exec,
+                     ConsoleType::NES, {QStringLiteral("clover-canoe-shvc-wr")})),
+                 (QStringList{QStringLiteral("canoe"), QStringLiteral("snes9x2010"),
+                              QStringLiteral("snes9x2018"), QStringLiteral("snes9x"), QStringLiteral("faust")}));
+
+        // 4. ConsoleType::Unknown allows both built-ins
+        QCOMPARE(CoreRegistry::defaultCoreForExtension(QStringLiteral("nes"), ConsoleType::Unknown)->id,
+                 QStringLiteral("kachikachi"));
+        QCOMPARE(CoreRegistry::defaultCoreForExtension(QStringLiteral("sfc"), ConsoleType::Unknown)->id,
+                 QStringLiteral("canoe"));
+
+        // 5. missingCoreModuleReminder warns when unavailable built-in is assigned, clears on dualboot
+        const QString kachiExec = QStringLiteral("/bin/clover-kachikachi-wr /var/games/CLV-H-12345/CLV-H-12345.nes");
+        const QString canoeExec = QStringLiteral("/bin/clover-canoe-shvc-wr -rom /var/games/CLV-U-12345/CLV-U-12345.sfrom");
+        QCOMPARE(CoreRegistry::missingCoreModuleReminder(kachiExec, {}, {}, ConsoleType::SNES_USA),
+                 QStringLiteral("Kachikachi is not available on this console; select a RetroArch NES core instead."));
+        QVERIFY(CoreRegistry::missingCoreModuleReminder(
+                    kachiExec, {QStringLiteral("clover-kachikachi-wr")}, {}, ConsoleType::SNES_USA)
+                    .isEmpty());
+        QCOMPARE(CoreRegistry::missingCoreModuleReminder(canoeExec, {}, {}, ConsoleType::NES),
+                 QStringLiteral("Canoe is not available on this console; select a RetroArch SNES core instead."));
+        QVERIFY(CoreRegistry::missingCoreModuleReminder(
+                    canoeExec, {QStringLiteral("clover-canoe-shvc-wr")}, {}, ConsoleType::NES)
+                    .isEmpty());
+
+        // 6. Multi-file .7z archive: compatibilityWarning extracts only the target ROM entry
+        //    (extra files inside the archive must not concatenate and fool S-DD1 payload detection)
+        QProcess check7z;
+        check7z.start(QStringLiteral("7z"), {QStringLiteral("--help")});
+        if (check7z.waitForFinished(3000) && check7z.exitCode() == 0) {
+            const QString multiDir = tmp.filePath(QStringLiteral("CLV-U-MLT7Z"));
+            QVERIFY(QDir().mkpath(multiDir));
+            const QString srcDir = tmp.filePath(QStringLiteral("multi_src"));
+            QVERIFY(QDir().mkpath(srcDir));
+
+            QByteArray sdd1Raw(0x20000, '\0');
+            std::memcpy(sdd1Raw.data() + 0xFFC0, "MULTI SDD1 TEST      ", 21);
+            sdd1Raw[0xFFC0 + 21] = 0x21;
+            sdd1Raw[0xFFC0 + 22] = 0x45; // S-DD1 (unsupported without .sda)
+            sdd1Raw[0xFFC0 + 25] = 0x01;
+            sdd1Raw[0xFFC0 + 28] = static_cast<char>(0xCB);
+            sdd1Raw[0xFFC0 + 29] = static_cast<char>(0xED);
+            sdd1Raw[0xFFC0 + 30] = static_cast<char>(0x34);
+            sdd1Raw[0xFFC0 + 31] = static_cast<char>(0x12);
+            const QByteArray naiveSfrom = GameLibrary::convertSnesRomToSfrom(sdd1Raw);
+
+            const QString innerSfrom = QDir(srcDir).filePath(QStringLiteral("CLV-U-MLT7Z.sfrom"));
+            const QString extraTxt = QDir(srcDir).filePath(QStringLiteral("readme.txt"));
+            {
+                QFile f1(innerSfrom);
+                QVERIFY(f1.open(QIODevice::WriteOnly));
+                f1.write(naiveSfrom);
+                QFile f2(extraTxt);
+                QVERIFY(f2.open(QIODevice::WriteOnly));
+                f2.write(QByteArray(4096, 'X'));
+            }
+            const QString archivePath = QDir(multiDir).filePath(QStringLiteral("CLV-U-MLT7Z.sfrom.7z"));
+            QProcess pack;
+            pack.start(QStringLiteral("7z"), {QStringLiteral("a"), QStringLiteral("-y"), archivePath, innerSfrom, extraTxt});
+            QVERIFY(pack.waitForFinished(10000) && pack.exitCode() == 0);
+
+            GameEntry multiEntry;
+            multiEntry.code = QStringLiteral("CLV-U-MLT7Z");
+            multiEntry.directory = multiDir;
+            multiEntry.desktop.exec = QStringLiteral("/bin/clover-canoe-shvc-wr -rom /var/games/CLV-U-MLT7Z/CLV-U-MLT7Z.sfrom.7z");
+            QCOMPARE(
+                GameLibrary::compatibilityWarning(multiEntry),
+                QStringLiteral("Canoe does not emulate one or more chips used by this file and it will probably not work without a patch or a RetroArch core."));
+        }
+    }
+
+    void testPendingDeletesPersistenceAndPruning() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        GameLibrary lib(tmp.path());
+        lib.setIncludeOriginalGames(false);
+        const GameEntry app1 = lib.createCustomApp(QStringLiteral("Pending App 1"));
+        const GameEntry app2 = lib.createCustomApp(QStringLiteral("Pending App 2"));
+        const GameEntry app3 = lib.createCustomApp(QStringLiteral("Pending App 3"));
+
+        // app1 is checked (true), app2 is unchecked (false), app3 is checked (true)
+        lib.setSelected(app1.code, true);
+        lib.setSelected(app2.code, false);
+        lib.setSelected(app3.code, true);
+
+        const QString jsonPath = QDir(tmp.path()).filePath(QStringLiteral(".pending_delete.json"));
+        QVERIFY(!QFile::exists(jsonPath));
+        QVERIFY(!lib.isPendingDelete(app1.code));
+        QVERIFY(lib.pendingDeleteCodes().isEmpty());
+
+        // Mark pending with their prior selection states (unchecking them as onRemoveClicked does)
+        lib.setSelected(app1.code, false, false);
+        lib.setPendingDelete(app1.code, true, true);
+        // Second call must not overwrite already-saved prevSelected
+        lib.setPendingDelete(app1.code, true, false);
+
+        lib.setSelected(app2.code, false, false);
+        lib.setPendingDelete(app2.code, true, false);
+
+        lib.setSelected(app3.code, false, false);
+        lib.setPendingDelete(app3.code, true, true);
+        lib.saveSelectionState();
+
+        QVERIFY(QFile::exists(jsonPath));
+        QVERIFY(lib.isPendingDelete(app1.code));
+        QVERIFY(lib.isPendingDelete(app2.code));
+        QVERIFY(lib.isPendingDelete(app3.code));
+        QCOMPARE(lib.pendingDeleteCodes().size(), 3);
+
+        // Simulate app restart with a fresh GameLibrary instance
+        GameLibrary reloaded(tmp.path());
+        reloaded.setIncludeOriginalGames(false);
+        reloaded.reload();
+        QVERIFY(reloaded.isPendingDelete(app1.code));
+        QVERIFY(reloaded.isPendingDelete(app2.code));
+        QVERIFY(reloaded.isPendingDelete(app3.code));
+        QCOMPARE(reloaded.pendingDeletePreviousSelection(app1.code), true);
+        QCOMPARE(reloaded.pendingDeletePreviousSelection(app2.code), false);
+        QCOMPARE(reloaded.pendingDeletePreviousSelection(app3.code), true);
+
+        // Removing app3 prunes it from pendingDeletes_
+        QVERIFY(reloaded.removeGame(app3.code));
+        QVERIFY(!reloaded.isPendingDelete(app3.code));
+        QCOMPARE(reloaded.pendingDeleteCodes().size(), 2);
+        QVERIFY(QFile::exists(jsonPath));
+
+        // Cancel pending delete on app1 (prevSelected == true) -> restores selected == true
+        QVERIFY(reloaded.cancelPendingDelete(app1.code));
+        QVERIFY(!reloaded.isPendingDelete(app1.code));
+        QVERIFY(reloaded.findByCode(app1.code) && reloaded.findByCode(app1.code)->selected == true);
+        QVERIFY(QFile::exists(jsonPath));
+
+        // Cancel pending delete on app2 (prevSelected == false) -> restores selected == false and removes file
+        QVERIFY(reloaded.cancelPendingDelete(app2.code));
+        QVERIFY(!reloaded.isPendingDelete(app2.code));
+        QVERIFY(reloaded.findByCode(app2.code) && reloaded.findByCode(app2.code)->selected == false);
+        QVERIFY(reloaded.pendingDeleteCodes().isEmpty());
+        QVERIFY(!QFile::exists(jsonPath));
+    }
+};
+
+QTEST_MAIN(TestGamesSync)
+#include "test_games_sync.moc"

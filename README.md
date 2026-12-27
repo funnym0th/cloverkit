@@ -1,0 +1,146 @@
+<p align="center">
+  <img src="data/icons/cloverkit-banner.svg" alt="CloverKit" width="640">
+</p>
+
+# CloverKit
+
+CloverKit is a Linux desktop manager for NES Classic, Famicom Mini, Famicom
+Mini Shonen Jump, SNES Classic, and Super Famicom Mini consoles running
+`hakchi`. It is written in C++20 with Qt 6 and uses the same USB FEL and SSH
+protocols as Hakchi2-CE, without Wine, Mono, or .NET.
+
+Tested on a physical SNES Classic Edition, including game sync and Controller
+Bridge. The other variants are untested on hardware and follow Hakchi2-CE's
+formats and specifications.
+
+## Screenshots
+
+![Games view with built-in game selected](docs/screenshots/games-original.png)
+![Games view with custom game and Canoe compatibility warning](docs/screenshots/games-custom-warning.png)
+![Console info and storage view](docs/screenshots/console.png)
+![Installed modules view](docs/screenshots/mods.png)
+![Waiting for FEL mode dialog](docs/screenshots/fel-mode.png)
+
+## Features
+
+- Console discovery: detects consoles over USB FEL and SSH/mDNS and displays
+  the system code, hardware ID, boot/kernel/script versions, storage usage, and
+  game and save sizes.
+- Game library: manages built-in and custom games with incremental sync, import
+  from the console, folder splitting, custom folder hierarchies, box art search
+  and download, metadata editing, and core selection.
+- ROM tools: applies IPS/BPS patches and `.7z` compression on import (including
+  Canoe `.sfrom`), edits Canoe SFROM headers and presets, manages Game Genie
+  cheats, and warns about unsupported chips, mappers, PAL/60 Hz mismatches, or
+  missing RetroArch core modules.
+- USB Drive Manager: prepares USB-HOST drives without a console connected, with
+  a mounted volume picker, drag-and-drop import, multi-folder (`000`, `001`,
+  …) splitting, `.7z` compression and decompression, cover art and metadata
+  editing, a platform column, and RetroArch/core reminders.
+- Kernel and backups: installs, repairs, resets, and uninstalls the custom
+  kernel with optional update checks; dumps the stock kernel, partitions, or
+  full NAND; boots the recovery kernel from RAM over FEL; flashes U-Boot or
+  partitions; and runs factory reset.
+- Mods and settings: browses and installs `.hmod` packages from the Mod Hub or
+  local files, and edits reset button combos, epilepsy protection, autofire,
+  Famicom P2 Start, and extra emulator arguments.
+- Save states: imports and exports `.clvs` saves, views thumbnails, and deletes
+  save states.
+- Controller Bridge: forwards console controllers over SSH to `/dev/uinput`.
+- Console tools: captures framebuffer screenshots, opens SSH shell and SFTP
+  shortcuts, exports `dmesg`, switches firmware, manages custom boot splashes
+  (change, save current, disable, reset), and checks udev rules and USB
+  networking in Tools → Connection Troubleshooting.
+
+## Requirements
+
+- Linux with a C++20 compiler
+- CMake 3.21+
+- Qt 6.4+ (`Core`, `Gui`, `Widgets`, `Network`, `Test`)
+- `libssh`, `libusb-1.0`, `zlib`, `pkg-config`
+- Runtime: `p7zip` / `7z` for ROM compression and archive inspection
+
+### Fedora
+
+```sh
+sudo dnf install gcc-c++ cmake pkgconf-pkg-config qt6-qtbase-devel libssh-devel libusb1-devel zlib-ng-compat-devel p7zip-plugins
+```
+
+### Debian / Ubuntu (Debian 12+, Ubuntu 24.04+)
+
+```sh
+sudo apt install g++ cmake pkg-config qt6-base-dev libssh-dev libusb-1.0-0-dev zlib1g-dev p7zip-full
+```
+
+### Arch Linux
+
+```sh
+sudo pacman -S gcc cmake pkgconf qt6-base libssh libusb zlib 7zip
+```
+
+## Build and run
+
+```sh
+cmake -S . -B build
+cmake --build build
+./build/cloverkit
+```
+
+USB FEL and RNDIS access require the bundled udev rules. Install them from
+Tools → Connection Troubleshooting, or manually:
+
+```sh
+sudo cp udev/99-hakchi.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules && sudo udevadm trigger
+```
+
+## Install
+
+```sh
+cmake --install build --prefix /usr/local
+```
+
+This installs the `cloverkit` binary, `.desktop` entry, scalable SVG icon
+(`share/icons/hicolor/scalable/apps/cloverkit.svg`), udev rules
+(`share/cloverkit/udev`), and runtime assets (`share/cloverkit/data`).
+
+## Tests
+
+```sh
+ctest --test-dir build --output-on-failure
+```
+
+The test suite covers FEL packet serialization, remote config parsing, SFROM
+headers, TAR building, folder splitting, ROM patching, Game Genie codes, core
+selection, and sync generation without a console or display server.
+
+## Firmware safety
+
+CloverKit writes to your console's firmware. **Keep your stock kernel backup.**
+
+An interrupted kernel flash can usually be recovered via FEL because FEL lives
+in the SoC BootROM. Lower-level operations (U-Boot flashing, system or NAND
+partition writes, formatting user data, and factory reset) carry more risk. Use
+stable power and never unplug the console during a write.
+
+## Project layout
+
+- `src/core`: console state, settings, task runner, asset management
+- `src/fel`: Allwinner FEL protocol and USB transport
+- `src/shell`: SSH shell and mDNS discovery
+- `src/games`: library, SFROM headers, TAR, folders, Game Genie, ROM patching
+- `src/tasks`: kernel, mod, save, backup, sync, Controller Bridge, and console tools
+- `src/ui`: Qt 6 Widgets dialogs and main window
+- `tests`: unit tests
+- `data`: bundled metadata, icons, patches, and assets derived from Hakchi2-CE
+
+## License and disclaimers
+
+CloverKit is licensed under GPL-3.0. See [LICENSE](LICENSE) and
+[NOTICE.md](NOTICE.md) for third-party attribution, including assets derived
+from Hakchi2-CE and on-demand downloads from Team Shinkansen releases.
+
+CloverKit is independent and is not affiliated with, endorsed by, or sponsored
+by Nintendo or Team Shinkansen. Product names are used only to identify
+compatibility. CloverKit does not include or distribute ROMs, BIOS files,
+firmware dumps, or copyrighted game art.

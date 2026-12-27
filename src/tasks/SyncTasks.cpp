@@ -1,0 +1,750 @@
+#include "tasks/SyncTasks.h"
+#include "games/TarBuilder.h"
+
+#include <QBuffer>
+#include <QDir>
+#include <QDirIterator>
+#include <QFile>
+#include <QFileInfo>
+#include <QImage>
+#include <QHash>
+#include <QProcess>
+#include <QRegularExpression>
+#include <QSet>
+#include <QTemporaryFile>
+#include <cmath>
+
+namespace hakchi::tasks {
+
+bool SyncFileInfo::matches(const SyncFileInfo& other) const {
+    return relativePath == other.relativePath
+        && fileSize == other.fileSize
+        && std::abs(mtimeUnixSec - other.mtimeUnixSec) < 3;
+}
+
+QVector<SyncFileInfo> SyncTasks::parseRemoteStatOutput(const QString& output) {
+    QVector<SyncFileInfo> result;
+    // Matches: "./000/CLV-U-ABCDE/CLV-U-ABCDE.desktop 412 2020-04-03 11:12:31.000000000 +0000"
+    // or without timezone suffix (BusyBox stat)
+    static const QRegularExpression re(
+        QStringLiteral(R"(^(.*?) (\d+) (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)?(?: [+-]\d{4})?$)"),
+        QRegularExpression::MultilineOption);
+
+    auto it = re.globalMatch(output);
+    while (it.hasNext()) {
+        auto m = it.next();
+        SyncFileInfo info;
+        info.relativePath = m.captured(1);
+        info.fileSize = m.captured(2).toLongLong();
+        QDateTime dt = QDateTime::fromString(m.captured(3), QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+        dt.setTimeZone(QTimeZone::utc());
+        info.mtimeUnixSec = dt.isValid() ? dt.toSecsSinceEpoch() : 0;
+        result.push_back(std::move(info));
+    }
+    return result;
+}
+
+namespace {
+QByteArray makeFolderDesktop(const QString& folderCode,
+                             const QString& label,
+                             const QString& targetMenu,
+                             bool hasCustomIcon = false) {
+    const QString iconLine = hasCustomIcon
+        ? QStringLiteral("/var/games/%1/%1.png").arg(folderCode)
+        : QStringLiteral("/usr/share/games/nes/kachikachi/folder.png");
+    QString text = QStringLiteral(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Exec=/bin/chmenu %1\n"
+        "Path=/var/saves/%2\n"
+        "Name=%3\n"
+        "Icon=%4\n\n"
+        "[X-CLOVER Game]\n"
+        "Code=%2\n"
+        "TestID=777\n"
+        "ID=0\n"
+        "Players=1\n"
+        "Simultaneous=0\n"
+        "ReleaseDate=9999-99-99\n"
+        "SaveCount=0\n"
+        "SortRawTitle=%3\n"
+        "SortRawPublisher=ZZZZZZZZZZ\n"
+        "Copyright=\n")
+        .arg(targetMenu, folderCode, label, iconLine);
+    return text.toUtf8();
+}
+
+void appendGameFiles(QVector<SyncFileInfo>& set, const QString& folder, const games::GameEntry& game) {
+    if (game.isOriginal || game.directory.isEmpty()) return;
+    QDir gameDir(game.directory);
+    QDirIterator it(game.directory, QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        it.next();
+        QFileInfo fi = it.fileInfo();
+        QString relInsideGame = gameDir.relativeFilePath(fi.absoluteFilePath());
+
+        SyncFileInfo info;
+        info.relativePath = QStringLiteral("./%1/%2/%3").arg(folder, game.code, relInsideGame);
+        info.fileSize = fi.size();
+        info.mtimeUnixSec = fi.lastModified().toSecsSinceEpoch();
+        info.localPath = fi.absoluteFilePath();
+        set.push_back(std::move(info));
+    }
+}
+
+void buildCustomFolderRecursive(const games::FolderNode& node,
+                                const QString& menuId,
+                                int& nextMenuNum,
+                                int& nextFolderCodeNum,
+                                const QMap<QString, const games::GameEntry*>& selectedByCode,
+                                QSet<QString>& placedCodes,
+                                QVector<SyncFileInfo>& set,
+                                int64_t folderMtime) {
+    // Add subfolder entries
+    for (const auto& sub : node.subfolders) {
+        const QString childMenu = QStringLiteral("%1").arg(nextMenuNum++, 3, 10, QLatin1Char('0'));
+        const QString folderCode = QStringLiteral("CLV-S-%1").arg(nextFolderCodeNum++, 5, 10, QLatin1Char('0'));
+
+        QByteArray iconPng;
+        QByteArray smallPng;
+        bool hasIcon = false;
+        if (!sub.iconPath.isEmpty()) {
+            QImage img(sub.iconPath);
+            if (!img.isNull()) {
+                QImage mainImg = img.scaled(204, 204, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                QImage smallImg = img.scaled(40, 40, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                QBuffer b1(&iconPng);
+                b1.open(QIODevice::WriteOnly);
+                mainImg.save(&b1, "PNG");
+                QBuffer b2(&smallPng);
+                b2.open(QIODevice::WriteOnly);
+                smallImg.save(&b2, "PNG");
+                hasIcon = !iconPng.isEmpty();
+            }
+        }
+
+        SyncFileInfo subEntry;
+        subEntry.relativePath = QStringLiteral("./%1/%2/%2.desktop").arg(menuId, folderCode);
+        subEntry.inlineData = makeFolderDesktop(folderCode, sub.name, childMenu, hasIcon);
+        subEntry.fileSize = subEntry.inlineData.size();
+        subEntry.mtimeUnixSec = folderMtime;
+        set.push_back(std::move(subEntry));
+
+        if (hasIcon) {
+            SyncFileInfo iconEntry;
+            iconEntry.relativePath = QStringLiteral("./%1/%2/%2.png").arg(menuId, folderCode);
+            iconEntry.inlineData = iconPng;
+            iconEntry.fileSize = iconPng.size();
+            iconEntry.mtimeUnixSec = folderMtime;
+            set.push_back(std::move(iconEntry));
+
+            if (!smallPng.isEmpty()) {
+                SyncFileInfo smallEntry;
+                smallEntry.relativePath = QStringLiteral("./%1/%2/%2_small.png").arg(menuId, folderCode);
+                smallEntry.inlineData = smallPng;
+                smallEntry.fileSize = smallPng.size();
+                smallEntry.mtimeUnixSec = folderMtime;
+                set.push_back(std::move(smallEntry));
+            }
+        }
+
+        // Back button inside childMenu pointing to menuId
+        SyncFileInfo backEntry;
+        backEntry.relativePath = QStringLiteral("./%1/CLV-S-00000/CLV-S-00000.desktop").arg(childMenu);
+        backEntry.inlineData = makeFolderDesktop(QStringLiteral("CLV-S-00000"), QStringLiteral("Back"), menuId);
+        backEntry.fileSize = backEntry.inlineData.size();
+        backEntry.mtimeUnixSec = folderMtime;
+        set.push_back(std::move(backEntry));
+
+        buildCustomFolderRecursive(sub, childMenu, nextMenuNum, nextFolderCodeNum,
+                                   selectedByCode, placedCodes, set, folderMtime);
+    }
+
+    // Add games explicitly assigned to this folder
+    for (const QString& code : node.gameCodes) {
+        auto it = selectedByCode.constFind(code);
+        if (it != selectedByCode.constEnd()) {
+            appendGameFiles(set, menuId, *it.value());
+            placedCodes.insert(code);
+        }
+    }
+}
+
+void mapCustomFolderMenusRecursive(const games::FolderNode& node,
+                                   const QString& menuId,
+                                   int& nextMenuNum,
+                                   QHash<QString, QString>& menuByCode) {
+    for (const auto& sub : node.subfolders) {
+        const QString childMenu = QStringLiteral("%1").arg(nextMenuNum++, 3, 10, QLatin1Char('0'));
+        mapCustomFolderMenusRecursive(sub, childMenu, nextMenuNum, menuByCode);
+    }
+    for (const QString& code : node.gameCodes) {
+        if (!menuByCode.contains(code)) {
+            menuByCode.insert(code, menuId);
+        }
+    }
+}
+
+QString folderNameForIndex(int gameIndex, int totalSelected, int maxPerFolder) {
+    if (maxPerFolder <= 0 || totalSelected <= maxPerFolder) {
+        return QStringLiteral("000");
+    }
+    int page = (gameIndex / maxPerFolder) + 1;
+    return QStringLiteral("%1").arg(page, 3, 10, QLatin1Char('0'));
+}
+} // namespace
+
+QVector<SyncFileInfo> SyncTasks::buildLocalSyncSet(const games::GameLibrary& library, const SyncOptions& opts) {
+    QVector<const games::GameEntry*> selectedGames;
+    for (const auto& g : library.games()) {
+        if (g.selected) selectedGames.push_back(&g);
+    }
+
+    const int totalSelected = selectedGames.size();
+    const bool split = (opts.maxGamesPerFolder > 0 && totalSelected > opts.maxGamesPerFolder);
+    const int numPages = split ? ((totalSelected + opts.maxGamesPerFolder - 1) / opts.maxGamesPerFolder) : 0;
+
+    QVector<SyncFileInfo> set;
+    const int64_t folderMtime = 1585912351; // Stable timestamp so folder entries don't re-upload unnecessarily
+
+    if (opts.customFolders.enabled) {
+        QMap<QString, const games::GameEntry*> selectedByCode;
+        for (const auto* g : selectedGames) {
+            selectedByCode.insert(g->code, g);
+        }
+        int nextMenuNum = 1;
+        int nextFolderCodeNum = 1;
+        QSet<QString> placedCodes;
+        buildCustomFolderRecursive(opts.customFolders.root, QStringLiteral("000"),
+                                   nextMenuNum, nextFolderCodeNum,
+                                   selectedByCode, placedCodes, set, folderMtime);
+        // Any selected custom game not assigned to a folder goes into Home (000)
+        for (const auto* g : selectedGames) {
+            if (!placedCodes.contains(g->code)) {
+                appendGameFiles(set, QStringLiteral("000"), *g);
+            }
+        }
+        return set;
+    }
+
+    if (split) {
+        for (int p = 1; p <= numPages; ++p) {
+            QString pageDir = QStringLiteral("%1").arg(p, 3, 10, QLatin1Char('0'));
+            QString folderCode = QStringLiteral("CLV-S-%1").arg(p, 5, 10, QLatin1Char('0'));
+
+            // Entry in root 000/ pointing to page p
+            SyncFileInfo pageEntry;
+            pageEntry.relativePath = QStringLiteral("./000/%1/%1.desktop").arg(folderCode);
+            pageEntry.inlineData = makeFolderDesktop(folderCode, QStringLiteral("Page %1").arg(p), pageDir);
+            pageEntry.fileSize = pageEntry.inlineData.size();
+            pageEntry.mtimeUnixSec = folderMtime;
+            set.push_back(std::move(pageEntry));
+
+            // Back entry inside page p pointing back to 000
+            SyncFileInfo backEntry;
+            backEntry.relativePath = QStringLiteral("./%1/CLV-S-00000/CLV-S-00000.desktop").arg(pageDir);
+            backEntry.inlineData = makeFolderDesktop(QStringLiteral("CLV-S-00000"), QStringLiteral("Back"), QStringLiteral("000"));
+            backEntry.fileSize = backEntry.inlineData.size();
+            backEntry.mtimeUnixSec = folderMtime;
+            set.push_back(std::move(backEntry));
+        }
+    }
+
+    for (int idx = 0; idx < selectedGames.size(); ++idx) {
+        const auto& game = *selectedGames[idx];
+        if (game.isOriginal || game.directory.isEmpty()) continue;
+
+        const QString folder = folderNameForIndex(idx, totalSelected, opts.maxGamesPerFolder);
+        QDir gameDir(game.directory);
+        QDirIterator it(game.directory, QDir::Files, QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            it.next();
+            QFileInfo fi = it.fileInfo();
+            QString relInsideGame = gameDir.relativeFilePath(fi.absoluteFilePath());
+
+            SyncFileInfo info;
+            info.relativePath = QStringLiteral("./%1/%2/%3").arg(folder, game.code, relInsideGame);
+            info.fileSize = fi.size();
+            info.mtimeUnixSec = fi.lastModified().toSecsSinceEpoch();
+            info.localPath = fi.absoluteFilePath();
+            set.push_back(std::move(info));
+        }
+    }
+    return set;
+}
+
+QSet<QString> SyncTasks::listRemoteGameCodes(core::HakchiManager* mgr) {
+    QSet<QString> codes;
+    if (!mgr || !mgr->shell()->isOnline()) return codes;
+
+    const QString remotePath = mgr->info().remoteGameSyncPath;
+    const QString cmd = QStringLiteral(
+        R"sh(find %1 -name 'CLV-*.desktop' -exec basename {} .desktop \; 2>/dev/null)sh")
+        .arg(core::escapeShellArg(remotePath));
+
+    try {
+        const QString out = mgr->shell()->executeSimple(cmd, 4000, false);
+        for (const QString& line : out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+            const QString code = line.trimmed();
+            if (code.startsWith(QStringLiteral("CLV-"))) {
+                codes.insert(code);
+            }
+        }
+    } catch (...) {
+    }
+    return codes;
+}
+
+bool SyncTasks::cacheOriginalBoxArt(core::HakchiManager* mgr,
+                                    games::GameLibrary* library,
+                                    core::TaskContext& ctx) {
+    if (!mgr->shell()->isOnline() || core::isMd(mgr->info().detectedConsole)) {
+        return true;
+    }
+
+    QString gamesCloverPath = mgr->shell()->executeSimple(
+        QStringLiteral(R"sh(hakchi eval 'echo "$squashfs$gamepath"')sh"), 2000, false);
+    if (gamesCloverPath.isEmpty()
+        || mgr->shell()->executeSimple(
+               QStringLiteral(R"sh([ -d %1 ] && echo YES || echo NO)sh").arg(core::escapeShellArg(gamesCloverPath)),
+               2000, false)
+               != QStringLiteral("YES")) {
+        gamesCloverPath = core::gamesSquashFsPath(mgr->info().detectedConsole);
+    }
+    if (gamesCloverPath.isEmpty()) {
+        return false;
+    }
+
+    const QString cacheRoot = library->cacheDir();
+    QDir().mkpath(cacheRoot);
+
+    ctx.setStatus(QStringLiteral("Caching original box art..."));
+    QTemporaryFile tmpTar;
+    if (!tmpTar.open()) return false;
+
+    int64_t bytesRead = 0;
+    const QString cmd = QStringLiteral("cd %1 && tar -c CLV-P-*/*.png 2>/dev/null").arg(core::escapeShellArg(gamesCloverPath));
+    int rc = mgr->shell()->executeStream(
+        cmd,
+        {},
+        [&](const char* data, size_t len) -> bool {
+            if (tmpTar.write(data, static_cast<qint64>(len)) != static_cast<qint64>(len)) return false;
+            bytesRead += static_cast<int64_t>(len);
+            ctx.setProgress(bytesRead, 0);
+            return true;
+        },
+        nullptr,
+        0,
+        false,
+        nullptr,
+        [&ctx]() { return ctx.isCancelled(); });
+
+    tmpTar.flush();
+    if (rc != 0 || bytesRead == 0) {
+        return false;
+    }
+
+    QProcess tarProc;
+    tarProc.start(QStringLiteral("tar"), {QStringLiteral("-xf"), tmpTar.fileName(), QStringLiteral("-C"), cacheRoot});
+    if (!tarProc.waitForFinished(-1) || tarProc.exitStatus() != QProcess::NormalExit || tarProc.exitCode() != 0) {
+        return false;
+    }
+
+    ctx.log(QStringLiteral("Cached original box art (%1 KB).").arg(bytesRead / 1024));
+    return true;
+}
+
+bool SyncTasks::importGamesFromConsole(core::HakchiManager* mgr,
+                                       games::GameLibrary* library,
+                                       core::TaskContext& ctx,
+                                       bool onlyMissing) {
+    if (!library) return false;
+    return importGamesFromConsole(mgr, library->libraryDir(), ctx, onlyMissing);
+}
+
+bool SyncTasks::importGamesFromConsole(core::HakchiManager* mgr,
+                                       const QString& libraryDir,
+                                       core::TaskContext& ctx,
+                                       bool onlyMissing) {
+    if (!mgr->shell()->isOnline()) {
+        ctx.log(QStringLiteral("Console is not connected."));
+        return false;
+    }
+
+    const QString basePath = mgr->info().remoteGameSyncPath;
+    const QString sysCode = mgr->info().systemCode;
+
+    // Prefer Linked Sync .storage directory when present (contains all real game folders without symlink clutter)
+    QString sourcePath = basePath;
+    const QStringList candidates = {
+        sysCode.isEmpty() ? QString() : (basePath + QLatin1Char('/') + sysCode + QStringLiteral("/.storage")),
+        basePath + QStringLiteral("/.storage"),
+        sysCode.isEmpty() ? QString() : (basePath + QLatin1Char('/') + sysCode),
+    };
+    for (const QString& cand : candidates) {
+        if (cand.isEmpty()) continue;
+        // Skip empty leftover .storage directories (must contain at least one custom CLV-*.desktop)
+        const QString checkCmd = QStringLiteral(
+            R"sh(if [ -d %1 ] && find %1 -name 'CLV-*.desktop' 2>/dev/null | grep -vE '/CLV-[SP]-' | grep -q .; then echo YES; else echo NO; fi)sh")
+            .arg(core::escapeShellArg(cand));
+        if (mgr->shell()->executeSimple(checkCmd, 4000, false) == QStringLiteral("YES")) {
+            sourcePath = cand;
+            break;
+        }
+    }
+
+    ctx.setStatus(QStringLiteral("Importing games from console..."));
+    ctx.log(QStringLiteral("Reading games from %1...").arg(sourcePath));
+
+    QTemporaryFile tmpTar;
+    if (!tmpTar.open()) {
+        ctx.log(QStringLiteral("Failed to create temporary archive."));
+        return false;
+    }
+
+    int64_t bytesRead = 0;
+    const QString cmd = QStringLiteral("tar -cC %1 .").arg(core::escapeShellArg(sourcePath));
+    int rc = mgr->shell()->executeStream(
+        cmd,
+        {},
+        [&](const char* data, size_t len) -> bool {
+            if (tmpTar.write(data, static_cast<qint64>(len)) != static_cast<qint64>(len)) {
+                return false;
+            }
+            bytesRead += static_cast<int64_t>(len);
+            ctx.setProgress(bytesRead, 0);
+            return true;
+        },
+        nullptr,
+        0,
+        true,
+        nullptr,
+        [&ctx]() { return ctx.isCancelled(); });
+
+    tmpTar.flush();
+    if (rc != 0 || bytesRead == 0) {
+        ctx.log(QStringLiteral("No games found on console."));
+        return false;
+    }
+
+    ctx.setStatus(QStringLiteral("Extracting games into local library..."));
+
+    QString stagingDir = QDir::temp().filePath(QStringLiteral("hakchi-import-%1").arg(QDateTime::currentMSecsSinceEpoch()));
+    QDir().mkpath(stagingDir);
+
+    QProcess tarProc;
+    tarProc.start(QStringLiteral("tar"), {QStringLiteral("-xf"), tmpTar.fileName(), QStringLiteral("-C"), stagingDir});
+    if (!tarProc.waitForFinished(-1) || tarProc.exitStatus() != QProcess::NormalExit || tarProc.exitCode() != 0) {
+        QDir(stagingDir).removeRecursively();
+        ctx.log(QStringLiteral("Failed to extract games archive."));
+        return false;
+    }
+
+    int importedCount = 0;
+    // Include QDir::Hidden so `.storage/` subdirectories are never skipped!
+    QDirIterator it(stagingDir, QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        QString dirPath = it.next();
+        QFileInfo dirInfo(dirPath);
+        if (dirInfo.isSymLink()) continue;
+
+        QString dirName = dirInfo.fileName();
+        // Skip folder entries (CLV-S-*) and stock built-in games (CLV-P-*)
+        if (!dirName.startsWith(QStringLiteral("CLV-"))
+            || dirName.startsWith(QStringLiteral("CLV-S-"))
+            || dirName.startsWith(QStringLiteral("CLV-P-"))) {
+            continue;
+        }
+        if (!QFile::exists(QDir(dirPath).filePath(dirName + QStringLiteral(".desktop")))) continue;
+
+        QString destDir = QDir(libraryDir).filePath(dirName);
+        if (onlyMissing && QDir(destDir).exists()) {
+            continue;
+        }
+        QDir(destDir).removeRecursively();
+        if (QDir().rename(dirPath, destDir)) {
+            ++importedCount;
+        } else {
+            QDir().mkpath(destDir);
+            QDirIterator copyIt(dirPath, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
+            while (copyIt.hasNext()) {
+                QString srcFile = copyIt.next();
+                QString rel = QDir(dirPath).relativeFilePath(srcFile);
+                QString dstFile = QDir(destDir).filePath(rel);
+                QDir().mkpath(QFileInfo(dstFile).absolutePath());
+                QFile::copy(srcFile, dstFile);
+            }
+            ++importedCount;
+        }
+    }
+
+    QDir(stagingDir).removeRecursively();
+    ctx.log(QStringLiteral("Imported %1 custom game(s) from console.").arg(importedCount));
+    return true;
+}
+
+bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
+                              const games::GameLibrary& library,
+                              core::TaskContext& ctx,
+                              const SyncOptions& opts) {
+    if (!mgr->shell()->isOnline()) {
+        ctx.log(QStringLiteral("Console is not connected."));
+        return false;
+    }
+
+    const QVector<SyncFileInfo> localSet = buildLocalSyncSet(library, opts);
+    int64_t totalLocalBytes = 0;
+    for (const auto& f : localSet) {
+        totalLocalBytes += f.fileSize;
+    }
+
+    QString uploadPath = mgr->info().remoteGameSyncPath;
+    if (opts.separateGameStorage && !mgr->info().systemCode.isEmpty()) {
+        uploadPath += QLatin1Char('/') + mgr->info().systemCode;
+    }
+    ctx.setStatus(QStringLiteral("Checking free space..."));
+    mgr->refreshMemoryStats();
+    const int64_t avail =
+        mgr->info().memoryStats.availableForGames(mgr->info().detectedConsole, opts.separateGameStorage);
+    if (avail >= 0 && totalLocalBytes > avail) {
+        ctx.log(QStringLiteral("Not enough free space on console (need %1 MB, available %2 MB).")
+                    .arg(totalLocalBytes / (1024.0 * 1024.0), 0, 'f', 1)
+                    .arg(avail / (1024.0 * 1024.0), 0, 'f', 1));
+        return false;
+    }
+
+    // Always restore UI & remount games even if an error occurs
+    auto finishTransfer = [&]() {
+        try {
+            if (mgr->shell()->isOnline()) {
+                mgr->shell()->executeSimple(QStringLiteral("hakchi overmount_games; uistart"), 4000, false);
+                mgr->refreshMemoryStats();
+            }
+        } catch (...) {
+        }
+    };
+
+    try {
+        ctx.setStatus(QStringLiteral("Preparing console..."));
+        mgr->showSplashScreen();
+        mgr->shell()->executeSimple(QStringLiteral(R"sh(hakchi eval 'umount "$gamepath"')sh"), 3000, false);
+
+        ctx.setStatus(QStringLiteral("Calculating differences..."));
+        const QString escapedUploadPath = core::escapeShellArg(uploadPath);
+        const QString statCmd = QStringLiteral(
+            "mkdir -p %1 && cd %1 && find . -type f -exec stat -c '%n %s %y' {} +")
+            .arg(escapedUploadPath);
+        const QString remoteRaw = mgr->shell()->executeSimple(statCmd, 15000, true);
+        const QVector<SyncFileInfo> remoteSet = parseRemoteStatOutput(remoteRaw);
+
+        QHash<QString, SyncFileInfo> remoteByPath;
+        for (const auto& f : remoteSet) remoteByPath.insert(f.relativePath, f);
+
+        // 1. Remove ONLY custom games that are explicitly unchecked in the local library
+        QStringList uncheckedCodes;
+        for (const auto& g : library.games()) {
+            if (!g.isOriginal && !g.selected) {
+                uncheckedCodes << g.code;
+            }
+        }
+        if (!uncheckedCodes.isEmpty()) {
+            ctx.setStatus(QStringLiteral("Removing %1 unchecked game(s)...").arg(uncheckedCodes.size()));
+            QString rmScript;
+            for (const QString& code : uncheckedCodes) {
+                rmScript += QStringLiteral("find %1 -name %2 -exec rm -rf {} + 2>/dev/null || true\n")
+                                .arg(escapedUploadPath,
+                                     core::escapeShellArg(code));
+            }
+            const int rmRc = mgr->shell()->execute(QStringLiteral("sh"), rmScript.toUtf8(), nullptr, nullptr, 15000, false);
+            if (rmRc != 0) {
+                ctx.log(QStringLiteral("Warning: failed to remove one or more unchecked games (exit %1).").arg(rmRc));
+            }
+        }
+
+        // 2. Upload new/modified files for checked games
+        QVector<SyncFileInfo> toUpload;
+        for (const auto& lf : localSet) {
+            auto it = remoteByPath.constFind(lf.relativePath);
+            if (it == remoteByPath.constEnd() || !lf.matches(*it)) {
+                toUpload.push_back(lf);
+            }
+        }
+
+        if (toUpload.isEmpty()) {
+            ctx.log(QStringLiteral("Console is already up to date (0 files to upload)."));
+        } else {
+            ctx.setStatus(QStringLiteral("Packing %1 file(s)...").arg(toUpload.size()));
+            games::TarBuilder tar;
+            for (const auto& f : toUpload) {
+                if (ctx.isCancelled()) {
+                    finishTransfer();
+                    return false;
+                }
+                if (!f.inlineData.isEmpty()) {
+                    tar.addFile(f.relativePath, f.inlineData, f.mtimeUnixSec);
+                } else {
+                    tar.addFileFromDisk(f.relativePath, f.localPath);
+                }
+            }
+            QByteArray tarPayload = tar.finish();
+
+            ctx.setStatus(QStringLiteral("Synchronizing games..."));
+            ctx.log(QStringLiteral("Uploading %1 file(s) (%2 MB)...")
+                        .arg(toUpload.size())
+                        .arg(tarPayload.size() / (1024.0 * 1024.0), 0, 'f', 2));
+
+            mgr->shell()->executeStream(
+                QStringLiteral("tar -xC %1").arg(core::escapeShellArg(uploadPath)),
+                tarPayload,
+                nullptr,
+                nullptr,
+                0,
+                true,
+                [&ctx](int64_t done, int64_t total) { ctx.setProgress(done, total); },
+                [&ctx]() { return ctx.isCancelled(); });
+        }
+
+        // 3. Create symlinks for selected built-in original games (1:1 with Hakchi2-CE LinkGames)
+        const QString origBase = core::gamesSquashFsPath(mgr->info().detectedConsole);
+        if (!origBase.isEmpty()) {
+            QVector<const games::GameEntry*> selectedGames;
+            for (const auto& g : library.games()) {
+                if (g.selected) selectedGames.push_back(&g);
+            }
+            QHash<QString, QString> customMenuByCode;
+            if (opts.customFolders.enabled) {
+                int nextMenuNum = 1;
+                mapCustomFolderMenusRecursive(opts.customFolders.root, QStringLiteral("000"),
+                                              nextMenuNum, customMenuByCode);
+            }
+            const int totalSelected = selectedGames.size();
+            QString linkScript;
+            bool hasOriginals = false;
+            for (int idx = 0; idx < totalSelected; ++idx) {
+                const auto& g = *selectedGames[idx];
+                if (!g.isOriginal) continue;
+                hasOriginals = true;
+                const QString folder = opts.customFolders.enabled
+                    ? customMenuByCode.value(g.code, QStringLiteral("000"))
+                    : folderNameForIndex(idx, totalSelected, opts.maxGamesPerFolder);
+                const QString targetDir = uploadPath + QLatin1Char('/') + folder;
+                linkScript += QStringLiteral("mkdir -p %1 && ln -sfn %2 %3\n")
+                                  .arg(core::escapeShellArg(targetDir),
+                                       core::escapeShellArg(origBase + QLatin1Char('/') + g.code),
+                                       core::escapeShellArg(targetDir + QLatin1Char('/') + g.code));
+            }
+            if (hasOriginals) {
+                ctx.setStatus(QStringLiteral("Linking original games..."));
+                mgr->shell()->execute(QStringLiteral("sh"), linkScript.toUtf8(), nullptr, nullptr, 10000, false);
+            }
+        }
+
+        // 4. Clean up empty game directories (BusyBox find lacks -empty / -delete)
+        ctx.setStatus(QStringLiteral("Cleaning up..."));
+        mgr->shell()->executeSimple(
+            QStringLiteral(R"sh(find %1 -mindepth 1 -depth -type d -exec rmdir {} \; 2>/dev/null || true)sh").arg(escapedUploadPath),
+            5000, false);
+
+        finishTransfer();
+        ctx.log(QStringLiteral("Synchronization complete."));
+        return true;
+    } catch (...) {
+        finishTransfer();
+        throw;
+    }
+}
+
+bool SyncTasks::removeGameFromConsole(core::HakchiManager* mgr,
+                                      const QString& gameCode,
+                                      core::TaskContext& ctx) {
+    if (!mgr->shell()->isOnline() || gameCode.isEmpty() || !gameCode.startsWith(QStringLiteral("CLV-"))) {
+        return false;
+    }
+
+    const QString basePath = mgr->info().remoteGameSyncPath;
+    ctx.setStatus(QStringLiteral("Removing %1 from console...").arg(gameCode));
+    mgr->shell()->executeSimple(QStringLiteral(R"sh(hakchi eval 'umount "$gamepath"')sh"), 3000, false);
+
+    const QString rmCmd = QStringLiteral(
+        R"sh(find %1 -name %2 -exec rm -rf {} + 2>/dev/null || true)sh")
+        .arg(core::escapeShellArg(basePath), core::escapeShellArg(gameCode));
+    mgr->shell()->executeSimple(rmCmd, 10000, false);
+
+    mgr->shell()->executeSimple(QStringLiteral("hakchi overmount_games; uistart"), 4000, false);
+    mgr->refreshMemoryStats();
+    ctx.log(QStringLiteral("Removed %1 from console.").arg(gameCode));
+    return true;
+}
+
+bool SyncTasks::exportToDirectory(const games::GameLibrary& library,
+                                  const QString& exportRootDir,
+                                  core::TaskContext& ctx,
+                                  const SyncOptions& opts) {
+    const QString gamesTarget = QDir(exportRootDir).filePath(QStringLiteral("hakchi/games"));
+    QDir().mkpath(gamesTarget);
+
+    const QVector<SyncFileInfo> localSet = buildLocalSyncSet(library, opts);
+    int64_t totalBytes = 0;
+    for (const auto& f : localSet) totalBytes += f.fileSize;
+
+    ctx.setStatus(QStringLiteral("Exporting games..."));
+    int64_t copiedBytes = 0;
+
+    for (const auto& f : localSet) {
+        if (ctx.isCancelled()) return false;
+        QString rel = f.relativePath;
+        if (rel.startsWith(QStringLiteral("./"))) rel.remove(0, 2);
+
+        QString destPath = QDir(gamesTarget).filePath(rel);
+        QFileInfo dstInfo(destPath);
+        if (dstInfo.exists()
+            && dstInfo.size() == f.fileSize
+            && std::abs(dstInfo.lastModified().toSecsSinceEpoch() - f.mtimeUnixSec) < 3) {
+            copiedBytes += f.fileSize;
+            ctx.setProgress(copiedBytes, totalBytes);
+            continue;
+        }
+
+        QDir().mkpath(dstInfo.absolutePath());
+        QFile::remove(destPath);
+        if (!f.inlineData.isEmpty()) {
+            QFile out(destPath);
+            if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+            out.write(f.inlineData);
+        } else if (opts.linkedExport) {
+            // Linked export: store single copy in hakchi/games/.storage/<code/file> and symlink into folder
+            const int firstSlash = rel.indexOf(QLatin1Char('/'));
+            const QString storageRel = (firstSlash > 0) ? rel.mid(firstSlash + 1) : rel;
+            const QString storagePath = QDir(gamesTarget).filePath(QStringLiteral(".storage/") + storageRel);
+            QFileInfo storageInfo(storagePath);
+            if (!storageInfo.exists() || storageInfo.size() != f.fileSize) {
+                QDir().mkpath(storageInfo.absolutePath());
+                QFile::remove(storagePath);
+                if (!QFile::copy(f.localPath, storagePath)) {
+                    ctx.log(QStringLiteral("Failed to copy %1").arg(rel));
+                    return false;
+                }
+            }
+            const QString relTarget = QDir(QFileInfo(destPath).absolutePath()).relativeFilePath(storagePath);
+            if (!QFile::link(relTarget, destPath)) {
+                // Fallback to direct copy on filesystems without symlink support (e.g. FAT32),
+                // removing the unused .storage copy so files are not duplicated twice.
+                if (!QFile::copy(storagePath, destPath)) {
+                    ctx.log(QStringLiteral("Failed to link/copy %1").arg(rel));
+                    return false;
+                }
+                QFile::remove(storagePath);
+            }
+        } else if (!QFile::copy(f.localPath, destPath)) {
+            ctx.log(QStringLiteral("Failed to copy %1").arg(rel));
+            return false;
+        }
+        copiedBytes += f.fileSize;
+        ctx.setProgress(copiedBytes, totalBytes);
+    }
+
+    ctx.log(QStringLiteral("Exported %1 file(s) to %2").arg(localSet.size()).arg(gamesTarget));
+    return true;
+}
+
+} // namespace hakchi::tasks

@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="icons/cloverkit.svg">../data/icons/cloverkit.svg</file>
+    </qresource>
+</RCC>

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=CloverKit
+Comment=Manage NES and SNES Classic consoles
+Exec=cloverkit
+Icon=cloverkit
+Terminal=false
+Categories=Game;Utility;Qt;
+Keywords=cloverkit;hakchi;snes;nes;classic;mini;nintendo;
