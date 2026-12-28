@@ -159,6 +159,10 @@ install(TARGETS cloverkit RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES data/cloverkit.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES data/icons/cloverkit.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
 install(FILES udev/99-hakchi.rules DESTINATION ${CMAKE_INSTALL_DATADIR}/cloverkit/udev)
+option(CLOVERKIT_INSTALL_UDEV_RULES "Install udev rules to <prefix>/lib/udev/rules.d" ON)
+if(CLOVERKIT_INSTALL_UDEV_RULES)
+    install(FILES udev/99-hakchi.rules DESTINATION lib/udev/rules.d)
+endif()
 install(FILES
     data/fes1.bin
     data/splash.gz
@@ -172,3 +176,45 @@ install(DIRECTORY data/patches DESTINATION ${CMAKE_INSTALL_DATADIR}/cloverkit/da
 install(DIRECTORY data/mods DESTINATION ${CMAKE_INSTALL_DATADIR}/cloverkit/data)
 install(DIRECTORY data/tools DESTINATION ${CMAKE_INSTALL_DATADIR}/cloverkit/data)
 install(FILES LICENSE NOTICE.md DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/cloverkit)
+
+# CPack packaging (.rpm / .deb)
+set(CPACK_PACKAGE_NAME "cloverkit")
+set(CPACK_PACKAGE_VENDOR "CloverKit")
+set(CPACK_PACKAGE_CONTACT "https://github.com/funnym0th/cloverkit")
+set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/funnym0th/cloverkit")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Linux desktop manager for NES and SNES Classic Mini consoles")
+set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+set(CPACK_PACKAGING_INSTALL_PREFIX "/usr")
+set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
+
+# RPM (Fedora / RHEL)
+set(CPACK_RPM_FILE_NAME "RPM-DEFAULT")
+set(CPACK_RPM_PACKAGE_RELEASE "1")
+set(CPACK_RPM_PACKAGE_LICENSE "GPL-3.0-only")
+set(CPACK_RPM_PACKAGE_GROUP "Amusements/Games")
+set(CPACK_RPM_PACKAGE_URL "https://github.com/funnym0th/cloverkit")
+set(CPACK_RPM_PACKAGE_DESCRIPTION "CloverKit is a native Linux desktop manager for NES Classic, Famicom Mini, Famicom Mini Shonen Jump, SNES Classic, and Super Famicom Mini consoles running hakchi.")
+set(CPACK_RPM_PACKAGE_RECOMMENDS "p7zip-plugins")
+set(CPACK_RPM_POST_INSTALL_SCRIPT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/packaging/postinst")
+set(CPACK_RPM_POST_UNINSTALL_SCRIPT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/packaging/postrm")
+set(CPACK_RPM_EXCLUDE_FROM_AUTO_FILELIST_ADDITION
+    /usr/lib/udev
+    /usr/lib/udev/rules.d
+    /usr/share/applications
+    /usr/share/icons
+    /usr/share/icons/hicolor
+    /usr/share/icons/hicolor/scalable
+    /usr/share/icons/hicolor/scalable/apps
+    /usr/share/licenses)
+
+# DEB (Debian / Ubuntu)
+set(CPACK_DEBIAN_FILE_NAME "DEB-DEFAULT")
+set(CPACK_DEBIAN_PACKAGE_SECTION "games")
+set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/funnym0th/cloverkit")
+set(CPACK_DEBIAN_PACKAGE_DESCRIPTION "Linux desktop manager for NES and SNES Classic Mini consoles\n CloverKit manages NES Classic, Famicom Mini, Famicom Mini Shonen Jump,\n SNES Classic, and Super Famicom Mini consoles running hakchi over USB FEL and SSH.")
+set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "p7zip-full")
+set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
+    "${CMAKE_CURRENT_SOURCE_DIR}/packaging/postinst;${CMAKE_CURRENT_SOURCE_DIR}/packaging/postrm")
+
+include(CPack)

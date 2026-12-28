@@ -177,8 +177,10 @@ QString LinuxSetupDialog::detectUnconfiguredUsbConnection(QString* outDevice) co
 }
 
 void LinuxSetupDialog::refreshStatus() {
-    // 1. Check udev rule
-    const bool hasUdev = QFile::exists(QStringLiteral("/etc/udev/rules.d/99-hakchi.rules"));
+    // 1. Check udev rule (manual /etc install or distro package /usr/lib|/lib)
+    const bool hasUdev = QFile::exists(QStringLiteral("/etc/udev/rules.d/99-hakchi.rules"))
+                      || QFile::exists(QStringLiteral("/usr/lib/udev/rules.d/99-hakchi.rules"))
+                      || QFile::exists(QStringLiteral("/lib/udev/rules.d/99-hakchi.rules"));
     if (hasUdev) {
         udevIcon_->setPixmap(QIcon::fromTheme(QStringLiteral("dialog-ok-apply")).pixmap(24, 24));
         udevTitle_->setText(QStringLiteral("USB udev rule installed"));
