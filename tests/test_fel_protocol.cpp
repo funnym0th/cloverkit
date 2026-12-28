@@ -104,12 +104,24 @@ private slots:
         writeLe32(&hdr[24], 0);
         writeLe32(&hdr[36], 2048);       // page_size
         writeLe32(&hdr[40], 0);
-        QVERIFY_THROWS_EXCEPTION(std::runtime_error, calcKernelSize(hdr));
+        bool threw1 = false;
+        try {
+            (void)calcKernelSize(hdr);
+        } catch (const std::runtime_error&) {
+            threw1 = true;
+        }
+        QVERIFY(threw1);
 
         // 2. Sum of sections overflowing uint32_t total bytes
         writeLe32(&hdr[8], 0x80000000u);
         writeLe32(&hdr[16], 0x80000000u);
-        QVERIFY_THROWS_EXCEPTION(std::runtime_error, calcKernelSize(hdr));
+        bool threw2 = false;
+        try {
+            (void)calcKernelSize(hdr);
+        } catch (const std::runtime_error&) {
+            threw2 = true;
+        }
+        QVERIFY(threw2);
     }
 };
 

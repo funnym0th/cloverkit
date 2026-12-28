@@ -50,6 +50,7 @@ jobs:
 
   build-fedora:
     name: Build & Test (Fedora)
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     container: fedora:latest
     steps:

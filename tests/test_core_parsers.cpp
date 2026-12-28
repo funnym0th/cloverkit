@@ -90,13 +90,25 @@ private slots:
                  expected);
 
         // 2. Empty path rejected
-        QVERIFY_THROWS_EXCEPTION(std::invalid_argument, tb.addFile(QStringLiteral("/"), expected, 1700000000));
+        bool threwEmpty = false;
+        try {
+            tb.addFile(QStringLiteral("/"), expected, 1700000000);
+        } catch (const std::invalid_argument&) {
+            threwEmpty = true;
+        }
+        QVERIFY(threwEmpty);
 
         // 3. Truncated / huge octal size rejected cleanly
         std::vector<uint8_t> badTar(1024, 0);
         std::memcpy(badTar.data(), "test.bin", 8);
         std::memcpy(badTar.data() + 124, "77777777777", 11);
-        QVERIFY_THROWS_EXCEPTION(std::runtime_error, HakchiAssets::extractFromTar(badTar, QStringLiteral("test.bin")));
+        bool threwBad = false;
+        try {
+            (void)HakchiAssets::extractFromTar(badTar, QStringLiteral("test.bin"));
+        } catch (const std::runtime_error&) {
+            threwBad = true;
+        }
+        QVERIFY(threwBad);
     }
 
     void testRemoteConfigEscapingRoundTrip() {
