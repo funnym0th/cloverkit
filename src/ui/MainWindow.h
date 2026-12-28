@@ -18,6 +18,7 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QStackedWidget>
+#include <QTabWidget>
 #include <QToolBar>
 #include <QToolButton>
 #include <optional>
@@ -184,8 +185,7 @@ private:
     // Navigation
     QToolBar* mainToolbar_ = nullptr;
     QStackedWidget* rootStack_ = nullptr;
-    QListWidget* sidebar_ = nullptr;
-    QStackedWidget* pages_ = nullptr;
+    QTabWidget* tabs_ = nullptr;
 
     // Console page widgets
     QLabel* statusIcon_ = nullptr;

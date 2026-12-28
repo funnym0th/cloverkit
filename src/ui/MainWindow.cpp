@@ -583,43 +583,21 @@ void MainWindow::setupCentralUi() {
     startupLayout->addStretch(1);
     rootStack_->addWidget(startupPage);
 
-    // Page 1: Connected workspace (sidebar + Games / Console / Mods)
+    // Page 1: Connected workspace (horizontal tabs: Games / Console / Mods)
     auto* container = new QWidget(rootStack_);
-    auto* rootLayout = new QHBoxLayout(container);
+    auto* rootLayout = new QVBoxLayout(container);
     rootLayout->setContentsMargins(0, 0, 0, 0);
     rootLayout->setSpacing(0);
 
-    // KDE-style left navigation sidebar (monochrome Breeze symbolic icons)
-    sidebar_ = new QListWidget(container);
-    sidebar_->setFixedWidth(145);
-    sidebar_->setIconSize(QSize(18, 18));
-    sidebar_->setFrameShape(QFrame::NoFrame);
-    sidebar_->setSpacing(2);
-    sidebar_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    tabs_ = new QTabWidget(container);
+    tabs_->setDocumentMode(true);
+    tabs_->setIconSize(QSize(16, 16));
+    tabs_->addTab(createGamesPage(), QIcon::fromTheme(QStringLiteral("input-gamepad-symbolic")), QStringLiteral("Games"));
+    tabs_->addTab(createConsolePage(), QIcon::fromTheme(QStringLiteral("computer-symbolic")), QStringLiteral("Console"));
+    tabs_->addTab(createModsPage(), QIcon::fromTheme(QStringLiteral("extension-symbolic")), QStringLiteral("Mods"));
+    tabs_->setCurrentIndex(0);
 
-    auto addNavItem = [&](const QString& iconName, const QString& label) {
-        auto* item = new QListWidgetItem(QIcon::fromTheme(iconName), label, sidebar_);
-        item->setSizeHint(QSize(135, 34));
-    };
-    addNavItem(QStringLiteral("input-gamepad-symbolic"), QStringLiteral("Games"));
-    addNavItem(QStringLiteral("computer-symbolic"), QStringLiteral("Console"));
-    addNavItem(QStringLiteral("extension-symbolic"), QStringLiteral("Mods"));
-
-    auto* vLine = new QFrame(container);
-    vLine->setFrameShape(QFrame::VLine);
-    vLine->setFrameShadow(QFrame::Sunken);
-
-    pages_ = new QStackedWidget(container);
-    pages_->addWidget(createGamesPage());
-    pages_->addWidget(createConsolePage());
-    pages_->addWidget(createModsPage());
-
-    connect(sidebar_, &QListWidget::currentRowChanged, pages_, &QStackedWidget::setCurrentIndex);
-    sidebar_->setCurrentRow(0);
-
-    rootLayout->addWidget(sidebar_);
-    rootLayout->addWidget(vLine);
-    rootLayout->addWidget(pages_, 1);
+    rootLayout->addWidget(tabs_, 1);
 
     rootStack_->addWidget(container);
     rootStack_->setCurrentIndex(0);
@@ -1596,7 +1574,7 @@ void MainWindow::onAddGamesClicked() {
                          [this, imported, errors]() {
                              library_->reload();
                              if (imported > 0) {
-                                 sidebar_->setCurrentRow(0);
+                                 tabs_->setCurrentIndex(0);
                              }
                              if (!errors.isEmpty()) {
                                  QMessageBox::warning(this, QStringLiteral("Import Issues"),
@@ -1696,7 +1674,7 @@ void MainWindow::onAddCustomAppClicked() {
     try {
         auto app = library_->createCustomApp(name, exec);
         onLogMessage(QStringLiteral("Created custom app %1 (%2).").arg(app.desktop.name, app.code));
-        sidebar_->setCurrentRow(0);
+        tabs_->setCurrentIndex(0);
     } catch (const std::exception& ex) {
         QMessageBox::warning(this, QStringLiteral("Add Custom App"), QString::fromUtf8(ex.what()));
     }
