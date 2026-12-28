@@ -6,6 +6,7 @@
 #include "games/GameLibrary.h"
 
 #include <QDateTime>
+#include <QHash>
 #include <QString>
 #include <QVector>
 #include <cstdint>
@@ -29,6 +30,9 @@ struct SyncFileInfo {
     bool matches(const SyncFileInfo& other) const;
 };
 
+// Maps custom game code ("CLV-U-...") -> (relInsideGame -> SyncFileInfo)
+using RemoteGameFiles = QHash<QString, QHash<QString, SyncFileInfo>>;
+
 class SyncTasks {
 public:
     // Exact parser for Hakchi2-CE's `find . -type f -exec sh -c "stat \"{}\" -c \"%n %s %y\"" \;`
@@ -40,6 +44,13 @@ public:
 
     // 100% read-only: list CLV-* game codes currently installed on the console (fast .desktop scan)
     static QSet<QString> listRemoteGameCodes(core::HakchiManager* mgr);
+
+    // 100% read-only: stat files for custom games currently installed on the console
+    static RemoteGameFiles listRemoteGameFiles(core::HakchiManager* mgr);
+
+    // Compare a local custom game's files against the connected console's stat snapshot
+    static bool isGameModifiedOnRemote(const games::GameEntry& game,
+                                       const RemoteGameFiles& remoteFiles);
 
     // 100% read-only: cache original game box art from console squashfs (1:1 with GameCacheTask.cs)
     static bool cacheOriginalBoxArt(core::HakchiManager* mgr,

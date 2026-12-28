@@ -606,6 +606,8 @@ void GamesPage::setConsoleOnline(bool online) {
     consoleOnline_ = online;
     if (!consoleOnline_) {
         remoteSyncedCodes_.clear();
+        remoteGameFiles_.clear();
+        remoteModifiedCodes_.clear();
     }
     pageStack_->setCurrentIndex(consoleOnline_ ? 1 : 0);
     rebuildList();
@@ -614,8 +616,30 @@ void GamesPage::setConsoleOnline(bool online) {
 void GamesPage::setRemoteSyncedCodes(const QSet<QString>& codes, bool consoleOnline) {
     remoteSyncedCodes_ = codes;
     consoleOnline_ = consoleOnline;
+    if (!consoleOnline_) {
+        remoteGameFiles_.clear();
+        remoteModifiedCodes_.clear();
+    }
     pageStack_->setCurrentIndex(consoleOnline_ ? 1 : 0);
     rebuildList();
+}
+
+void GamesPage::setRemoteGameFiles(const tasks::RemoteGameFiles& files) {
+    remoteGameFiles_ = files;
+    recomputeRemoteModifiedCodes();
+    rebuildList();
+}
+
+void GamesPage::recomputeRemoteModifiedCodes() {
+    remoteModifiedCodes_.clear();
+    if (!consoleOnline_ || remoteGameFiles_.isEmpty()) return;
+    for (const auto& g : library_->games()) {
+        if (g.isOriginal || !g.selected || library_->isPendingDelete(g.code)) continue;
+        if (!remoteSyncedCodes_.contains(g.code)) continue;
+        if (tasks::SyncTasks::isGameModifiedOnRemote(g, remoteGameFiles_)) {
+            remoteModifiedCodes_.insert(g.code);
+        }
+    }
 }
 
 void GamesPage::setRemoteCoreEnvironment(bool loaded,
@@ -689,9 +713,15 @@ void GamesPage::applySyncIndicator(QTreeWidgetItem* item, const games::GameEntry
         item->setForeground(1, QColor(QStringLiteral("#da4453")));
         item->setToolTip(0, QStringLiteral("Will be removed from console and deleted from library on next synchronize"));
     } else if (g.selected && onConsole) {
-        item->setText(1, QStringLiteral("Installed"));
-        item->setForeground(1, palette().color(QPalette::Disabled, QPalette::Text));
-        item->setToolTip(0, QString());
+        if (remoteModifiedCodes_.contains(g.code)) {
+            item->setText(1, QStringLiteral("Modified"));
+            item->setForeground(1, QColor(QStringLiteral("#f67400")));
+            item->setToolTip(0, QStringLiteral("Will be updated on console on next synchronize"));
+        } else {
+            item->setText(1, QStringLiteral("Installed"));
+            item->setForeground(1, palette().color(QPalette::Disabled, QPalette::Text));
+            item->setToolTip(0, QString());
+        }
     } else if (g.selected && !onConsole) {
         item->setText(1, QStringLiteral("Will be added"));
         item->setForeground(1, QColor(QStringLiteral("#27ae60")));
@@ -747,6 +777,7 @@ void GamesPage::updateCountLabel() {
 
 void GamesPage::rebuildList() {
     QScopedValueRollback<bool> guard(updatingUi_, true);
+    recomputeRemoteModifiedCodes();
     const QString prevCode = currentCode_;
     const QString filter = filterEdit_->text().trimmed();
 

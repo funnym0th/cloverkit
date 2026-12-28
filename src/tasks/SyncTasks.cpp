@@ -300,6 +300,72 @@ QSet<QString> SyncTasks::listRemoteGameCodes(core::HakchiManager* mgr) {
     return codes;
 }
 
+RemoteGameFiles SyncTasks::listRemoteGameFiles(core::HakchiManager* mgr) {
+    RemoteGameFiles files;
+    if (!mgr || !mgr->shell()->isOnline()) return files;
+
+    const QString basePath = mgr->info().remoteGameSyncPath;
+    const QString sysCode = mgr->info().systemCode;
+    QString cmd;
+    if (!sysCode.isEmpty()) {
+        const QString sysSub = basePath + QLatin1Char('/') + sysCode;
+        cmd = QStringLiteral(
+            R"sh(d=%1; [ -d %2 ] && d=%2; cd "$d" 2>/dev/null && find . -type f -exec stat -c '%n %s %y' {} +)sh")
+            .arg(core::escapeShellArg(basePath), core::escapeShellArg(sysSub));
+    } else {
+        cmd = QStringLiteral(
+            R"sh(cd %1 2>/dev/null && find . -type f -exec stat -c '%n %s %y' {} +)sh")
+            .arg(core::escapeShellArg(basePath));
+    }
+
+    try {
+        const QString raw = mgr->shell()->executeSimple(cmd, 15000, false);
+        const QVector<SyncFileInfo> remoteSet = parseRemoteStatOutput(raw);
+        for (const auto& rf : remoteSet) {
+            const QStringList parts = rf.relativePath.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+            // Expected: [".", "000", "CLV-U-XXXXX", "file..."]
+            if (parts.size() < 4 || parts[0] != QStringLiteral(".")) continue;
+            const QString& code = parts[2];
+            if (!code.startsWith(QStringLiteral("CLV-"))
+                || code.startsWith(QStringLiteral("CLV-S-"))
+                || code.startsWith(QStringLiteral("CLV-P-"))) {
+                continue;
+            }
+            const QString relInside = parts.mid(3).join(QLatin1Char('/'));
+            auto& gameMap = files[code];
+            const auto existing = gameMap.constFind(relInside);
+            if (existing == gameMap.constEnd() || rf.mtimeUnixSec >= existing->mtimeUnixSec) {
+                gameMap.insert(relInside, rf);
+            }
+        }
+    } catch (...) {
+    }
+    return files;
+}
+
+bool SyncTasks::isGameModifiedOnRemote(const games::GameEntry& game,
+                                       const RemoteGameFiles& remoteFiles) {
+    if (game.isOriginal || game.directory.isEmpty()) return false;
+    const auto remIt = remoteFiles.constFind(game.code);
+    if (remIt == remoteFiles.constEnd()) return false;
+    const auto& remFiles = remIt.value();
+
+    int localCount = 0;
+    QDir root(game.directory);
+    QDirIterator it(game.directory, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        it.next();
+        const QFileInfo fi = it.fileInfo();
+        const QString relInside = root.relativeFilePath(fi.absoluteFilePath());
+        ++localCount;
+        const auto rfIt = remFiles.constFind(relInside);
+        if (rfIt == remFiles.constEnd()) return true;
+        if (rfIt->fileSize != fi.size()) return true;
+        if (std::abs(rfIt->mtimeUnixSec - fi.lastModified().toSecsSinceEpoch()) >= 3) return true;
+    }
+    return localCount != remFiles.size();
+}
+
 bool SyncTasks::cacheOriginalBoxArt(core::HakchiManager* mgr,
                                     games::GameLibrary* library,
                                     core::TaskContext& ctx) {
@@ -671,6 +737,30 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
                 ctx.log(QStringLiteral("Falling back to upload for %1 game(s) that could not be moved.")
                             .arg(mvCandidates.size() - movedCodes.size()));
             }
+        }
+
+        // 1c. Remove stale duplicate folders for checked custom games (e.g. old folder left behind by earlier syncs)
+        QSet<QString> staleDupDirs;
+        for (const auto& rf : remoteSet) {
+            const QStringList parts = rf.relativePath.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+            if (parts.size() < 4 || parts[0] != QStringLiteral(".")) continue;
+            const QString& folder = parts[1];
+            const QString& code = parts[2];
+            const auto localIt = localFolderByCode.constFind(code);
+            if (localIt != localFolderByCode.constEnd() && localIt.value() != folder) {
+                staleDupDirs.insert(QStringLiteral("./%1/%2").arg(folder, code));
+            }
+        }
+        if (!staleDupDirs.isEmpty()) {
+            QStringList rmArgs;
+            rmArgs.reserve(staleDupDirs.size());
+            for (const QString& d : staleDupDirs) {
+                rmArgs << core::escapeShellArg(d);
+            }
+            const QString dupCmd = QStringLiteral("cd %1 && rm -rf %2")
+                                       .arg(escapedUploadPath, rmArgs.join(QLatin1Char(' ')));
+            mgr->shell()->execute(dupCmd, {}, nullptr, nullptr, 15000, false);
+            ctx.log(QStringLiteral("Cleaned up %1 stale duplicate game folder(s).").arg(staleDupDirs.size()));
         }
 
         // 2. Upload new/modified files for checked games

@@ -2,6 +2,7 @@
 
 #include "games/CoreRegistry.h"
 #include "games/GameLibrary.h"
+#include "tasks/SyncTasks.h"
 
 #include <QAction>
 #include <QCheckBox>
@@ -35,6 +36,8 @@ public:
     bool isConsoleOnline() const { return consoleOnline_; }
     void setRemoteSyncedCodes(const QSet<QString>& codes, bool consoleOnline);
     const QSet<QString>& remoteSyncedCodes() const { return remoteSyncedCodes_; }
+    void setRemoteGameFiles(const tasks::RemoteGameFiles& files);
+    bool isRemoteModified(const QString& code) const { return remoteModifiedCodes_.contains(code); }
     void setRemoteCoreEnvironment(bool loaded,
                                   const QSet<QString>& remoteBinaries,
                                   const QStringList& installedHmods);
@@ -85,6 +88,7 @@ private:
     void updateCompatibilityBanner(const games::GameEntry* entry, const QString& execText);
     void updateGroupCheckState(QTreeWidgetItem* groupItem);
     void updateCountLabel();
+    void recomputeRemoteModifiedCodes();
 
     games::GameLibrary* library_ = nullptr;
     QString currentCode_;
@@ -92,6 +96,8 @@ private:
     bool busy_ = false;
     bool consoleOnline_ = false;
     QSet<QString> remoteSyncedCodes_;
+    tasks::RemoteGameFiles remoteGameFiles_;
+    QSet<QString> remoteModifiedCodes_;
     bool remoteCoreEnvLoaded_ = false;
     QSet<QString> remoteBinaries_;
     QStringList installedHmods_;

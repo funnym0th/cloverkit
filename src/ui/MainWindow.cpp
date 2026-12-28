@@ -872,6 +872,7 @@ void MainWindow::updateSyncActionBadge() {
 
     const auto& remoteCodes = gamesPage_->remoteSyncedCodes();
     int toAdd = 0;
+    int toUpdate = 0;
     int toRemove = 0;
     int pendingDeleteCount = 0;
     for (const auto& g : library_->games()) {
@@ -884,17 +885,22 @@ void MainWindow::updateSyncActionBadge() {
             }
         } else if (g.selected && !onConsole) {
             ++toAdd;
+        } else if (g.selected && onConsole && gamesPage_->isRemoteModified(g.code)) {
+            ++toUpdate;
         } else if (!g.selected && onConsole) {
             ++toRemove;
         }
     }
 
-    const int total = toAdd + toRemove;
+    const int total = toAdd + toUpdate + toRemove;
     if (total > 0) {
         syncGamesAction_->setText(QStringLiteral("S&ynchronize (%1)").arg(total));
         QStringList parts;
         if (toAdd > 0) {
             parts << QStringLiteral("%1 to add").arg(toAdd);
+        }
+        if (toUpdate > 0) {
+            parts << QStringLiteral("%1 to update").arg(toUpdate);
         }
         if (toRemove > 0) {
             if (pendingDeleteCount > 0 && pendingDeleteCount == toRemove) {
@@ -1254,12 +1260,13 @@ void MainWindow::startInitialConsoleLoad() {
                          tasks::SyncTasks::importGamesFromConsole(manager_, libDir, ctx);
                      }
                      const auto codes = tasks::SyncTasks::listRemoteGameCodes(manager_);
+                     const auto remoteFiles = tasks::SyncTasks::listRemoteGameFiles(manager_);
                      const QStringList mods = manager_->getInstalledHmods();
                      const QSet<QString> remoteBins = queryRemoteBinaries(manager_);
                      const bool online = manager_->shell()->isOnline();
                      QMetaObject::invokeMethod(
                          this,
-                         [this, codes, mods, remoteBins, online, missingOriginalArt, shouldAutoImport]() {
+                         [this, codes, remoteFiles, mods, remoteBins, online, missingOriginalArt, shouldAutoImport]() {
                              if (missingOriginalArt || shouldAutoImport) {
                                  library_->reload();
                              }
@@ -1276,8 +1283,10 @@ void MainWindow::startInitialConsoleLoad() {
                              library_->setRemoteBinaries(online ? remoteBins : QSet<QString>{});
                              if (gamesPage_) {
                                  gamesPage_->setRemoteSyncedCodes(codes, online);
+                                 gamesPage_->setRemoteGameFiles(online ? remoteFiles : tasks::RemoteGameFiles{});
                                  gamesPage_->setRemoteCoreEnvironment(online, remoteBins, mods);
                              }
+                             updateSyncActionBadge();
                          },
                          Qt::QueuedConnection);
                      return ok;
@@ -1787,13 +1796,18 @@ void MainWindow::onSyncGamesClicked() {
         bool ok = tasks::SyncTasks::syncToConsole(manager_, syncLib, ctx, opts);
         if (ok) {
             auto codes = tasks::SyncTasks::listRemoteGameCodes(manager_);
+            auto remoteFiles = tasks::SyncTasks::listRemoteGameFiles(manager_);
             const auto snap = manager_->info();
-            QMetaObject::invokeMethod(this, [this, codes, snap, pendingDeletes]() {
+            QMetaObject::invokeMethod(this, [this, codes, remoteFiles, snap, pendingDeletes]() {
                 if (!pendingDeletes.isEmpty()) {
                     library_->removeGames(pendingDeletes);
                     library_->clearPendingDeletes(pendingDeletes);
                 }
-                if (gamesPage_) gamesPage_->setRemoteSyncedCodes(codes, true);
+                if (gamesPage_) {
+                    gamesPage_->setRemoteSyncedCodes(codes, true);
+                    gamesPage_->setRemoteGameFiles(remoteFiles);
+                }
+                updateSyncActionBadge();
                 updateConsoleMetricsUi(snap);
             }, Qt::QueuedConnection);
         }
