@@ -9,7 +9,7 @@ int main(int argc, char* argv[]) {
     app.setApplicationDisplayName(QStringLiteral("CloverKit"));
     app.setOrganizationName(QStringLiteral("cloverkit"));
     app.setDesktopFileName(QStringLiteral("cloverkit"));
-    app.setApplicationVersion(QStringLiteral("0.1.1"));
+    app.setApplicationVersion(QStringLiteral("0.1.2"));
     app.setWindowIcon(QIcon::fromTheme(QStringLiteral("cloverkit"),
                                        QIcon(QStringLiteral(":/icons/cloverkit.svg"))));
 
