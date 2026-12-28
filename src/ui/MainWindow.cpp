@@ -1755,11 +1755,24 @@ void MainWindow::onSyncGamesClicked() {
     const QStringList pendingDeletes = library_->pendingDeleteCodes();
 
     runAsyncTask(QStringLiteral("Synchronizing games..."), [this, opts, libDir, consoleType, pendingDeletes](core::TaskContext& ctx) {
-        // Pull any missing custom games from the console first so sync never wipes unimported console games
+        // Check quickly if the console has any custom games missing locally before pulling a full archive
         ctx.setStatus(QStringLiteral("Checking console for unimported games..."));
-        tasks::SyncTasks::importGamesFromConsole(manager_, libDir, ctx, true);
-        if (ctx.isCancelled()) return false;
-        QMetaObject::invokeMethod(library_, &games::GameLibrary::reload, Qt::QueuedConnection);
+        const QSet<QString> preRemoteCodes = tasks::SyncTasks::listRemoteGameCodes(manager_);
+        bool hasMissingRemoteGames = false;
+        for (const QString& code : preRemoteCodes) {
+            if (code.startsWith(QStringLiteral("CLV-S-")) || code.startsWith(QStringLiteral("CLV-P-"))) {
+                continue;
+            }
+            if (!QFileInfo::exists(QDir(libDir).filePath(code + QLatin1Char('/') + code + QStringLiteral(".desktop")))) {
+                hasMissingRemoteGames = true;
+                break;
+            }
+        }
+        if (hasMissingRemoteGames) {
+            tasks::SyncTasks::importGamesFromConsole(manager_, libDir, ctx, true);
+            if (ctx.isCancelled()) return false;
+            QMetaObject::invokeMethod(library_, &games::GameLibrary::reload, Qt::QueuedConnection);
+        }
 
         games::GameLibrary syncLib(libDir);
         if (consoleType != syncLib.consoleType()) {

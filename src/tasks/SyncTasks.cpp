@@ -554,21 +554,134 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
         }
         if (!uncheckedCodes.isEmpty()) {
             ctx.setStatus(QStringLiteral("Removing %1 unchecked game(s)...").arg(uncheckedCodes.size()));
-            QString rmScript;
+            QStringList namePreds;
+            namePreds.reserve(uncheckedCodes.size());
             for (const QString& code : uncheckedCodes) {
-                rmScript += QStringLiteral("find %1 -name %2 -exec rm -rf {} + 2>/dev/null || true\n")
-                                .arg(escapedUploadPath,
-                                     core::escapeShellArg(code));
+                namePreds << QStringLiteral("-name %1").arg(core::escapeShellArg(code));
             }
-            const int rmRc = mgr->shell()->execute(QStringLiteral("sh"), rmScript.toUtf8(), nullptr, nullptr, 15000, false);
+            const QString rmCmd = QStringLiteral(R"sh(find %1 \( %2 \) -exec rm -rf {} + 2>/dev/null || true)sh")
+                                      .arg(escapedUploadPath, namePreds.join(QStringLiteral(" -o ")));
+            const int rmRc = mgr->shell()->execute(rmCmd, {}, nullptr, nullptr, 15000, false);
             if (rmRc != 0) {
                 ctx.log(QStringLiteral("Warning: failed to remove one or more unchecked games (exit %1).").arg(rmRc));
+            }
+        }
+
+        // 1b. Move games on-console when only their folder index changed (avoids full ROM re-upload)
+        // Map "<code >" -> "<folder>" from remoteSet (skipping CLV-S-* / CLV-P-* / unchecked games)
+        const QSet<QString> uncheckedSet(uncheckedCodes.begin(), uncheckedCodes.end());
+        QHash<QString, QString> remoteFolderByCode;
+        QHash<QString, QHash<QString, SyncFileInfo>> remoteFilesByGame;
+        for (const auto& rf : remoteSet) {
+            const QStringList parts = rf.relativePath.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+            // Expected: [".", "000", "CLV-U-XXXXX", "file..."]
+            if (parts.size() < 4 || parts[0] != QStringLiteral(".")) continue;
+            const QString& folder = parts[1];
+            const QString& code = parts[2];
+            if (!code.startsWith(QStringLiteral("CLV-"))
+                || code.startsWith(QStringLiteral("CLV-S-"))
+                || code.startsWith(QStringLiteral("CLV-P-"))
+                || uncheckedSet.contains(code)) {
+                continue;
+            }
+            if (!remoteFolderByCode.contains(code)) {
+                remoteFolderByCode.insert(code, folder);
+            }
+            if (remoteFolderByCode.value(code) == folder) {
+                const QString relInside = parts.mid(3).join(QLatin1Char('/'));
+                remoteFilesByGame[code].insert(relInside, rf);
+            }
+        }
+
+        QHash<QString, QString> localFolderByCode;
+        QHash<QString, QVector<SyncFileInfo>> localFilesByGame;
+        for (const auto& lf : localSet) {
+            const QStringList parts = lf.relativePath.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+            if (parts.size() < 4 || parts[0] != QStringLiteral(".")) continue;
+            const QString& folder = parts[1];
+            const QString& code = parts[2];
+            if (!code.startsWith(QStringLiteral("CLV-"))
+                || code.startsWith(QStringLiteral("CLV-S-"))
+                || code.startsWith(QStringLiteral("CLV-P-"))) {
+                continue;
+            }
+            localFolderByCode.insert(code, folder);
+            localFilesByGame[code].push_back(lf);
+        }
+
+        QSet<QString> movedCodes;
+        QString mvScript;
+        QStringList mvCandidates;
+        for (auto it = localFolderByCode.constBegin(); it != localFolderByCode.constEnd(); ++it) {
+            const QString& code = it.key();
+            const QString& dstFolder = it.value();
+            const auto remIt = remoteFolderByCode.constFind(code);
+            if (remIt == remoteFolderByCode.constEnd() || remIt.value() == dstFolder) {
+                continue;
+            }
+            const QString& srcFolder = remIt.value();
+            const auto& localFiles = localFilesByGame.value(code);
+            const auto& remFiles = remoteFilesByGame.value(code);
+            if (localFiles.isEmpty() || localFiles.size() != remFiles.size()) {
+                continue;
+            }
+            bool allMatch = true;
+            for (const auto& lf : localFiles) {
+                const QStringList parts = lf.relativePath.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+                const QString relInside = parts.mid(3).join(QLatin1Char('/'));
+                const auto rfIt = remFiles.constFind(relInside);
+                if (rfIt == remFiles.constEnd()
+                    || rfIt->fileSize != lf.fileSize
+                    || std::abs(rfIt->mtimeUnixSec - lf.mtimeUnixSec) >= 3) {
+                    allMatch = false;
+                    break;
+                }
+            }
+            if (!allMatch) continue;
+
+            const QString srcPath = QStringLiteral("./%1/%2").arg(srcFolder, code);
+            const QString dstParent = QStringLiteral("./%1").arg(dstFolder);
+            const QString dstPath = QStringLiteral("./%1/%2").arg(dstFolder, code);
+            mvScript += QStringLiteral("mkdir -p %1 && [ ! -e %2 ] && mv %3 %2 && echo MOVED:%4\n")
+                            .arg(core::escapeShellArg(dstParent),
+                                 core::escapeShellArg(dstPath),
+                                 core::escapeShellArg(srcPath),
+                                 code);
+            mvCandidates << code;
+        }
+
+        if (!mvCandidates.isEmpty()) {
+            ctx.setStatus(QStringLiteral("Moving %1 shifted game(s)...").arg(mvCandidates.size()));
+            const QString fullMv = QStringLiteral("cd %1 && {\n%2}\n").arg(escapedUploadPath, mvScript);
+            QByteArray mvOut;
+            mgr->shell()->execute(QStringLiteral("sh"), fullMv.toUtf8(), &mvOut, nullptr, 15000, false);
+            const QSet<QString> candidateSet(mvCandidates.begin(), mvCandidates.end());
+            for (const QByteArray& line : mvOut.split('\n')) {
+                if (line.startsWith("MOVED:")) {
+                    const QString code = QString::fromUtf8(line.mid(6)).trimmed();
+                    if (candidateSet.contains(code)) {
+                        movedCodes.insert(code);
+                    }
+                }
+            }
+            if (!movedCodes.isEmpty()) {
+                ctx.log(QStringLiteral("Moved %1 game(s) between folders without re-uploading.").arg(movedCodes.size()));
+            }
+            if (movedCodes.size() < mvCandidates.size()) {
+                ctx.log(QStringLiteral("Falling back to upload for %1 game(s) that could not be moved.")
+                            .arg(mvCandidates.size() - movedCodes.size()));
             }
         }
 
         // 2. Upload new/modified files for checked games
         QVector<SyncFileInfo> toUpload;
         for (const auto& lf : localSet) {
+            if (!movedCodes.isEmpty()) {
+                const QStringList parts = lf.relativePath.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+                if (parts.size() >= 4 && parts[0] == QStringLiteral(".") && movedCodes.contains(parts[2])) {
+                    continue;
+                }
+            }
             auto it = remoteByPath.constFind(lf.relativePath);
             if (it == remoteByPath.constEnd() || !lf.matches(*it)) {
                 toUpload.push_back(lf);
@@ -647,7 +760,7 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
         // 4. Clean up empty game directories (BusyBox find lacks -empty / -delete)
         ctx.setStatus(QStringLiteral("Cleaning up..."));
         mgr->shell()->executeSimple(
-            QStringLiteral(R"sh(find %1 -mindepth 1 -depth -type d -exec rmdir {} \; 2>/dev/null || true)sh").arg(escapedUploadPath),
+            QStringLiteral(R"sh(find %1 -mindepth 1 -depth -type d -exec rmdir {} + 2>/dev/null || true)sh").arg(escapedUploadPath),
             5000, false);
 
         finishTransfer();
