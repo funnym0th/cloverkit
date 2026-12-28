@@ -100,7 +100,7 @@ MainWindow::MainWindow(QWidget* parent)
     setWindowTitle(QStringLiteral("CloverKit"));
     setWindowIcon(QIcon::fromTheme(QStringLiteral("cloverkit"),
                                    QIcon(QStringLiteral(":/icons/cloverkit.svg"))));
-    resize(1020, 680);
+    resize(1140, 720);
 
     library_->reload();
 
