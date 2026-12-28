@@ -63,8 +63,12 @@ bool RomPatcher::applyIps(const QByteArray& source,
         if (offset == 0x454F46u) { // "EOF"
             // Optional 3-byte truncation length after EOF
             if (pos + 3 == patchLen) {
-                const uint32_t truncLen = readBe24(p + pos);
-                outTarget.resize(static_cast<qsizetype>(truncLen), '\0');
+                const qsizetype truncLen = static_cast<qsizetype>(readBe24(p + pos));
+                if (truncLen > outTarget.size()) {
+                    outTarget.append(truncLen - outTarget.size(), '\0');
+                } else {
+                    outTarget.resize(truncLen);
+                }
             }
             return true;
         }
@@ -88,7 +92,7 @@ bool RomPatcher::applyIps(const QByteArray& source,
 
             const qsizetype endOff = static_cast<qsizetype>(offset) + rleLen;
             if (endOff > outTarget.size()) {
-                outTarget.resize(endOff, '\0');
+                outTarget.append(endOff - outTarget.size(), '\0');
             }
             std::memset(outTarget.data() + offset, static_cast<unsigned char>(value), rleLen);
         } else {
@@ -98,7 +102,7 @@ bool RomPatcher::applyIps(const QByteArray& source,
             }
             const qsizetype endOff = static_cast<qsizetype>(offset) + size;
             if (endOff > outTarget.size()) {
-                outTarget.resize(endOff, '\0');
+                outTarget.append(endOff - outTarget.size(), '\0');
             }
             std::memcpy(outTarget.data() + offset, p + pos, size);
             pos += size;

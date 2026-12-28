@@ -1572,7 +1572,7 @@ void GameLibrary::loadPendingDeletes() {
             }
             needsRewrite = true;
         } else {
-            for (auto it = obj.cbegin(); it != obj.cend(); ++it) {
+            for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
                 addCandidate(it.key(), it.value().toBool(true));
             }
         }
