@@ -34,6 +34,7 @@ protected:
 
 private slots:
     void onRefresh();
+    void onBackupAll();
     void onExport();
     void onImport();
     void onDelete();
@@ -47,7 +48,15 @@ private:
     bool confirmCloseWhileBusy();
     bool confirmAndCleanupForClose();
     void updateSummary();
-    void loadThumbnailsFor(const QString& code);
+    void loadThumbnailsFor(const tasks::SaveEntry& entry);
+    QWidget* buildSaveCard(const QString& code,
+                           const QString& gameName,
+                           int slot,
+                           const QString& labelText,
+                           const QPixmap& pixmap,
+                           bool isIconCard);
+    void onExportItem(const QString& code, const QString& gameName, int slot);
+    void onDeleteItem(const QString& code, const QString& gameName, int slot);
     void clearThumbnails();
     void reapFinishedThreads();
     void joinAllThreads();
@@ -65,6 +74,7 @@ private:
     QString lastThumbCode_;
 
     QLineEdit* filterEdit_ = nullptr;
+    QPushButton* backupAllBtn_ = nullptr;
     QPushButton* refreshBtn_ = nullptr;
     QTreeWidget* tree_ = nullptr;
     QWidget* thumbStrip_ = nullptr;

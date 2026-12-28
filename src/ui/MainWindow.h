@@ -62,7 +62,6 @@ private slots:
     void onFlashNormalUbootClicked();
     void onFlashSdUbootClicked();
     void onDumpStockKernelClicked();
-    void onDumpSaveStatesClicked();
     void onOpenSaveStateManagerClicked();
     void onOpenFolderManagerClicked();
     void onOpenUsbDriveManagerClicked();
@@ -146,7 +145,6 @@ private:
     QAction* flashSdUbootAction_ = nullptr;
     QAction* membootFelAction_ = nullptr;
     QAction* dumpKernelAction_ = nullptr;
-    QAction* dumpSavesAction_ = nullptr;
     QAction* saveStateManagerAction_ = nullptr;
     QAction* folderManagerAction_ = nullptr;
     QAction* usbDriveManagerAction_ = nullptr;

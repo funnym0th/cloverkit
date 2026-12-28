@@ -19,6 +19,11 @@ struct SaveEntry {
     QString flags;       // e.g. "S 1 2" (S = SRAM, 1-4 = suspend states)
 };
 
+struct SaveSlotThumb {
+    int slot = 0;        // 1..4 for suspendpoint1..4
+    QImage image;
+};
+
 /**
  * 1:1 port of Hakchi2-CE's SaveStateManager.cs console operations:
  *   - List per-game saves in /var/saves (SRAM + suspend points 1..4)
@@ -51,8 +56,21 @@ public:
                             const QStringList& codes,
                             core::TaskContext& ctx);
 
+    // Export or delete a single save item for a game (slot 0 = cartridge.sram, 1..4 = suspendpoint<N>)
+    static bool exportSaveItem(core::HakchiManager* mgr,
+                               const QString& code,
+                               int slot,
+                               const QString& destPath,
+                               core::TaskContext& ctx);
+
+    static bool deleteSaveItem(core::HakchiManager* mgr,
+                               const QString& code,
+                               int slot,
+                               core::TaskContext& ctx);
+
     // Fetch suspend-point PNG thumbnails inside /var/lib/clover/profiles/0/<code>
     static QVector<QImage> fetchSaveThumbnails(core::HakchiManager* mgr, const QString& code);
+    static QVector<SaveSlotThumb> fetchSaveSlotThumbnails(core::HakchiManager* mgr, const QString& code);
 };
 
 } // namespace hakchi::tasks

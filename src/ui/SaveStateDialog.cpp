@@ -1,4 +1,5 @@
 #include "ui/SaveStateDialog.h"
+#include "tasks/BackupTasks.h"
 
 #include <QCloseEvent>
 #include <QDesktopServices>
@@ -13,6 +14,7 @@
 #include <QScopedValueRollback>
 #include <QShortcut>
 #include <QThread>
+#include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -64,6 +66,13 @@ SaveStateDialog::SaveStateDialog(core::HakchiManager* manager,
     filterEdit_->setClearButtonEnabled(true);
     connect(filterEdit_, &QLineEdit::textChanged, this, &SaveStateDialog::onFilterChanged);
 
+    backupAllBtn_ = new QPushButton(
+        QIcon::fromTheme(QStringLiteral("document-save-symbolic"),
+                         QIcon::fromTheme(QStringLiteral("document-save"))),
+        QStringLiteral("Backup All..."), this);
+    backupAllBtn_->setToolTip(QStringLiteral("Back up all console saves into a single .tar.gz archive"));
+    connect(backupAllBtn_, &QPushButton::clicked, this, &SaveStateDialog::onBackupAll);
+
     refreshBtn_ = new QPushButton(
         QIcon::fromTheme(QStringLiteral("view-refresh-symbolic"),
                          QIcon::fromTheme(QStringLiteral("view-refresh"))),
@@ -71,6 +80,7 @@ SaveStateDialog::SaveStateDialog(core::HakchiManager* manager,
     connect(refreshBtn_, &QPushButton::clicked, this, &SaveStateDialog::onRefresh);
 
     topRow->addWidget(filterEdit_, 1);
+    topRow->addWidget(backupAllBtn_);
     topRow->addWidget(refreshBtn_);
     root->addLayout(topRow);
 
@@ -138,7 +148,7 @@ SaveStateDialog::SaveStateDialog(core::HakchiManager* manager,
     exportBtn_ = new QPushButton(
         QIcon::fromTheme(QStringLiteral("document-export-symbolic"),
                          QIcon::fromTheme(QStringLiteral("document-export"))),
-        QStringLiteral("Export..."), this);
+        QStringLiteral("Export Game..."), this);
     exportBtn_->setEnabled(false);
     connect(exportBtn_, &QPushButton::clicked, this, &SaveStateDialog::onExport);
 
@@ -152,7 +162,7 @@ SaveStateDialog::SaveStateDialog(core::HakchiManager* manager,
     deleteBtn_ = new QPushButton(
         QIcon::fromTheme(QStringLiteral("edit-delete-symbolic"),
                          QIcon::fromTheme(QStringLiteral("edit-delete"))),
-        QStringLiteral("Delete"), this);
+        QStringLiteral("Delete Game"), this);
     deleteBtn_->setEnabled(false);
     connect(deleteBtn_, &QPushButton::clicked, this, &SaveStateDialog::onDelete);
 
@@ -283,6 +293,7 @@ void SaveStateDialog::setBusy(bool busy, const QString& status, bool isFileOp) {
             summaryLabel_->setText(status);
         }
     }
+    backupAllBtn_->setEnabled(!busy);
     refreshBtn_->setEnabled(!busy);
     importBtn_->setEnabled(!busy);
     const auto sel = tree_->selectedItems();
@@ -331,6 +342,7 @@ void SaveStateDialog::populateList(const QVector<tasks::SaveEntry>& entries) {
         }
         item->setTextAlignment(3, Qt::AlignCenter);
 
+        item->setData(4, Qt::UserRole, entry.flags);
         item->setText(4, slotList.isEmpty() ? QStringLiteral("—") : slotList.join(QStringLiteral(", ")));
         item->setTextAlignment(4, Qt::AlignCenter);
     }
@@ -354,13 +366,19 @@ void SaveStateDialog::onFilterChanged(const QString& text) {
 void SaveStateDialog::onSelectionChanged() {
     const auto selected = tree_->selectedItems();
     const bool hasSel = !busy_ && !selected.isEmpty();
+    const bool multi = selected.size() >= 2;
+    exportBtn_->setText(multi ? QStringLiteral("Export Selected...") : QStringLiteral("Export Game..."));
+    deleteBtn_->setText(multi ? QStringLiteral("Delete Selected") : QStringLiteral("Delete Game"));
     exportBtn_->setEnabled(hasSel);
     sftpBtn_->setEnabled(!busy_ && selected.size() == 1);
     deleteBtn_->setEnabled(hasSel);
     if (!busy_) {
         updateSummary();
         if (selected.size() == 1) {
-            loadThumbnailsFor(selected.first()->text(1));
+            const auto selEntries = selectedEntries();
+            if (!selEntries.isEmpty()) {
+                loadThumbnailsFor(selEntries.first());
+            }
         } else {
             clearThumbnails();
         }
@@ -376,25 +394,122 @@ void SaveStateDialog::clearThumbnails() {
     thumbStrip_->setVisible(false);
 }
 
-void SaveStateDialog::loadThumbnailsFor(const QString& code) {
+QWidget* SaveStateDialog::buildSaveCard(const QString& code,
+                                         const QString& gameName,
+                                         int slot,
+                                         const QString& labelText,
+                                         const QPixmap& pixmap,
+                                         bool isIconCard) {
+    constexpr int kCardW = 104;
+    constexpr int kPreviewH = 84;
+
+    auto* card = new QWidget(thumbStrip_);
+    card->setFixedWidth(kCardW);
+    auto* vbox = new QVBoxLayout(card);
+    vbox->setContentsMargins(0, 0, 0, 0);
+    vbox->setSpacing(4);
+
+    auto* frame = new QFrame(card);
+    frame->setFixedSize(kCardW, kPreviewH);
+    frame->setFrameShape(QFrame::StyledPanel);
+    frame->setToolTip((slot == 0) ? QStringLiteral("In-game save (SRAM)")
+                                  : QStringLiteral("Suspend slot %1").arg(slot));
+    auto* frameLayout = new QVBoxLayout(frame);
+    frameLayout->setContentsMargins(4, 4, 4, 4);
+    frameLayout->setSpacing(4);
+
+    if (isIconCard) {
+        auto* iconLbl = new QLabel(frame);
+        iconLbl->setAlignment(Qt::AlignCenter);
+        iconLbl->setPixmap(pixmap);
+        auto* textLbl = new QLabel(labelText, frame);
+        textLbl->setAlignment(Qt::AlignCenter);
+        frameLayout->addStretch();
+        frameLayout->addWidget(iconLbl);
+        frameLayout->addWidget(textLbl);
+        frameLayout->addStretch();
+    } else {
+        auto* imgLbl = new QLabel(frame);
+        imgLbl->setAlignment(Qt::AlignCenter);
+        imgLbl->setPixmap(pixmap.scaled(kCardW - 8, kPreviewH - 8, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        frameLayout->addWidget(imgLbl);
+    }
+    vbox->addWidget(frame);
+
+    auto* btnRow = new QHBoxLayout();
+    btnRow->setContentsMargins(0, 0, 0, 0);
+    btnRow->setSpacing(6);
+    btnRow->addStretch();
+
+    const QString targetName = (slot == 0) ? QStringLiteral("in-game save")
+                                           : QStringLiteral("Slot %1").arg(slot);
+
+    auto* exportBtn = new QToolButton(card);
+    exportBtn->setAutoRaise(true);
+    exportBtn->setIcon(QIcon::fromTheme(QStringLiteral("document-export-symbolic"),
+                                        QIcon::fromTheme(QStringLiteral("document-export"))));
+    exportBtn->setIconSize(QSize(16, 16));
+    exportBtn->setToolTip(QStringLiteral("Export %1").arg(targetName));
+    exportBtn->setEnabled(!busy_);
+    connect(exportBtn, &QToolButton::clicked, this, [this, code, gameName, slot]() {
+        onExportItem(code, gameName, slot);
+    });
+    btnRow->addWidget(exportBtn);
+
+    auto* deleteBtn = new QToolButton(card);
+    deleteBtn->setAutoRaise(true);
+    deleteBtn->setIcon(QIcon::fromTheme(QStringLiteral("edit-delete-symbolic")));
+    deleteBtn->setIconSize(QSize(16, 16));
+    deleteBtn->setToolTip(QStringLiteral("Delete %1").arg(targetName));
+    deleteBtn->setEnabled(!busy_);
+    connect(deleteBtn, &QToolButton::clicked, this, [this, code, gameName, slot]() {
+        onDeleteItem(code, gameName, slot);
+    });
+    btnRow->addWidget(deleteBtn);
+
+    btnRow->addStretch();
+    vbox->addLayout(btnRow);
+    return card;
+}
+
+void SaveStateDialog::loadThumbnailsFor(const tasks::SaveEntry& entry) {
+    const QString code = entry.code;
+    const QString gameName = entry.name;
     if (code.isEmpty() || code == lastThumbCode_) return;
     clearThumbnails();
     lastThumbCode_ = code;
     reapFinishedThreads();
 
+    const bool hasSram = entry.flags.split(QLatin1Char(' '), Qt::SkipEmptyParts).contains(QStringLiteral("S"));
+    if (hasSram) {
+        const QPixmap iconPm = QIcon::fromTheme(QStringLiteral("document-save-symbolic")).pixmap(36, 36);
+        thumbLayout_->addWidget(buildSaveCard(code, gameName, 0, QStringLiteral("In-game"), iconPm, true));
+        thumbLayout_->addStretch();
+        thumbStrip_->setVisible(true);
+    }
+
     auto* mgr = manager_;
     QPointer<SaveStateDialog> self(this);
-    auto* thread = QThread::create([self, mgr, code]() {
-        const auto imgs = tasks::SaveTasks::fetchSaveThumbnails(mgr, code);
+    auto* thread = QThread::create([self, mgr, code, gameName]() {
+        const auto thumbs = tasks::SaveTasks::fetchSaveSlotThumbnails(mgr, code);
         if (!self) return;
-        QMetaObject::invokeMethod(self, [self, code, imgs]() {
-            if (!self || code != self->lastThumbCode_ || imgs.isEmpty()) return;
-            for (const QImage& img : imgs) {
-                auto* lbl = new QLabel(self->thumbStrip_);
-                lbl->setPixmap(QPixmap::fromImage(img).scaled(
-                    140, 84, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-                lbl->setFrameShape(QFrame::StyledPanel);
-                self->thumbLayout_->addWidget(lbl);
+        QMetaObject::invokeMethod(self, [self, code, gameName, thumbs]() {
+            if (!self || code != self->lastThumbCode_ || thumbs.isEmpty()) return;
+            // Remove trailing stretch added for the In-game card (if any) before appending slot cards
+            while (self->thumbLayout_->count() > 0) {
+                QLayoutItem* last = self->thumbLayout_->itemAt(self->thumbLayout_->count() - 1);
+                if (last && last->spacerItem()) {
+                    delete self->thumbLayout_->takeAt(self->thumbLayout_->count() - 1);
+                } else {
+                    break;
+                }
+            }
+            for (const auto& t : thumbs) {
+                self->thumbLayout_->addWidget(self->buildSaveCard(
+                    code, gameName, t.slot,
+                    QStringLiteral("Slot %1").arg(t.slot),
+                    QPixmap::fromImage(t.image),
+                    false));
             }
             self->thumbLayout_->addStretch();
             self->thumbStrip_->setVisible(true);
@@ -402,6 +517,69 @@ void SaveStateDialog::loadThumbnailsFor(const QString& code) {
     });
     bgThreads_.push_back(thread);
     thread->start();
+}
+
+void SaveStateDialog::onExportItem(const QString& code, const QString& gameName, int slot) {
+    if (busy_) return;
+    const QString safeName = tasks::SaveTasks::sanitizeFileName(gameName);
+    const bool isSram = (slot == 0);
+    const QString defaultFile = isSram
+        ? QStringLiteral("%1 (%2).sram").arg(safeName, code)
+        : QStringLiteral("%1 (%2) slot %3.clvs").arg(safeName, code).arg(slot);
+    const QString filter = isSram
+        ? QStringLiteral("SRAM Save (*.sram);;All Files (*)")
+        : QStringLiteral("Clover Save Archive (*.clvs);;All Files (*)");
+    const QString title = isSram
+        ? QStringLiteral("Export In-game Save")
+        : QStringLiteral("Export Suspend Slot %1").arg(slot);
+
+    const QString destPath = QFileDialog::getSaveFileName(this, title, QDir::home().filePath(defaultFile), filter);
+    if (destPath.isEmpty()) return;
+
+    setBusy(true, isSram ? QStringLiteral("Exporting in-game save...")
+                         : QStringLiteral("Exporting Slot %1...").arg(slot),
+            true);
+
+    disconnect(runner_, &core::TaskRunner::finished, this, nullptr);
+    connect(runner_, &core::TaskRunner::finished, this, [this](bool ok, const QString& summary) {
+        setBusy(false);
+        if (!ok) {
+            QMessageBox::warning(this, QStringLiteral("Export Failed"), summary);
+        }
+    });
+
+    auto* mgr = manager_;
+    runner_->start(title, [mgr, code, slot, destPath](core::TaskContext& ctx) {
+        return tasks::SaveTasks::exportSaveItem(mgr, code, slot, destPath, ctx);
+    });
+}
+
+void SaveStateDialog::onDeleteItem(const QString& code, const QString& gameName, int slot) {
+    if (busy_) return;
+    const QString target = (slot == 0) ? QStringLiteral("in-game save")
+                                       : QStringLiteral("suspend slot %1").arg(slot);
+    const QString prompt = QStringLiteral("Delete %1 for \"%2\" from the console?").arg(target, gameName);
+    if (QMessageBox::question(this, QStringLiteral("Delete Save"), prompt,
+                              QMessageBox::Yes | QMessageBox::Cancel,
+                              QMessageBox::Cancel) != QMessageBox::Yes) {
+        return;
+    }
+
+    setBusy(true, QStringLiteral("Deleting %1...").arg(target), true);
+
+    disconnect(runner_, &core::TaskRunner::finished, this, nullptr);
+    connect(runner_, &core::TaskRunner::finished, this, [this](bool ok, const QString& summary) {
+        setBusy(false);
+        if (!ok) {
+            QMessageBox::warning(this, QStringLiteral("Delete Failed"), summary);
+        }
+        onRefresh();
+    });
+
+    auto* mgr = manager_;
+    runner_->start(QStringLiteral("Delete save"), [mgr, code, slot](core::TaskContext& ctx) {
+        return tasks::SaveTasks::deleteSaveItem(mgr, code, slot, ctx);
+    });
 }
 
 void SaveStateDialog::updateSummary() {
@@ -435,7 +613,7 @@ QVector<tasks::SaveEntry> SaveStateDialog::selectedEntries() const {
         e.name = item->text(0);
         e.code = item->text(1);
         e.sizeKb = item->data(2, Qt::UserRole).toLongLong();
-        e.flags = item->text(3);
+        e.flags = item->data(4, Qt::UserRole).toString();
         out.push_back(std::move(e));
     }
     return out;
@@ -473,6 +651,30 @@ void SaveStateDialog::onRefresh() {
             return false;
         }
         return true;
+    });
+}
+
+void SaveStateDialog::onBackupAll() {
+    if (busy_) return;
+    const QString defaultName = QDir::home().filePath(QStringLiteral("snes_saves.tar.gz"));
+    const QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("Back Up All Save States"), defaultName,
+        QStringLiteral("Gzip Tar Archive (*.tar.gz);;All Files (*)"));
+    if (path.isEmpty()) return;
+
+    setBusy(true, QStringLiteral("Backing up all saves..."), true);
+
+    disconnect(runner_, &core::TaskRunner::finished, this, nullptr);
+    connect(runner_, &core::TaskRunner::finished, this, [this](bool ok, const QString& summary) {
+        setBusy(false);
+        if (!ok) {
+            QMessageBox::warning(this, QStringLiteral("Backup Failed"), summary);
+        }
+    });
+
+    auto* mgr = manager_;
+    runner_->start(QStringLiteral("Back up all saves"), [mgr, path](core::TaskContext& ctx) {
+        return tasks::BackupTasks::dumpSaveStates(mgr, path, ctx);
     });
 }
 

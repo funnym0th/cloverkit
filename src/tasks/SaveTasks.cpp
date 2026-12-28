@@ -269,10 +269,115 @@ bool SaveTasks::deleteSaves(core::HakchiManager* mgr,
     return true;
 }
 
+bool SaveTasks::exportSaveItem(core::HakchiManager* mgr,
+                               const QString& code,
+                               int slot,
+                               const QString& destPath,
+                               core::TaskContext& ctx) {
+    if (!mgr || !mgr->shell() || !mgr->shell()->isOnline()) {
+        ctx.log(QStringLiteral("Console is not connected."));
+        return false;
+    }
+    if (!isValidGameCode(code) || slot < 0 || slot > 4) {
+        ctx.log(QStringLiteral("Invalid save item: %1 slot %2").arg(code).arg(slot));
+        return false;
+    }
+
+    const QString label = (slot == 0) ? QStringLiteral("in-game save")
+                                      : QStringLiteral("Slot %1").arg(slot);
+    ctx.setStatus(QStringLiteral("Exporting %1 for %2...").arg(label, code));
+    ctx.setProgress(0, 0);
+
+    QSaveFile outFile(destPath);
+    if (!outFile.open(QIODevice::WriteOnly)) {
+        ctx.log(QStringLiteral("Cannot open %1 for writing.").arg(destPath));
+        return false;
+    }
+
+    const QString cmd = (slot == 0)
+        ? QStringLiteral("cat /var/lib/clover/profiles/0/%1/cartridge.sram").arg(code)
+        : QStringLiteral("cd /var/lib/clover/profiles/0 && tar -cz \"%1/suspendpoint%2\"").arg(code).arg(slot);
+
+    int64_t totalBytes = 0;
+    int rc = -1;
+    try {
+        rc = mgr->shell()->executeStream(
+            cmd,
+            {},
+            [&](const char* data, size_t len) -> bool {
+                if (ctx.isCancelled()) return false;
+                if (outFile.write(data, static_cast<qint64>(len)) != static_cast<qint64>(len)) return false;
+                totalBytes += static_cast<int64_t>(len);
+                ctx.setProgress(totalBytes, 0);
+                return true;
+            },
+            nullptr,
+            0,
+            false,
+            nullptr,
+            [&ctx]() { return ctx.isCancelled(); });
+    } catch (...) {
+        outFile.cancelWriting();
+        if (ctx.isCancelled()) return false;
+        throw;
+    }
+
+    if (ctx.isCancelled() || rc != 0 || totalBytes == 0) {
+        outFile.cancelWriting();
+        ctx.log(QStringLiteral("Failed to export %1 for %2 (exit %3).").arg(label, code).arg(rc));
+        return false;
+    }
+    if (!outFile.commit()) {
+        ctx.log(QStringLiteral("Failed to finalize %1.").arg(destPath));
+        return false;
+    }
+    ctx.log(QStringLiteral("Exported %1 for %2 to %3 (%4 bytes).").arg(label, code, destPath).arg(totalBytes));
+    return true;
+}
+
+bool SaveTasks::deleteSaveItem(core::HakchiManager* mgr,
+                               const QString& code,
+                               int slot,
+                               core::TaskContext& ctx) {
+    if (!mgr || !mgr->shell() || !mgr->shell()->isOnline()) {
+        ctx.log(QStringLiteral("Console is not connected."));
+        return false;
+    }
+    if (!isValidGameCode(code) || slot < 0 || slot > 4) {
+        ctx.log(QStringLiteral("Invalid save item: %1 slot %2").arg(code).arg(slot));
+        return false;
+    }
+
+    const QString label = (slot == 0) ? QStringLiteral("in-game save")
+                                      : QStringLiteral("Slot %1").arg(slot);
+    ctx.setStatus(QStringLiteral("Deleting %1 for %2...").arg(label, code));
+    const QString cmd = (slot == 0)
+        ? QStringLiteral("rm -f /var/lib/clover/profiles/0/%1/cartridge.sram && rmdir /var/lib/clover/profiles/0/%1 2>/dev/null || true").arg(code)
+        : QStringLiteral("rm -rf /var/lib/clover/profiles/0/%1/suspendpoint%2 && rmdir /var/lib/clover/profiles/0/%1 2>/dev/null || true").arg(code).arg(slot);
+
+    const int rc = mgr->shell()->execute(cmd, {}, nullptr, nullptr, 5000, false);
+    if (rc != 0) {
+        ctx.log(QStringLiteral("Failed to delete %1 for %2 (exit %3).").arg(label, code).arg(rc));
+        return false;
+    }
+    ctx.log(QStringLiteral("Deleted %1 for %2.").arg(label, code));
+    return true;
+}
+
 QVector<QImage> SaveTasks::fetchSaveThumbnails(core::HakchiManager* mgr, const QString& code) {
     QVector<QImage> images;
+    const auto thumbs = fetchSaveSlotThumbnails(mgr, code);
+    images.reserve(thumbs.size());
+    for (const auto& t : thumbs) {
+        images.push_back(t.image);
+    }
+    return images;
+}
+
+QVector<SaveSlotThumb> SaveTasks::fetchSaveSlotThumbnails(core::HakchiManager* mgr, const QString& code) {
+    QVector<SaveSlotThumb> result;
     if (!mgr || !mgr->shell() || !mgr->shell()->isOnline() || !isValidGameCode(code)) {
-        return images;
+        return result;
     }
 
     // Stream only .png files from the game's save folder as a tar archive (fast, avoids downloading large SRAM/state blobs)
@@ -285,27 +390,28 @@ QVector<QImage> SaveTasks::fetchSaveThumbnails(core::HakchiManager* mgr, const Q
     try {
         mgr->shell()->execute(cmd, {}, &tarBytes, nullptr, 8000, false);
     } catch (...) {
-        return images;
+        return result;
     }
     if (tarBytes.isEmpty()) {
-        return images;
+        return result;
     }
 
     QTemporaryDir tmpDir;
-    if (!tmpDir.isValid()) return images;
+    if (!tmpDir.isValid()) return result;
 
     const QString tarPath = tmpDir.filePath(QStringLiteral("thumbs.tar"));
     QFile tf(tarPath);
-    if (!tf.open(QIODevice::WriteOnly)) return images;
+    if (!tf.open(QIODevice::WriteOnly)) return result;
     tf.write(tarBytes);
     tf.close();
 
     QProcess proc;
     proc.start(QStringLiteral("tar"), {QStringLiteral("-xf"), tarPath, QStringLiteral("-C"), tmpDir.path()});
     if (!proc.waitForFinished(5000) || proc.exitCode() != 0) {
-        return images;
+        return result;
     }
 
+    static const QRegularExpression kSlotRe(QStringLiteral("suspendpoint([1-4])"));
     QStringList pngPaths;
     QDirIterator it(tmpDir.path(), {QStringLiteral("*.png")}, QDir::Files, QDirIterator::Subdirectories);
     while (it.hasNext()) {
@@ -314,11 +420,17 @@ QVector<QImage> SaveTasks::fetchSaveThumbnails(core::HakchiManager* mgr, const Q
     pngPaths.sort();
     for (const QString& p : pngPaths) {
         QImage img(p);
-        if (!img.isNull()) {
-            images.push_back(std::move(img));
+        if (img.isNull()) continue;
+        const auto m = kSlotRe.match(p);
+        const int slot = m.hasMatch() ? m.captured(1).toInt() : 0;
+        if (slot >= 1 && slot <= 4) {
+            result.push_back({slot, std::move(img)});
         }
     }
-    return images;
+    std::sort(result.begin(), result.end(), [](const SaveSlotThumb& a, const SaveSlotThumb& b) {
+        return a.slot < b.slot;
+    });
+    return result;
 }
 
 } // namespace hakchi::tasks

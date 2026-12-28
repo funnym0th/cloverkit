@@ -205,11 +205,6 @@ void MainWindow::setupActions() {
                                     QStringLiteral("Dump &Original Kernel..."), this);
     connect(dumpKernelAction_, &QAction::triggered, this, &MainWindow::onDumpStockKernelClicked);
 
-    dumpSavesAction_ = new QAction(QIcon::fromTheme(QStringLiteral("document-save-symbolic"),
-                                                    QIcon::fromTheme(QStringLiteral("document-save"))),
-                                   QStringLiteral("Back Up Save &States..."), this);
-    connect(dumpSavesAction_, &QAction::triggered, this, &MainWindow::onDumpSaveStatesClicked);
-
     saveStateManagerAction_ = new QAction(QIcon::fromTheme(QStringLiteral("document-save-as-symbolic"),
                                                            QIcon::fromTheme(QStringLiteral("document-save"))),
                                           QStringLiteral("&Save-State Manager..."), this);
@@ -483,7 +478,6 @@ void MainWindow::setupMenus() {
         QIcon::fromTheme(QStringLiteral("download-symbolic"),
                          QIcon::fromTheme(QStringLiteral("download"))),
         QStringLiteral("&Import Games from Console"), this, &MainWindow::onImportFromConsoleClicked);
-    toolsMenu->addAction(dumpSavesAction_);
     toolsMenu->addSeparator();
     toolsMenu->addAction(screenshotAction_);
     toolsMenu->addAction(controllerBridgeAction_);
@@ -507,7 +501,7 @@ void MainWindow::setupMenus() {
     toolsMenu->addAction(settingsAction_);
 
     sshOnlineActions_ << folderManagerAction_ << saveStateManagerAction_ << fetchMissingArtAction_
-                      << importFromConsoleAct << dumpSavesAction_ << screenshotAction_
+                      << importFromConsoleAct << screenshotAction_
                       << controllerBridgeAction_ << switchFirmwareAction_;
     sshAnyActions_ << openShellAction_ << openFilesAction_ << saveDmesgAction_
                    << techInfoAction_ << rebootConsoleAction_;
@@ -2202,25 +2196,6 @@ void MainWindow::onDumpStockKernelClicked() {
         QStringLiteral("Dumping stock kernel..."),
         [this, path](core::TaskContext& ctx) {
             return tasks::BackupTasks::dumpStockKernel(manager_, path, ctx);
-        },
-        TaskCancelPolicy::FileOperation,
-        QStringLiteral("Stopping now will abort the transfer and leave no output or an incomplete file."));
-}
-
-void MainWindow::onDumpSaveStatesClicked() {
-    if (!WaitingConsoleDialog::waitForConsole(manager_, WaitingConsoleDialog::Mode::SshOnline, this)) {
-        return;
-    }
-    QString defaultName = QDir::home().filePath(QStringLiteral("snes_saves.tar.gz"));
-    QString path = QFileDialog::getSaveFileName(
-        this, QStringLiteral("Save Console Save States"), defaultName,
-        QStringLiteral("Gzip Tar Archive (*.tar.gz);;All Files (*)"));
-    if (path.isEmpty()) return;
-
-    runAsyncTask(
-        QStringLiteral("Backing up save states..."),
-        [this, path](core::TaskContext& ctx) {
-            return tasks::BackupTasks::dumpSaveStates(manager_, path, ctx);
         },
         TaskCancelPolicy::FileOperation,
         QStringLiteral("Stopping now will abort the transfer and leave no output or an incomplete file."));
