@@ -212,7 +212,9 @@ set(CPACK_DEBIAN_FILE_NAME "DEB-DEFAULT")
 set(CPACK_DEBIAN_PACKAGE_SECTION "games")
 set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/funnym0th/cloverkit")
 set(CPACK_DEBIAN_PACKAGE_DESCRIPTION "Linux desktop manager for NES and SNES Classic Mini consoles\n CloverKit manages NES Classic, Famicom Mini, Famicom Mini Shonen Jump,\n SNES Classic, and Super Famicom Mini consoles running hakchi over USB FEL and SSH.")
-set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+# Explicit deps instead of dpkg-shlibdeps, which fails on bundled ARM binaries in data/
+set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS OFF)
+set(CPACK_DEBIAN_PACKAGE_DEPENDS "libqt6core6, libqt6gui6, libqt6network6, libqt6widgets6, libssh-4, libusb-1.0-0, zlib1g")
 set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "p7zip-full")
 set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
     "${CMAKE_CURRENT_SOURCE_DIR}/packaging/postinst;${CMAKE_CURRENT_SOURCE_DIR}/packaging/postrm")

@@ -69,7 +69,7 @@ sudo dnf install gcc-c++ cmake pkgconf-pkg-config qt6-qtbase-devel libssh-devel 
 ### Debian / Ubuntu (Debian 12+, Ubuntu 22.04+)
 
 ```sh
-sudo apt install g++ cmake pkg-config qt6-base-dev libssh-dev libusb-1.0-0-dev zlib1g-dev p7zip-full
+sudo apt install g++ cmake pkg-config qt6-base-dev libgl-dev libssh-dev libusb-1.0-0-dev zlib1g-dev p7zip-full
 ```
 
 ### Arch Linux
