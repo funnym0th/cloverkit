@@ -1250,7 +1250,11 @@ void UsbDriveDialog::populateInspectorCoreCombo(const games::GameEntry* entry, c
 void UsbDriveDialog::updateCommandLineVisibility() {
     if (!inspectorForm_ || !execEdit_) return;
     const bool isCustomCore = !currentCode_.isEmpty() && coreCombo_->currentData().toString().isEmpty();
-    inspectorForm_->setRowVisible(execEdit_, alwaysShowCommandLine_ || isCustomCore);
+    const bool visible = alwaysShowCommandLine_ || isCustomCore;
+    if (QWidget* label = inspectorForm_->labelForField(execEdit_)) {
+        label->setVisible(visible);
+    }
+    execEdit_->setVisible(visible);
 }
 
 void UsbDriveDialog::updateCompatibilityBanner(const games::GameEntry* entry, const QString& execText) {

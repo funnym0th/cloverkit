@@ -525,7 +525,11 @@ void GamesPage::setAlwaysShowCommandLine(bool show) {
 void GamesPage::updateCommandLineVisibility() {
     if (!inspectorForm_ || !execEdit_) return;
     const bool isCustomCore = !currentCode_.isEmpty() && coreCombo_->currentData().toString().isEmpty();
-    inspectorForm_->setRowVisible(execEdit_, alwaysShowCommandLine_ || isCustomCore);
+    const bool visible = alwaysShowCommandLine_ || isCustomCore;
+    if (QWidget* label = inspectorForm_->labelForField(execEdit_)) {
+        label->setVisible(visible);
+    }
+    execEdit_->setVisible(visible);
 }
 
 QVector<games::CoreInfo> GamesPage::coresForSingleGame(const games::GameEntry* entry) const {

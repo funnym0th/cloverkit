@@ -66,15 +66,6 @@ QString formatTransferBytes(qint64 bytes) {
     return QLocale::system().formattedDataSize(bytes, precision, QLocale::DataSizeTraditionalFormat);
 }
 
-QLabel* makeSectionHeader(const QString& title, QWidget* parent) {
-    auto* lbl = new QLabel(title, parent);
-    QFont f = lbl->font();
-    f.setBold(true);
-    f.setPointSize(f.pointSize() + 1);
-    lbl->setFont(f);
-    return lbl;
-}
-
 QFrame* makeSeparator(QWidget* parent) {
     auto* line = new QFrame(parent);
     line->setFrameShape(QFrame::HLine);

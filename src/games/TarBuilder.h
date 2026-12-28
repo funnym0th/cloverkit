@@ -6,7 +6,7 @@
 
 namespace hakchi::games {
 
-// Lightweight POSIX USTAR tar builder for streaming game syncs over SSH stdin (`tar -xvC`)
+// Lightweight POSIX USTAR tar builder for streaming game syncs over SSH stdin (`tar -xC`)
 class TarBuilder {
 public:
     void addFile(const QString& archivePath,

@@ -82,6 +82,10 @@ target_link_libraries(hakchi_core PUBLIC
     ZLIB::ZLIB
 )
 
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(hakchi_core PRIVATE -Wall -Wextra)
+endif()
+
 # Native Linux Qt6 GUI application
 add_executable(cloverkit
     src/main.cpp
@@ -123,6 +127,10 @@ target_link_libraries(cloverkit PRIVATE
     Qt6::Widgets
     Qt6::Gui
 )
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(cloverkit PRIVATE -Wall -Wextra)
+endif()
 
 # Unit tests
 enable_testing()

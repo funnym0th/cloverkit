@@ -56,7 +56,7 @@ formats and specifications.
 
 - Linux with a C++20 compiler
 - CMake 3.21+
-- Qt 6.4+ (`Core`, `Gui`, `Widgets`, `Network`, `Test`)
+- Qt 6.2+ (`Core`, `Gui`, `Widgets`, `Network`, `Test`)
 - `libssh`, `libusb-1.0`, `zlib`, `pkg-config`
 - Runtime: `p7zip` / `7z` for ROM compression and archive inspection
 
@@ -66,7 +66,7 @@ formats and specifications.
 sudo dnf install gcc-c++ cmake pkgconf-pkg-config qt6-qtbase-devel libssh-devel libusb1-devel zlib-ng-compat-devel p7zip-plugins
 ```
 
-### Debian / Ubuntu (Debian 12+, Ubuntu 24.04+)
+### Debian / Ubuntu (Debian 12+, Ubuntu 22.04+)
 
 ```sh
 sudo apt install g++ cmake pkg-config qt6-base-dev libssh-dev libusb-1.0-0-dev zlib1g-dev p7zip-full

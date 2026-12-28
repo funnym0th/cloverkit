@@ -382,7 +382,7 @@ bool BackupTasks::dumpUserPartition(core::HakchiManager* mgr, const QString& des
     int rc = -1;
     try {
         rc = mgr->shell()->executeStream(
-            QStringLiteral("tar -cvC /newroot/var/lib/ ."),
+            QStringLiteral("tar -cC /newroot/var/lib/ ."),
             {},
             [&](const char* data, size_t len) -> bool {
                 if (outFile.write(data, static_cast<qint64>(len)) != static_cast<qint64>(len)) {
