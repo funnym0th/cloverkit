@@ -56,7 +56,7 @@ formats and specifications.
 
 - Linux with a C++20 compiler
 - CMake 3.21+
-- Qt 6.2+ (`Core`, `Gui`, `Widgets`, `Network`, `Test`)
+- Qt 6.2+ (`Core`, `Gui`, `Widgets`, `Network`, `DBus`, `Test`)
 - `libssh`, `libusb-1.0`, `zlib`, `pkg-config`
 - Runtime: `p7zip` / `7z` for ROM compression and archive inspection
 

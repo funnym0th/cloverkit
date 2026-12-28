@@ -9,6 +9,7 @@
 #include "tasks/SyncTasks.h"
 #include "ui/AboutDialog.h"
 #include "ui/ControllerBridgeDialog.h"
+#include "ui/DesktopNotify.h"
 #include "ui/FolderManagerDialog.h"
 #include "ui/LinuxSetupDialog.h"
 #include "ui/ModHubDialog.h"
@@ -1119,6 +1120,14 @@ void MainWindow::onTaskFinished(bool success, const QString& summary) {
             promptKernelUpdateAndContinue(prompt.isReset, prompt.check);
         });
         return;
+    }
+
+    if (currentTaskPolicy_ != TaskCancelPolicy::ReadOnly) {
+        sendDesktopNotification(
+            success ? currentTaskTitle_ : QStringLiteral("%1 failed").arg(currentTaskTitle_),
+            summary,
+            !success,
+            this);
     }
 
     if (pendingManualKernelCheck_.has_value() && !taskRunner_->isRunning()) {

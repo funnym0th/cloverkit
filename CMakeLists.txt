@@ -9,7 +9,7 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTOUIC ON)
 set(CMAKE_AUTORCC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network Test)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network DBus Test)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBUSB REQUIRED IMPORTED_TARGET libusb-1.0)
 pkg_check_modules(LIBSSH REQUIRED IMPORTED_TARGET libssh)
@@ -93,6 +93,8 @@ add_executable(cloverkit
     src/ui/MainWindow.cpp
     src/ui/AboutDialog.h
     src/ui/AboutDialog.cpp
+    src/ui/DesktopNotify.h
+    src/ui/DesktopNotify.cpp
     src/ui/GamesPage.h
     src/ui/GamesPage.cpp
     src/ui/ControllerBridgeDialog.h
@@ -126,6 +128,7 @@ target_link_libraries(cloverkit PRIVATE
     hakchi_core
     Qt6::Widgets
     Qt6::Gui
+    Qt6::DBus
 )
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -214,7 +217,7 @@ set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/funnym0th/cloverkit")
 set(CPACK_DEBIAN_PACKAGE_DESCRIPTION "Linux desktop manager for NES and SNES Classic Mini consoles\n CloverKit manages NES Classic, Famicom Mini, Famicom Mini Shonen Jump,\n SNES Classic, and Super Famicom Mini consoles running hakchi over USB FEL and SSH.")
 # Explicit deps instead of dpkg-shlibdeps, which fails on bundled ARM binaries in data/
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS OFF)
-set(CPACK_DEBIAN_PACKAGE_DEPENDS "libqt6core6, libqt6gui6, libqt6network6, libqt6widgets6, libssh-4, libusb-1.0-0, zlib1g")
+set(CPACK_DEBIAN_PACKAGE_DEPENDS "libqt6core6, libqt6gui6, libqt6network6, libqt6widgets6, libqt6dbus6, libssh-4, libusb-1.0-0, zlib1g")
 set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "p7zip-full")
 set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
     "${CMAKE_CURRENT_SOURCE_DIR}/packaging/postinst;${CMAKE_CURRENT_SOURCE_DIR}/packaging/postrm")

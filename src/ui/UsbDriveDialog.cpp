@@ -1,5 +1,6 @@
 #include "ui/UsbDriveDialog.h"
 #include "ui/CoverSearchDialog.h"
+#include "ui/DesktopNotify.h"
 
 #include <QDesktopServices>
 #include <QDir>
@@ -1761,6 +1762,16 @@ void UsbDriveDialog::importFiles(const QStringList& files) {
 
     reloadAllFolders();
     updateButtonStates();
+    if (!shouldClose && !cancelled.load()) {
+        const bool failed = !errors.isEmpty();
+        sendDesktopNotification(
+            failed ? QStringLiteral("USB import finished with errors")
+                   : QStringLiteral("USB import complete"),
+            failed ? QStringLiteral("%1 error(s)").arg(errors.size())
+                   : QStringLiteral("%1 file(s) processed").arg(files.size()),
+            failed,
+            this);
+    }
     if (!errors.isEmpty()) {
         QMessageBox::warning(this, QStringLiteral("Add Games"), errors.join(QLatin1Char('\n')));
     }
@@ -1897,6 +1908,17 @@ void UsbDriveDialog::runCompressOperation(const QVector<SelectedGameRef>& target
 
     reloadAllFolders();
     updateButtonStates();
+    if (!shouldClose && !cancelled.load()) {
+        const bool failed = !errors.isEmpty();
+        const QString op = compress ? QStringLiteral("Compression") : QStringLiteral("Decompression");
+        sendDesktopNotification(
+            failed ? QStringLiteral("%1 finished with errors").arg(op)
+                   : QStringLiteral("%1 complete").arg(op),
+            failed ? QStringLiteral("%1 error(s)").arg(errors.size())
+                   : QStringLiteral("%1 game(s) processed").arg(targets.size()),
+            failed,
+            this);
+    }
     if (!errors.isEmpty()) {
         QMessageBox::warning(this, QStringLiteral("Compression"), errors.join(QLatin1Char('\n')));
     }
