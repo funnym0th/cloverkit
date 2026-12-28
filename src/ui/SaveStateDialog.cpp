@@ -49,7 +49,7 @@ SaveStateDialog::SaveStateDialog(core::HakchiManager* manager,
       runner_(new core::TaskRunner(this)),
       gameNames_(gameNames) {
     setWindowTitle(QStringLiteral("Save-State Manager"));
-    resize(700, 480);
+    resize(740, 480);
 
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(14, 14, 14, 14);
@@ -76,12 +76,13 @@ SaveStateDialog::SaveStateDialog(core::HakchiManager* manager,
 
     // Saves list
     tree_ = new QTreeWidget(this);
-    tree_->setColumnCount(4);
+    tree_->setColumnCount(5);
     tree_->setHeaderLabels({
         QStringLiteral("Game"),
         QStringLiteral("Code"),
         QStringLiteral("Size"),
-        QStringLiteral("Saves"),
+        QStringLiteral("In-game"),
+        QStringLiteral("Suspend slots"),
     });
     tree_->setRootIsDecorated(false);
     tree_->setAlternatingRowColors(true);
@@ -95,6 +96,7 @@ SaveStateDialog::SaveStateDialog(core::HakchiManager* manager,
     hdr->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     hdr->setSectionResizeMode(2, QHeaderView::ResizeToContents);
     hdr->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    hdr->setSectionResizeMode(4, QHeaderView::ResizeToContents);
 
     connect(tree_, &QTreeWidget::itemSelectionChanged, this, &SaveStateDialog::onSelectionChanged);
 
@@ -305,8 +307,32 @@ void SaveStateDialog::populateList(const QVector<tasks::SaveEntry>& entries) {
         item->setText(2, formatKb(entry.sizeKb));
         item->setData(2, Qt::UserRole, static_cast<qlonglong>(entry.sizeKb));
         item->setTextAlignment(2, Qt::AlignRight | Qt::AlignVCenter);
-        item->setText(3, entry.flags);
+        const QStringList tokens = entry.flags.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        bool hasSram = false;
+        QStringList slotList;
+        for (const QString& tok : tokens) {
+            if (tok == QStringLiteral("S")) {
+                hasSram = true;
+            } else {
+                slotList << tok;
+            }
+        }
+        item->setData(3, Qt::UserRole, hasSram ? 1 : 0);
+        if (hasSram) {
+            const QIcon baseIcon = QIcon::fromTheme(QStringLiteral("dialog-ok-apply"));
+            QIcon tickIcon;
+            for (int sz : {16, 32}) {
+                const QPixmap pm = baseIcon.pixmap(sz, sz, QIcon::Normal);
+                tickIcon.addPixmap(pm, QIcon::Normal);
+                tickIcon.addPixmap(pm, QIcon::Selected);
+            }
+            item->setIcon(3, tickIcon);
+            item->setToolTip(3, QStringLiteral("Has in-game (SRAM) save"));
+        }
         item->setTextAlignment(3, Qt::AlignCenter);
+
+        item->setText(4, slotList.isEmpty() ? QStringLiteral("—") : slotList.join(QStringLiteral(", ")));
+        item->setTextAlignment(4, Qt::AlignCenter);
     }
 
     tree_->setSortingEnabled(true);
