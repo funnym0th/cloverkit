@@ -172,7 +172,11 @@ bool BackupTasks::dumpStockKernel(core::HakchiManager* mgr, const QString& destP
                 if (outFile.write(data, static_cast<qint64>(len)) != static_cast<qint64>(len)) {
                     return false;
                 }
+#if QT_VERSION >= QT_VERSION_CHECK(6, 3, 0)
+                md5.addData(QByteArrayView(data, static_cast<qsizetype>(len)));
+#else
                 md5.addData(data, static_cast<qsizetype>(len));
+#endif
                 if (headerSample.size() < 64) {
                     headerSample.append(data, static_cast<qsizetype>(std::min<size_t>(len, 64 - headerSample.size())));
                 }

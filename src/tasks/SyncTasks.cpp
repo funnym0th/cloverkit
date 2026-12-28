@@ -12,6 +12,7 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QTemporaryFile>
+#include <QTimeZone>
 #include <cmath>
 
 namespace hakchi::tasks {
@@ -37,7 +38,11 @@ QVector<SyncFileInfo> SyncTasks::parseRemoteStatOutput(const QString& output) {
         info.relativePath = m.captured(1);
         info.fileSize = m.captured(2).toLongLong();
         QDateTime dt = QDateTime::fromString(m.captured(3), QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
         dt.setTimeZone(QTimeZone::utc());
+#else
+        dt.setTimeSpec(Qt::UTC);
+#endif
         info.mtimeUnixSec = dt.isValid() ? dt.toSecsSinceEpoch() : 0;
         result.push_back(std::move(info));
     }

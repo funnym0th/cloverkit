@@ -451,6 +451,7 @@ int SshShell::executeStream(const QString& command,
 
     const auto waitStart = std::chrono::steady_clock::now();
     while (!timedOut) {
+#if LIBSSH_VERSION_INT >= SSH_VERSION_INT(0, 11, 0)
         int rcState = ssh_channel_get_exit_state(channel, &rawExitCode, &exitSignal, &coreDumped);
         bool gotSignal = false;
         if (exitSignal) {
@@ -461,6 +462,15 @@ int SshShell::executeStream(const QString& command,
         if (gotSignal || (rcState == SSH_OK && rawExitCode != static_cast<uint32_t>(-1))) {
             break;
         }
+#else
+        Q_UNUSED(exitSignal);
+        Q_UNUSED(coreDumped);
+        int st = ssh_channel_get_exit_status(channel);
+        if (st != -1) {
+            rawExitCode = static_cast<uint32_t>(st);
+            break;
+        }
+#endif
         if (ssh_channel_is_closed(channel)) {
             break;
         }
