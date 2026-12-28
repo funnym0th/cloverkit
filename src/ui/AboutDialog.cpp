@@ -58,7 +58,7 @@ QString formatLibsshVersion() {
 
 AboutDialog::AboutDialog(QWidget* parent) : QDialog(parent) {
     const QString version = QCoreApplication::applicationVersion().isEmpty()
-                                ? QStringLiteral("0.1.0")
+                                ? QStringLiteral("0.1.1")
                                 : QCoreApplication::applicationVersion();
 
     setWindowTitle(QStringLiteral("About CloverKit"));
