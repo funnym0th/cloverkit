@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   build-ubuntu:
-    name: Build & Test (Ubuntu 22.04 / Qt 6.2)
+    name: Build & Test (Ubuntu)
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
