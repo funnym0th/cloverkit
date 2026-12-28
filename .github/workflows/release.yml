@@ -25,7 +25,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             g++ cmake ninja-build pkg-config \
-            qt6-base-dev libssh-dev libusb-1.0-0-dev zlib1g-dev p7zip-full
+            qt6-base-dev libgl-dev libssh-dev libusb-1.0-0-dev zlib1g-dev p7zip-full
 
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
