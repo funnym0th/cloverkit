@@ -12,8 +12,10 @@
 #include "tasks/SaveTasks.h"
 #include "tasks/SyncTasks.h"
 
+#include <QProcess>
 #include <QThread>
 #include <QtTest/QtTest>
+#include <unistd.h>
 #include <zlib.h>
 
 using namespace hakchi::games;
@@ -1864,6 +1866,200 @@ private slots:
             f.write("DD62-37A7\n");
         }
         QVERIFY(SyncTasks::isGameModifiedOnRemote(game, remoteFiles));
+    }
+
+    void testResolveOriginalGamesSquashFsPath() {
+        // Online SNES Classic uses squashFsPath + originalGamesPath -> /var/squashfs/usr/share/games
+        ConsoleInfo snes;
+        snes.detectedConsole = ConsoleType::SNES_USA;
+        snes.canInteract = true;
+        snes.squashFsPath = QStringLiteral("/var/squashfs");
+        snes.originalGamesPath = QStringLiteral("/usr/share/games");
+        QCOMPARE(SyncTasks::resolveOriginalGamesSquashFsPath(snes),
+                 QStringLiteral("/var/squashfs/usr/share/games"));
+
+        // Online NES Classic -> /var/squashfs/usr/share/games/nes/kachikachi
+        ConsoleInfo nes;
+        nes.detectedConsole = ConsoleType::NES;
+        nes.canInteract = true;
+        nes.squashFsPath = QStringLiteral("/var/squashfs/");
+        nes.originalGamesPath = QStringLiteral("/usr/share/games/nes/kachikachi/");
+        QCOMPARE(SyncTasks::resolveOriginalGamesSquashFsPath(nes),
+                 QStringLiteral("/var/squashfs/usr/share/games/nes/kachikachi"));
+
+        // Custom squashfs mount point is honored cleanly
+        ConsoleInfo custom = snes;
+        custom.squashFsPath = QStringLiteral("/var/custom_squashfs");
+        QCOMPARE(SyncTasks::resolveOriginalGamesSquashFsPath(custom),
+                 QStringLiteral("/var/custom_squashfs/usr/share/games"));
+
+        // Empty or bare "/" squashFsPath must NEVER produce bare "/usr/share/games" (ELOOP)
+        ConsoleInfo bareRoot = snes;
+        bareRoot.squashFsPath = QStringLiteral("/");
+        QCOMPARE(SyncTasks::resolveOriginalGamesSquashFsPath(bareRoot),
+                 QStringLiteral("/var/squashfs/usr/share/games"));
+
+        ConsoleInfo emptySq = nes;
+        emptySq.squashFsPath.clear();
+        QCOMPARE(SyncTasks::resolveOriginalGamesSquashFsPath(emptySq),
+                 QStringLiteral("/var/squashfs/usr/share/games/nes/kachikachi"));
+
+        // Traversal segments fall back to canonical gamesSquashFsPath
+        ConsoleInfo traversal = snes;
+        traversal.originalGamesPath = QStringLiteral("/usr/share/../games");
+        QCOMPARE(SyncTasks::resolveOriginalGamesSquashFsPath(traversal),
+                 QStringLiteral("/var/squashfs/usr/share/games"));
+
+        // Offline/default ConsoleInfo (canInteract == false) uses detectedConsole default, not stale SNES default
+        ConsoleInfo offlineNes;
+        offlineNes.detectedConsole = ConsoleType::NES;
+        offlineNes.canInteract = false;
+        QCOMPARE(SyncTasks::resolveOriginalGamesSquashFsPath(offlineNes),
+                 QStringLiteral("/var/squashfs/usr/share/games/nes/kachikachi"));
+
+        // Mega Drive consoles have no Clover CLV-P-* squashfs path
+        ConsoleInfo md;
+        md.detectedConsole = ConsoleType::MD_USA;
+        md.canInteract = true;
+        QVERIFY(SyncTasks::resolveOriginalGamesSquashFsPath(md).isEmpty());
+    }
+
+    void testOriginalGamesLinkScriptCleansStaleAndLinksSquashFs() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString libDir = tmp.filePath(QStringLiteral("lib"));
+        const QString uploadDir = tmp.filePath(QStringLiteral("upload"));
+        const QString squashDir = tmp.filePath(QStringLiteral("var_squashfs/usr/share/games"));
+
+        GameLibrary lib(libDir);
+        lib.setConsoleType(ConsoleType::SNES_USA);
+        lib.setIncludeOriginalGames(true);
+        lib.reload();
+
+        QStringList origCodes;
+        for (const auto& g : lib.games()) {
+            if (g.isOriginal) origCodes.push_back(g.code);
+        }
+        QVERIFY(origCodes.size() >= 3);
+        const QString keep1 = origCodes[0];
+        const QString keep2 = origCodes[1];
+        const QString uncheckedOrig = origCodes[2];
+
+        // Select only keep1 and keep2; leave all other originals unchecked
+        for (const auto& g : lib.games()) {
+            if (g.isOriginal) {
+                lib.setSelected(g.code, g.code == keep1 || g.code == keep2);
+            }
+        }
+
+        // Populate mock read-only squashfs sources
+        for (const QString& code : {keep1, keep2, uncheckedOrig}) {
+            const QString srcGameDir = squashDir + QLatin1Char('/') + code;
+            QVERIFY(QDir().mkpath(srcGameDir));
+            QFile f(srcGameDir + QLatin1Char('/') + code + QStringLiteral(".desktop"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("[Desktop Entry]\nName=Original\n");
+        }
+
+        // Populate mock console uploadDir with:
+        // 1. Self-referencing ELOOP symlink in 000/ for keep1
+        // 2. Duplicate symlink in 001/ for keep1
+        // 3. Misplaced stray symlink in 003/ for keep2
+        // 4. Stray symlink in 019/ for uncheckedOrig
+        // 5. Real custom game directory CLV-U-KEEP1 (must survive)
+        // 6. Real non-symlink PS1 directory CLV-P-12345 + nested depth-3 symlink (must survive)
+        for (const QString& sub : {QStringLiteral("000"), QStringLiteral("001"),
+                                   QStringLiteral("003"), QStringLiteral("019")}) {
+            QVERIFY(QDir().mkpath(uploadDir + QLatin1Char('/') + sub));
+        }
+        const QString eloopPath = uploadDir + QStringLiteral("/000/") + keep1;
+        QCOMPARE(::symlink(eloopPath.toUtf8().constData(), eloopPath.toUtf8().constData()), 0);
+        const QString dupPath = uploadDir + QStringLiteral("/001/") + keep1;
+        QCOMPARE(::symlink((squashDir + QLatin1Char('/') + keep1).toUtf8().constData(),
+                           dupPath.toUtf8().constData()), 0);
+        const QString strayKeep2 = uploadDir + QStringLiteral("/003/") + keep2;
+        QCOMPARE(::symlink((squashDir + QLatin1Char('/') + keep2).toUtf8().constData(),
+                           strayKeep2.toUtf8().constData()), 0);
+        const QString strayUnchecked = uploadDir + QStringLiteral("/019/") + uncheckedOrig;
+        QCOMPARE(::symlink((squashDir + QLatin1Char('/') + uncheckedOrig).toUtf8().constData(),
+                           strayUnchecked.toUtf8().constData()), 0);
+
+        const QString customDir = uploadDir + QStringLiteral("/000/CLV-U-KEEP1");
+        QVERIFY(QDir().mkpath(customDir));
+        {
+            QFile f(customDir + QStringLiteral("/CLV-U-KEEP1.desktop"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("[Desktop Entry]\nName=Custom\n");
+        }
+        const QString ps1Dir = uploadDir + QStringLiteral("/000/CLV-P-12345");
+        QVERIFY(QDir().mkpath(ps1Dir));
+        {
+            QFile f(ps1Dir + QStringLiteral("/CLV-P-12345.pbp"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("PBP");
+        }
+        const QString nestedPs1Link = ps1Dir + QStringLiteral("/CLV-P-12345.link.pbp");
+        QCOMPARE(::symlink("CLV-P-12345.pbp", nestedPs1Link.toUtf8().constData()), 0);
+
+        const QString script = SyncTasks::buildOriginalGamesLinkScript(uploadDir, squashDir, lib, {});
+        QVERIFY(!script.isEmpty());
+        QVERIFY(script.contains(squashDir + QLatin1Char('/') + keep1));
+        QVERIFY(script.contains(squashDir + QLatin1Char('/') + keep2));
+        QVERIFY(!script.contains(QStringLiteral("ln -sfn ") + escapeShellArg(squashDir + QLatin1Char('/') + uncheckedOrig)));
+
+        auto runSh = [](const QStringList& args, const QByteArray& input) -> int {
+            QProcess proc;
+            proc.start(QStringLiteral("sh"), args);
+            if (!proc.waitForStarted(5000)) return -1;
+            proc.write(input);
+            proc.closeWriteChannel();
+            if (!proc.waitForFinished(10000)) return -2;
+            return proc.exitStatus() == QProcess::NormalExit ? proc.exitCode() : -3;
+        };
+
+        // Syntax check + execute link script + step 4 empty-dir cleanup
+        QCOMPARE(runSh({QStringLiteral("-n")}, script.toUtf8()), 0);
+        const QString fullScript = script
+            + QStringLiteral("find %1 -mindepth 1 -depth -type d -exec rmdir {} + 2>/dev/null || true\n")
+                  .arg(escapeShellArg(uploadDir));
+        QCOMPARE(runSh({}, fullScript.toUtf8()), 0);
+
+        // Selected originals are valid symlinks pointing into squashDir (no ELOOP)
+        for (const QString& code : {keep1, keep2}) {
+            const QString linkPath = uploadDir + QStringLiteral("/000/") + code;
+            QFileInfo fi(linkPath);
+            QVERIFY(fi.isSymLink());
+            QCOMPARE(fi.symLinkTarget(), squashDir + QLatin1Char('/') + code);
+            QVERIFY(QFile::exists(linkPath + QLatin1Char('/') + code + QStringLiteral(".desktop")));
+        }
+
+        // Unchecked original and all duplicate/stray symlinks + emptied folders are gone
+        QVERIFY(!QFileInfo(uploadDir + QStringLiteral("/000/") + uncheckedOrig).isSymLink());
+        QVERIFY(!QFileInfo::exists(uploadDir + QStringLiteral("/000/") + uncheckedOrig));
+        QVERIFY(!QDir(uploadDir + QStringLiteral("/001")).exists());
+        QVERIFY(!QDir(uploadDir + QStringLiteral("/003")).exists());
+        QVERIFY(!QDir(uploadDir + QStringLiteral("/019")).exists());
+
+        // Mock squashfs sources and non-symlink custom directories/nested symlinks are untouched
+        for (const QString& code : {keep1, keep2, uncheckedOrig}) {
+            QVERIFY(QFile::exists(squashDir + QLatin1Char('/') + code + QLatin1Char('/') + code + QStringLiteral(".desktop")));
+        }
+        QVERIFY(QFile::exists(customDir + QStringLiteral("/CLV-U-KEEP1.desktop")));
+        QVERIFY(QFile::exists(ps1Dir + QStringLiteral("/CLV-P-12345.pbp")));
+        QVERIFY(QFileInfo(nestedPs1Link).isSymLink());
+
+        // Unchecking all originals removes remaining CLV-P-* symlinks without touching custom games or squashfs
+        lib.setSelected(keep1, false);
+        lib.setSelected(keep2, false);
+        const QString clearScript = SyncTasks::buildOriginalGamesLinkScript(uploadDir, squashDir, lib, {});
+        QCOMPARE(runSh({QStringLiteral("-n")}, clearScript.toUtf8()), 0);
+        QCOMPARE(runSh({}, clearScript.toUtf8()), 0);
+        QVERIFY(!QFileInfo(uploadDir + QStringLiteral("/000/") + keep1).isSymLink());
+        QVERIFY(!QFileInfo(uploadDir + QStringLiteral("/000/") + keep2).isSymLink());
+        QVERIFY(QFile::exists(customDir + QStringLiteral("/CLV-U-KEEP1.desktop")));
+        QVERIFY(QFile::exists(ps1Dir + QStringLiteral("/CLV-P-12345.pbp")));
+        QVERIFY(QFile::exists(squashDir + QLatin1Char('/') + keep1 + QLatin1Char('/') + keep1 + QStringLiteral(".desktop")));
     }
 };
 

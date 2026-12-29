@@ -30,6 +30,27 @@ private slots:
         QVERIFY(!isMd(ConsoleType::SNES_USA));
     }
 
+    void testGamesSquashFsPathUsesReadOnlySquashFs() {
+        // Must point to read-only /var/squashfs/... sources, never bare /usr/share/games bind-mount targets
+        QCOMPARE(gamesSquashFsPath(ConsoleType::NES),
+                 QStringLiteral("/var/squashfs/usr/share/games/nes/kachikachi"));
+        QCOMPARE(gamesSquashFsPath(ConsoleType::Famicom),
+                 QStringLiteral("/var/squashfs/usr/share/games/nes/kachikachi"));
+        QCOMPARE(gamesSquashFsPath(ConsoleType::SNES_USA),
+                 QStringLiteral("/var/squashfs/usr/share/games"));
+        QCOMPARE(gamesSquashFsPath(ConsoleType::SNES_EUR),
+                 QStringLiteral("/var/squashfs/usr/share/games"));
+        QCOMPARE(gamesSquashFsPath(ConsoleType::SuperFamicom),
+                 QStringLiteral("/var/squashfs/usr/share/games"));
+        QCOMPARE(gamesSquashFsPath(ConsoleType::ShonenJump),
+                 QStringLiteral("/var/squashfs/usr/share/games"));
+        QVERIFY(gamesSquashFsPath(ConsoleType::MD_JPN).isEmpty());
+        QVERIFY(gamesSquashFsPath(ConsoleType::MD_USA).isEmpty());
+        QVERIFY(gamesSquashFsPath(ConsoleType::MD_EUR).isEmpty());
+        QVERIFY(gamesSquashFsPath(ConsoleType::MD_ASIA).isEmpty());
+        QVERIFY(gamesSquashFsPath(ConsoleType::Unknown).isEmpty());
+    }
+
     void testVersionParsing() {
         QCOMPARE(convertVersion(QStringLiteral("v1.0.4-126")), QVersionNumber({1, 0, 4, 126}));
         QCOMPARE(convertVersion(QStringLiteral("3.4.113-madmonkey")), QVersionNumber(3, 4, 113));

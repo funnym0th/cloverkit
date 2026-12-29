@@ -38,6 +38,16 @@ public:
     // Exact parser for Hakchi2-CE's `find . -type f -exec sh -c "stat \"{}\" -c \"%n %s %y\"" \;`
     static QVector<SyncFileInfo> parseRemoteStatOutput(const QString& output);
 
+    // Resolve the read-only squashfs directory holding stock CLV-P-* original games (e.g. /var/squashfs/usr/share/games).
+    static QString resolveOriginalGamesSquashFsPath(const core::ConsoleInfo& info);
+
+    // Build shell script that cleans stale/broken/misplaced CLV-P-* symlinks under uploadPath and
+    // links selected built-in original games from origBase (read-only squashfs).
+    static QString buildOriginalGamesLinkScript(const QString& uploadPath,
+                                                const QString& origBase,
+                                                const games::GameLibrary& library,
+                                                const SyncOptions& opts = {});
+
     // Build canonical "./000/..." (or "./001/...", "./002/..." when split) file list from selected games
     static QVector<SyncFileInfo> buildLocalSyncSet(const games::GameLibrary& library,
                                                    const SyncOptions& opts = {});

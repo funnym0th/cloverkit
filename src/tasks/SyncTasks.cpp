@@ -278,6 +278,88 @@ QVector<SyncFileInfo> SyncTasks::buildLocalSyncSet(const games::GameLibrary& lib
     return set;
 }
 
+QString SyncTasks::resolveOriginalGamesSquashFsPath(const core::ConsoleInfo& info) {
+    if (core::isMd(info.detectedConsole)) {
+        return {};
+    }
+    auto isSafeAbsPath = [](const QString& p) {
+        if (!p.startsWith(QLatin1Char('/'))) return false;
+        if (p.contains(QLatin1Char('\n')) || p.contains(QLatin1Char('\r'))) return false;
+        const QStringList parts = p.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+        if (parts.isEmpty()) return false;
+        for (const QString& part : parts) {
+            if (part == QStringLiteral(".") || part == QStringLiteral("..")) return false;
+        }
+        return true;
+    };
+    auto stripTrailingSlashes = [](QString p) {
+        while (p.size() > 1 && p.endsWith(QLatin1Char('/'))) {
+            p.chop(1);
+        }
+        return p;
+    };
+
+    if (info.canInteract) {
+        const QString sq = stripTrailingSlashes(info.squashFsPath.trimmed());
+        const QString gp = stripTrailingSlashes(info.originalGamesPath.trimmed());
+        if (isSafeAbsPath(sq) && isSafeAbsPath(gp)) {
+            if (gp == sq || gp.startsWith(sq + QLatin1Char('/'))) {
+                return gp;
+            }
+            return sq + gp;
+        }
+    }
+    return core::gamesSquashFsPath(info.detectedConsole);
+}
+
+QString SyncTasks::buildOriginalGamesLinkScript(const QString& uploadPath,
+                                                const QString& origBase,
+                                                const games::GameLibrary& library,
+                                                const SyncOptions& opts) {
+    if (uploadPath.isEmpty()) {
+        return {};
+    }
+    const QString escapedUploadPath = core::escapeShellArg(uploadPath);
+    // Remove only CLV-P-* game symlinks (depth 1..2, no extension) under uploadPath so stale,
+    // broken/ELOOP, duplicate, unchecked, or misplaced original-game symlinks are cleaned without
+    // touching real directories (e.g. custom PS1 CLV-P-* folders) or following symlinks into squashfs.
+    QString script = QStringLiteral(
+        "set -e\n"
+        "find %1 -mindepth 1 -maxdepth 2 -type l -name 'CLV-P-*' ! -name '*.*' -exec rm -f {} +\n")
+        .arg(escapedUploadPath);
+
+    if (origBase.isEmpty()) {
+        return script;
+    }
+
+    QVector<const games::GameEntry*> selectedGames;
+    for (const auto& g : library.games()) {
+        if (g.selected && !library.isPendingDelete(g.code)) {
+            selectedGames.push_back(&g);
+        }
+    }
+    QHash<QString, QString> customMenuByCode;
+    if (opts.customFolders.enabled) {
+        int nextMenuNum = 1;
+        mapCustomFolderMenusRecursive(opts.customFolders.root, QStringLiteral("000"),
+                                      nextMenuNum, customMenuByCode);
+    }
+    const int totalSelected = selectedGames.size();
+    for (int idx = 0; idx < totalSelected; ++idx) {
+        const auto& g = *selectedGames[idx];
+        if (!g.isOriginal || g.code.isEmpty()) continue;
+        const QString folder = opts.customFolders.enabled
+            ? customMenuByCode.value(g.code, QStringLiteral("000"))
+            : folderNameForIndex(idx, totalSelected, opts.maxGamesPerFolder);
+        const QString targetDir = uploadPath + QLatin1Char('/') + folder;
+        script += QStringLiteral("mkdir -p %1 && ln -sfn %2 %3\n")
+                      .arg(core::escapeShellArg(targetDir),
+                           core::escapeShellArg(origBase + QLatin1Char('/') + g.code),
+                           core::escapeShellArg(targetDir + QLatin1Char('/') + g.code));
+    }
+    return script;
+}
+
 QSet<QString> SyncTasks::listRemoteGameCodes(core::HakchiManager* mgr) {
     QSet<QString> codes;
     if (!mgr || !mgr->shell()->isOnline()) return codes;
@@ -380,7 +462,7 @@ bool SyncTasks::cacheOriginalBoxArt(core::HakchiManager* mgr,
                QStringLiteral(R"sh([ -d %1 ] && echo YES || echo NO)sh").arg(core::escapeShellArg(gamesCloverPath)),
                2000, false)
                != QStringLiteral("YES")) {
-        gamesCloverPath = core::gamesSquashFsPath(mgr->info().detectedConsole);
+        gamesCloverPath = resolveOriginalGamesSquashFsPath(mgr->info());
     }
     if (gamesCloverPath.isEmpty()) {
         return false;
@@ -815,39 +897,12 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
                 [&ctx]() { return ctx.isCancelled(); });
         }
 
-        // 3. Create symlinks for selected built-in original games (1:1 with Hakchi2-CE LinkGames)
-        const QString origBase = core::gamesSquashFsPath(mgr->info().detectedConsole);
+        // 3. Clean stale/broken/misplaced CLV-P-* symlinks and link selected built-in original games
+        const QString origBase = resolveOriginalGamesSquashFsPath(mgr->info());
         if (!origBase.isEmpty()) {
-            QVector<const games::GameEntry*> selectedGames;
-            for (const auto& g : library.games()) {
-                if (g.selected) selectedGames.push_back(&g);
-            }
-            QHash<QString, QString> customMenuByCode;
-            if (opts.customFolders.enabled) {
-                int nextMenuNum = 1;
-                mapCustomFolderMenusRecursive(opts.customFolders.root, QStringLiteral("000"),
-                                              nextMenuNum, customMenuByCode);
-            }
-            const int totalSelected = selectedGames.size();
-            QString linkScript;
-            bool hasOriginals = false;
-            for (int idx = 0; idx < totalSelected; ++idx) {
-                const auto& g = *selectedGames[idx];
-                if (!g.isOriginal) continue;
-                hasOriginals = true;
-                const QString folder = opts.customFolders.enabled
-                    ? customMenuByCode.value(g.code, QStringLiteral("000"))
-                    : folderNameForIndex(idx, totalSelected, opts.maxGamesPerFolder);
-                const QString targetDir = uploadPath + QLatin1Char('/') + folder;
-                linkScript += QStringLiteral("mkdir -p %1 && ln -sfn %2 %3\n")
-                                  .arg(core::escapeShellArg(targetDir),
-                                       core::escapeShellArg(origBase + QLatin1Char('/') + g.code),
-                                       core::escapeShellArg(targetDir + QLatin1Char('/') + g.code));
-            }
-            if (hasOriginals) {
-                ctx.setStatus(QStringLiteral("Linking original games..."));
-                mgr->shell()->execute(QStringLiteral("sh"), linkScript.toUtf8(), nullptr, nullptr, 10000, false);
-            }
+            ctx.setStatus(QStringLiteral("Linking original games..."));
+            const QString linkScript = buildOriginalGamesLinkScript(uploadPath, origBase, library, opts);
+            mgr->shell()->execute(QStringLiteral("sh"), linkScript.toUtf8(), nullptr, nullptr, 10000, true);
         }
 
         // 4. Clean up empty game directories (BusyBox find lacks -empty / -delete)
