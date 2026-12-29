@@ -122,7 +122,9 @@ MainWindow::MainWindow(QWidget* parent)
     onConsoleInfoUpdated(manager_->info());
     manager_->startMonitoring();
 
-    if (library_->isTombstoneStateDamaged() || library_->isSeenCodesStateDamaged()) {
+    if (library_->isTombstoneStateDamaged()
+        || library_->isSeenCodesStateDamaged()
+        || library_->isPendingDeleteStateDamaged()) {
         QTimer::singleShot(0, this, [this]() { promptDamagedDeletionState(false); });
     }
 }
@@ -1232,12 +1234,13 @@ bool MainWindow::promptDamagedDeletionState(bool forcePrompt) {
     if (!library_) return true;
     const bool tombstonesDamaged = library_->isTombstoneStateDamaged();
     const bool seenDamaged = library_->isSeenCodesStateDamaged();
-    if (!tombstonesDamaged && !seenDamaged) {
+    const bool pendingDamaged = library_->isPendingDeleteStateDamaged();
+    if (!tombstonesDamaged && !seenDamaged && !pendingDamaged) {
         damagedStatePrompted_ = false;
         return true;
     }
     if (!forcePrompt && damagedStatePrompted_) {
-        return !tombstonesDamaged;
+        return !tombstonesDamaged && !pendingDamaged;
     }
     damagedStatePrompted_ = true;
 
@@ -1270,6 +1273,39 @@ bool MainWindow::promptDamagedDeletionState(bool forcePrompt) {
                                      QStringLiteral("Could not reset .deleted.json."));
             } else {
                 onLogMessage(QStringLiteral("Reset deletion history."));
+            }
+        }
+    }
+
+    if (library_->isPendingDeleteStateDamaged()) {
+        QMessageBox box(this);
+        box.setWindowTitle(QStringLiteral("Unreadable Pending Deletions"));
+        box.setIcon(QMessageBox::Warning);
+        box.setText(QStringLiteral("The pending-deletions file (.pending_delete.json) could not be read."));
+        box.setInformativeText(QStringLiteral(
+            "Pending deletions cannot be finalized until this is resolved."));
+        QPushButton* restoreBtn = nullptr;
+        if (library_->hasPendingDeleteBackup()) {
+            restoreBtn = box.addButton(QStringLiteral("Restore Backup"), QMessageBox::AcceptRole);
+        }
+        auto* resetBtn = box.addButton(QStringLiteral("Reset"), QMessageBox::DestructiveRole);
+        auto* leaveBtn = box.addButton(QStringLiteral("Leave As Is"), QMessageBox::RejectRole);
+        box.setDefaultButton(leaveBtn);
+        box.exec();
+
+        if (restoreBtn && box.clickedButton() == restoreBtn) {
+            if (!library_->restorePendingDeleteBackup()) {
+                QMessageBox::warning(this, QStringLiteral("Restore Failed"),
+                                     QStringLiteral("Could not restore .pending_delete.json from backup."));
+            } else {
+                onLogMessage(QStringLiteral("Restored pending deletions from backup."));
+            }
+        } else if (box.clickedButton() == resetBtn) {
+            if (!library_->resetPendingDeleteState()) {
+                QMessageBox::warning(this, QStringLiteral("Reset Failed"),
+                                     QStringLiteral("Could not reset .pending_delete.json."));
+            } else {
+                onLogMessage(QStringLiteral("Reset pending deletions."));
             }
         }
     }
@@ -1308,7 +1344,7 @@ bool MainWindow::promptDamagedDeletionState(bool forcePrompt) {
     }
 
     updateSyncActionBadge();
-    return !library_->isTombstoneStateDamaged();
+    return !library_->isTombstoneStateDamaged() && !library_->isPendingDeleteStateDamaged();
 }
 
 void MainWindow::startInitialConsoleLoad() {
@@ -1844,6 +1880,11 @@ void MainWindow::onAddCustomAppClicked() {
 }
 
 void MainWindow::onSyncGamesClicked() {
+    if ((library_->isTombstoneStateDamaged() || library_->isPendingDeleteStateDamaged())
+        && !promptDamagedDeletionState(true)) {
+        return;
+    }
+
     int origCount = 0;
     int customCount = 0;
     int uncheckedOnConsoleCount = 0;
@@ -2014,9 +2055,10 @@ void MainWindow::onExportGamesClicked() {
 void MainWindow::promptConsoleImportAndContinue(const QString& libDir,
                                                 const QSet<QString>& remoteCodes,
                                                 bool listedOk) {
-    if (listedOk) {
-        library_->recordSeenCodes(remoteCodes);
+    if (!listedOk) {
+        return;
     }
+    library_->recordSeenCodes(remoteCodes);
     QSet<QString> deletedOnConsole = games::computeRestorableDeletedCodes(
         remoteCodes, library_->tombstonedCodes());
     for (const QString& code : library_->pendingDeleteCodes()) {
@@ -2046,10 +2088,14 @@ void MainWindow::promptConsoleImportAndContinue(const QString& libDir,
         if (box.clickedButton() == restoreBtn) {
             restoreDeleted = true;
         } else if (box.clickedButton() == skipBtn) {
-            skipCodes = deletedOnConsole;
+            restoreDeleted = false;
         } else {
             return;
         }
+    }
+    if (!restoreDeleted) {
+        skipCodes = games::computeAutoImportSkipCodes(
+            library_->tombstonedCodes(), library_->pendingDeleteCodeSet());
     }
 
     runAsyncTask(
@@ -2097,7 +2143,8 @@ void MainWindow::onImportFromConsoleClicked() {
     if (!WaitingConsoleDialog::waitForConsole(manager_, WaitingConsoleDialog::Mode::SshOnline, this)) {
         return;
     }
-    if (library_->isTombstoneStateDamaged() && !promptDamagedDeletionState(true)) {
+    if ((library_->isTombstoneStateDamaged() || library_->isPendingDeleteStateDamaged())
+        && !promptDamagedDeletionState(true)) {
         return;
     }
 
@@ -2109,6 +2156,10 @@ void MainWindow::onImportFromConsoleClicked() {
             bool listedOk = false;
             const QSet<QString> remoteCodes = tasks::SyncTasks::listRemoteGameCodes(manager_, &listedOk);
             if (ctx.isCancelled()) return false;
+            if (!listedOk) {
+                ctx.log(QStringLiteral("Failed to read games from console."));
+                return false;
+            }
             QMetaObject::invokeMethod(
                 this,
                 [this, libDir, remoteCodes, listedOk]() {

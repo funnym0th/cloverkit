@@ -632,14 +632,20 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
             library.games(), library.pendingDeleteCodeSet(), library.tombstonedCodes());
         if (!removalCodes.isEmpty()) {
             ctx.setStatus(QStringLiteral("Removing %1 game(s)...").arg(removalCodes.size()));
-            QStringList namePreds;
-            namePreds.reserve(removalCodes.size());
-            for (const QString& code : removalCodes) {
-                namePreds << QStringLiteral("-name %1").arg(core::escapeShellArg(code));
+            constexpr int kMaxCodesPerFind = 100;
+            QString rmScript;
+            for (int i = 0; i < removalCodes.size(); i += kMaxCodesPerFind) {
+                const int end = std::min(i + kMaxCodesPerFind, static_cast<int>(removalCodes.size()));
+                QStringList namePreds;
+                namePreds.reserve(end - i);
+                for (int j = i; j < end; ++j) {
+                    namePreds << QStringLiteral("-name %1").arg(core::escapeShellArg(removalCodes[j]));
+                }
+                rmScript += QStringLiteral(R"sh(find %1 \( %2 \) -exec rm -rf {} + 2>/dev/null || true)sh")
+                                .arg(escapedUploadPath, namePreds.join(QStringLiteral(" -o ")))
+                            + QLatin1Char('\n');
             }
-            const QString rmCmd = QStringLiteral(R"sh(find %1 \( %2 \) -exec rm -rf {} + 2>/dev/null || true)sh")
-                                      .arg(escapedUploadPath, namePreds.join(QStringLiteral(" -o ")));
-            const int rmRc = mgr->shell()->execute(rmCmd, {}, nullptr, nullptr, 15000, false);
+            const int rmRc = mgr->shell()->execute(QStringLiteral("sh"), rmScript.toUtf8(), nullptr, nullptr, 15000, false);
             if (rmRc != 0) {
                 ctx.log(QStringLiteral("Warning: failed to remove one or more games (exit %1).").arg(rmRc));
             }

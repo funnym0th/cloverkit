@@ -9,6 +9,7 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QLockFile>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <algorithm>
 
@@ -254,7 +255,8 @@ QByteArray serializePendingDeletes(const QMap<QString, bool>& map) {
 
 bool isDeletionTrackableCode(const QString& code, bool isOriginal) {
     if (isOriginal || code.isEmpty()) return false;
-    if (!code.startsWith(QStringLiteral("CLV-"))) return false;
+    static const QRegularExpression kValidCodeRe(QStringLiteral("^CLV-[A-Za-z0-9_-]+$"));
+    if (!kValidCodeRe.match(code).hasMatch()) return false;
     if (code.startsWith(QStringLiteral("CLV-S-"))) return false;
     if (code.startsWith(QStringLiteral("CLV-P-"))) return false;
     return true;

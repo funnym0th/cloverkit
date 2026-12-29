@@ -1555,6 +1555,14 @@ void GamesPage::onRemoveClicked() {
                            "Restore its backup or reset it before deleting local-only games."));
         return;
     }
+    if (library_->isPendingDeleteStateDamaged() && !plan.markPendingCodes.isEmpty()) {
+        QMessageBox::warning(
+            this,
+            QStringLiteral("Unreadable Pending Deletions"),
+            QStringLiteral("The pending-deletions file (.pending_delete.json) could not be read. "
+                           "Restore its backup or reset it before deleting games."));
+        return;
+    }
 
     QString text;
     if (customCodes.size() == 1) {

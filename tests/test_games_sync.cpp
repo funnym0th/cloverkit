@@ -1979,15 +1979,24 @@ private slots:
         QVERIFY(lib.findByCode(deletedCode) == nullptr);
         QVERIFY(lib.isTombstoned(deletedCode));
 
-        // Removal list must include the absent tombstoned code, and never include CLV-S-* / CLV-P-*
+        // Removal list must include the absent tombstoned code, and never include CLV-S-* / CLV-P-* / wildcards / traversal
         QSet<QString> tombstones = lib.tombstonedCodes();
         tombstones.insert(QStringLiteral("CLV-S-00001"));
         tombstones.insert(QStringLiteral("CLV-P-SAAAE"));
+        tombstones.insert(QStringLiteral("CLV-*"));
+        tombstones.insert(QStringLiteral("CLV-?-*"));
+        tombstones.insert(QStringLiteral("CLV-../foo"));
+        tombstones.insert(QStringLiteral("CLV-U-AAA*"));
+        tombstones.insert(QStringLiteral("CLV-U-A[0]"));
+        QVERIFY(!isDeletionTrackableCode(QStringLiteral("CLV-*")));
+        QVERIFY(!isDeletionTrackableCode(QStringLiteral("CLV-?-*")));
+        QVERIFY(!isDeletionTrackableCode(QStringLiteral("CLV-../foo")));
+        QVERIFY(!isDeletionTrackableCode(QStringLiteral("CLV-U-AAA*")));
+        QVERIFY(!isDeletionTrackableCode(QStringLiteral("CLV-U-A[0]")));
+
         const QStringList removal = computeConsoleRemovalCodes(
             lib.games(), lib.pendingDeleteCodeSet(), tombstones);
-        QVERIFY(removal.contains(deletedCode));
-        QVERIFY(!removal.contains(QStringLiteral("CLV-S-00001")));
-        QVERIFY(!removal.contains(QStringLiteral("CLV-P-SAAAE")));
+        QCOMPARE(removal, QStringList{deletedCode});
 
         // Sync confirmation counter counts absent tombstoned games present on the console
         const QSet<QString> remoteCodes{deletedCode, QStringLiteral("CLV-P-SAAAE")};
