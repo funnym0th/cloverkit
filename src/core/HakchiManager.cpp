@@ -126,6 +126,7 @@ void HakchiManager::onShellConnected() {
     handshakeThread_ = QThread::create([this, gen]() {
         ConsoleInfo next;
         next.memoryStats.clear();
+        next.sshSessionId = sshShell_->sessionId();
         next.ipAddress = sshShell_->ipAddress();
 
         try {

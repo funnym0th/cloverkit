@@ -280,11 +280,12 @@ QVector<SyncFileInfo> SyncTasks::buildLocalSyncSet(const games::GameLibrary& lib
 }
 
 QString SyncTasks::resolveUploadPath(const core::ConsoleInfo& info, const SyncOptions& opts) {
-    if (info.remoteGameSyncPath.isEmpty()) {
+    if (!info.remoteGameSyncPath.startsWith(QLatin1Char('/'))
+        || QDir::cleanPath(info.remoteGameSyncPath) == QStringLiteral("/")) {
         return {};
     }
     if (opts.separateGameStorage) {
-        if (info.systemCode.isEmpty()) {
+        if (core::systemCodeToConsoleType(info.systemCode) == core::ConsoleType::Unknown) {
             return {};
         }
         return info.remoteGameSyncPath + QLatin1Char('/') + info.systemCode;
@@ -323,6 +324,82 @@ bool SyncTasks::shouldMarkInitialImportComplete(bool hasMissingGames,
     return true;
 }
 
+QString SyncTasks::removalScript(const QString& escapedUploadPath, const QStringList& removalCodes) {
+    constexpr int kMaxCodesPerFind = 100;
+    QString rmScript = QStringLiteral("set -e\n");
+    for (int i = 0; i < removalCodes.size(); i += kMaxCodesPerFind) {
+        const int end = std::min(i + kMaxCodesPerFind, static_cast<int>(removalCodes.size()));
+        QStringList namePreds;
+        namePreds.reserve(end - i);
+        for (int j = i; j < end; ++j) {
+            namePreds << QStringLiteral("-name %1").arg(core::escapeShellArg(removalCodes[j]));
+        }
+        rmScript += QStringLiteral(R"sh(find %1 -depth \( %2 \) -exec rm -rf {} +)sh")
+                        .arg(escapedUploadPath, namePreds.join(QStringLiteral(" -o ")))
+                    + QLatin1Char('\n');
+    }
+    return rmScript;
+}
+
+QString SyncTasks::prepareStorage(const core::ConsoleInfo& info, const QString& uploadPath) {
+    // A retry may start with an already unmounted gamepath. Accept that only
+    // after a complete mount-table read for an existing, canonical path.
+    return QStringLiteral(R"sh(set -e
+result=$(hakchi eval 'umount "$gamepath" && echo CLOVERKIT_UNMOUNTED') || result=
+if [ "$result" != CLOVERKIT_UNMOUNTED ]; then
+    game=$(hakchi eval 'echo "$gamepath"')
+    case "$game" in /*) ;; *) exit 2 ;; esac
+    [ -d "$game" ] || exit 2
+    game=$(readlink -f "$game")
+    case "$game" in ""|/|*[!a-zA-Z0-9_./-]*) exit 2 ;; esac
+    awk -v game="$game" '
+        NF != 6 { invalid=1 }
+        $2 == "/" { root=1 }
+        $2 == game { mounted=1 }
+        END { if (!root || invalid || mounted) exit 2 }
+    ' /proc/self/mounts || exit 2
+fi
+)sh")
+        + storageCheck(info, uploadPath, true);
+}
+
+QString SyncTasks::storageCheck(const core::ConsoleInfo& info, const QString& uploadPath,
+                                bool prepare) {
+    const QString root = core::escapeShellArg(info.remoteGameSyncPath);
+    const QString target = core::escapeShellArg(uploadPath);
+    // Never manufacture a storage root. Only a new system subfolder may be created.
+    QString script = QStringLiteral(
+        "set -e\n"
+        "storage=$(hakchi findGameSyncStorage)\n"
+        "system=$(hakchi eval 'echo \"$sftype-$sfregion\"')\n"
+        "[ \"$storage\" = %1 ] && [ \"$system\" = %2 ] || exit 2\n"
+        "[ -d %1 ] && [ -w %1 ] || exit 2\n")
+        .arg(root, core::escapeShellArg(info.systemCode));
+    if (prepare && uploadPath != info.remoteGameSyncPath) {
+        script += QStringLiteral("[ -d %1 ] || mkdir %1\n").arg(target);
+    }
+    return script + QStringLiteral("[ -d %1 ] && [ -w %1 ] && [ ! -L %1 ] || exit 2\n").arg(target);
+}
+
+static const QByteArray listingEnd("CLOVERKIT_LIST_COMPLETE\n");
+
+bool SyncTasks::parseVerifiedListing(const QByteArray& output, QSet<QString>& codes) {
+    codes.clear();
+    if (!output.endsWith(listingEnd)) return false;
+    const auto body = output.chopped(listingEnd.size());
+    if (!body.isEmpty() && !body.endsWith('\n')) return false;
+    static const QRegularExpression valid(QStringLiteral("^CLV-[A-Za-z0-9_-]+$"));
+    for (const auto& line : body.split('\n')) {
+        if (line.isEmpty()) continue;
+        QString code = QString::fromUtf8(line);
+        code = code.mid(code.lastIndexOf(QLatin1Char('/')) + 1);
+        if (code.endsWith(QStringLiteral(".desktop"))) code.chop(8);
+        if (!valid.match(code).hasMatch()) return false;
+        codes.insert(code);
+    }
+    return true;
+}
+
 QString SyncTasks::buildPostRemovalVerificationScript(const QString& escapedUploadPath,
                                                       const QStringList& pendingCodes) {
     QString script = QStringLiteral("set -e\nif [ ! -d %1 ]; then exit 2; fi\n").arg(escapedUploadPath);
@@ -335,11 +412,11 @@ QString SyncTasks::buildPostRemovalVerificationScript(const QString& escapedUplo
             namePreds << QStringLiteral("-name %1").arg(core::escapeShellArg(pendingCodes[j]));
         }
         // Full recursive depth (-mindepth 1, no -maxdepth) matching any remaining directory/symlink/file name
-        script += QStringLiteral(R"sh(find %1 -mindepth 1 \( %2 \) -exec basename {} \;)sh")
+        script += QStringLiteral(R"sh(find %1 -mindepth 1 \( %2 \) -print)sh")
                       .arg(escapedUploadPath, namePreds.join(QStringLiteral(" -o ")))
                   + QLatin1Char('\n');
     }
-    return script;
+    return script + QStringLiteral("echo CLOVERKIT_LIST_COMPLETE\n");
 }
 
 QSet<QString> SyncTasks::parseRemoteGameCodesListing(int exitCode,
@@ -348,15 +425,7 @@ QSet<QString> SyncTasks::parseRemoteGameCodesListing(int exitCode,
                                                      bool* okOut) {
     if (okOut) *okOut = false;
     QSet<QString> codes;
-    if (exitCode != 0 || !shellOnline) {
-        return codes;
-    }
-    for (const QString& line : stdoutText.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
-        const QString code = line.trimmed();
-        if (code.startsWith(QStringLiteral("CLV-"))) {
-            codes.insert(code);
-        }
-    }
+    if (exitCode != 0 || !shellOnline || !parseVerifiedListing(stdoutText.toUtf8(), codes)) return {};
     if (okOut) *okOut = true;
     return codes;
 }
@@ -366,18 +435,7 @@ QSet<QString> SyncTasks::listRemoteGameCodes(core::HakchiManager* mgr, bool* okO
     QSet<QString> codes;
     if (!mgr || !mgr->shell()->isOnline()) return codes;
 
-    const QString remotePath = mgr->info().remoteGameSyncPath;
-    const QString cmd = QStringLiteral(
-        R"sh(if [ -d %1 ]; then find %1 -name 'CLV-*.desktop' -exec basename {} .desktop \; 2>/dev/null; fi)sh")
-        .arg(core::escapeShellArg(remotePath));
-
-    try {
-        QByteArray outBytes;
-        const int rc = mgr->shell()->execute(cmd, {}, &outBytes, nullptr, 4000, false);
-        return parseRemoteGameCodesListing(rc, mgr->shell()->isOnline(), QString::fromUtf8(outBytes), okOut);
-    } catch (...) {
-    }
-    return codes;
+    return listRemoteGameCodesInPath(mgr, mgr->info().remoteGameSyncPath, okOut);
 }
 
 QSet<QString> SyncTasks::listRemoteGameCodesInPath(core::HakchiManager* mgr,
@@ -387,16 +445,15 @@ QSet<QString> SyncTasks::listRemoteGameCodesInPath(core::HakchiManager* mgr,
     QSet<QString> codes;
     if (!mgr || !mgr->shell()->isOnline() || remotePath.isEmpty()) return codes;
 
-    // Explicitly fail (exit 2) if remotePath does not exist so an unavailable/missing
-    // destination is never mistaken for an empty game directory.
     const QString cmd = QStringLiteral(
-        R"sh(if [ ! -d %1 ]; then exit 2; fi; find %1 -name 'CLV-*.desktop' -exec basename {} .desktop \;)sh")
-        .arg(core::escapeShellArg(remotePath));
-
+        "set -e\n[ -d %1 ] || exit 2\nfind %1 -name 'CLV-*.desktop' -print\n"
+        "echo CLOVERKIT_LIST_COMPLETE\n").arg(core::escapeShellArg(remotePath));
     try {
-        QByteArray outBytes;
-        const int rc = mgr->shell()->execute(cmd, {}, &outBytes, nullptr, 4000, false);
-        return parseRemoteGameCodesListing(rc, mgr->shell()->isOnline(), QString::fromUtf8(outBytes), okOut);
+        QByteArray output;
+        if (mgr->shell()->execute(cmd, {}, &output, nullptr, 4000, false) != 0
+            || !mgr->shell()->isOnline() || !parseVerifiedListing(output, codes)) return {};
+        if (okOut) *okOut = true;
+        return codes;
     } catch (...) {
     }
     return codes;
@@ -901,7 +958,14 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
         totalLocalBytes += f.fileSize;
     }
 
-    const QString uploadPath = resolveUploadPath(mgr->info(), opts);
+    const auto info = mgr->info();
+    if (!info.sshSessionId || info.sshSessionId != mgr->shell()->sessionId()
+        || core::systemCodeToConsoleType(info.systemCode) == core::ConsoleType::Unknown) {
+        ctx.log(QStringLiteral("Console session or system could not be verified."));
+        return false;
+    }
+    const auto sessionPin = mgr->shell()->pinSession(info.sshSessionId);
+    const QString uploadPath = resolveUploadPath(info, opts);
     if (uploadPath.isEmpty()) {
         ctx.log(QStringLiteral("Cannot resolve console upload path (missing system code for separate game storage); aborting sync."));
         return false;
@@ -934,12 +998,21 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
     try {
         ctx.setStatus(QStringLiteral("Preparing console..."));
         mgr->showSplashScreen();
-        mgr->shell()->executeSimple(QStringLiteral(R"sh(hakchi eval 'umount "$gamepath"')sh"), 3000, false);
 
         ctx.setStatus(QStringLiteral("Calculating differences..."));
         const QString escapedUploadPath = core::escapeShellArg(uploadPath);
-        const QString statCmd = QStringLiteral(
-            "mkdir -p %1 && cd %1 && find . -type f -exec stat -c '%n %s %y' {} +")
+        const QString identify = QStringLiteral("stat -c '%d:%i' %1").arg(escapedUploadPath);
+        const QString identity = mgr->shell()->executeSimple(prepareStorage(info, uploadPath) + identify, 8000, true);
+        static const QRegularExpression identityFormat(QStringLiteral("^[0-9]+:[0-9]+$"));
+        if (!identityFormat.match(identity).hasMatch()) {
+            ctx.log(QStringLiteral("Could not identify game storage. Synchronization stopped."));
+            finishTransfer();
+            return false;
+        }
+        const QString guard = storageCheck(info, uploadPath, false)
+            + QStringLiteral("[ \"$(%1)\" = %2 ] || exit 2\n").arg(identify, core::escapeShellArg(identity));
+        const QString statCmd = guard + QStringLiteral(
+            "cd %1 && find . -type f -exec stat -c '%n %s %y' {} +")
             .arg(escapedUploadPath);
         const QString remoteRaw = mgr->shell()->executeSimple(statCmd, 15000, true);
         const QVector<SyncFileInfo> remoteSet = parseRemoteStatOutput(remoteRaw);
@@ -952,19 +1025,7 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
             library.games(), library.pendingDeleteCodeSet(), library.tombstonedCodes());
         if (!removalCodes.isEmpty()) {
             ctx.setStatus(QStringLiteral("Removing %1 game(s)...").arg(removalCodes.size()));
-            constexpr int kMaxCodesPerFind = 100;
-            QString rmScript = QStringLiteral("set -e\n");
-            for (int i = 0; i < removalCodes.size(); i += kMaxCodesPerFind) {
-                const int end = std::min(i + kMaxCodesPerFind, static_cast<int>(removalCodes.size()));
-                QStringList namePreds;
-                namePreds.reserve(end - i);
-                for (int j = i; j < end; ++j) {
-                    namePreds << QStringLiteral("-name %1").arg(core::escapeShellArg(removalCodes[j]));
-                }
-                rmScript += QStringLiteral(R"sh(find %1 -depth \( %2 \) -exec rm -rf {} +)sh")
-                                .arg(escapedUploadPath, namePreds.join(QStringLiteral(" -o ")))
-                            + QLatin1Char('\n');
-            }
+            const QString rmScript = guard + removalScript(escapedUploadPath, removalCodes);
             const int rmRc = mgr->shell()->execute(QStringLiteral("sh"), rmScript.toUtf8(), nullptr, nullptr, 15000, false);
             if (rmRc != 0) {
                 ctx.log(QStringLiteral("Failed to remove one or more games from console (exit %1); aborting sync.").arg(rmRc));
@@ -1055,7 +1116,7 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
 
         if (!mvCandidates.isEmpty()) {
             ctx.setStatus(QStringLiteral("Moving %1 shifted game(s)...").arg(mvCandidates.size()));
-            const QString fullMv = QStringLiteral("cd %1 && {\n%2}\n").arg(escapedUploadPath, mvScript);
+            const QString fullMv = guard + QStringLiteral("set +e\n") + QStringLiteral("cd %1 && {\n%2}\n").arg(escapedUploadPath, mvScript);
             QByteArray mvOut;
             mgr->shell()->execute(QStringLiteral("sh"), fullMv.toUtf8(), &mvOut, nullptr, 15000, false);
             const QSet<QString> candidateSet(mvCandidates.begin(), mvCandidates.end());
@@ -1097,9 +1158,9 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
             for (const QString& d : staleDupDirs) {
                 rmArgs << core::escapeShellArg(d);
             }
-            const QString dupCmd = QStringLiteral("cd %1 && rm -rf %2")
+            const QString dupCmd = guard + QStringLiteral("cd %1 && rm -rf %2")
                                        .arg(escapedUploadPath, rmArgs.join(QLatin1Char(' ')));
-            mgr->shell()->execute(dupCmd, {}, nullptr, nullptr, 15000, false);
+            mgr->shell()->execute(dupCmd, {}, nullptr, nullptr, 15000, true);
             ctx.log(QStringLiteral("Cleaned up %1 stale duplicate game folder(s).").arg(staleDupDirs.size()));
         }
 
@@ -1142,7 +1203,7 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
                         .arg(tarPayload.size() / (1024.0 * 1024.0), 0, 'f', 2));
 
             mgr->shell()->executeStream(
-                QStringLiteral("tar -xC %1").arg(core::escapeShellArg(uploadPath)),
+                guard + QStringLiteral("tar -xC %1").arg(escapedUploadPath),
                 tarPayload,
                 nullptr,
                 nullptr,
@@ -1166,7 +1227,7 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
                                               nextMenuNum, customMenuByCode);
             }
             const int totalSelected = selectedGames.size();
-            QString linkScript;
+            QString linkScript = guard;
             bool hasOriginals = false;
             for (int idx = 0; idx < totalSelected; ++idx) {
                 const auto& g = *selectedGames[idx];
@@ -1183,27 +1244,30 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
             }
             if (hasOriginals) {
                 ctx.setStatus(QStringLiteral("Linking original games..."));
-                mgr->shell()->execute(QStringLiteral("sh"), linkScript.toUtf8(), nullptr, nullptr, 10000, false);
+                mgr->shell()->execute(QStringLiteral("sh"), linkScript.toUtf8(), nullptr, nullptr, 10000, true);
             }
         }
 
         // 4. Clean up empty game directories (BusyBox find lacks -empty / -delete)
         ctx.setStatus(QStringLiteral("Cleaning up..."));
         mgr->shell()->executeSimple(
-            QStringLiteral(R"sh(find %1 -mindepth 1 -depth -type d -exec rmdir {} + 2>/dev/null || true)sh").arg(escapedUploadPath),
-            5000, false);
+            guard + QStringLiteral(R"sh(find %1 -mindepth 1 -depth -type d -exec rmdir {} + 2>/dev/null || true)sh").arg(escapedUploadPath),
+            5000, true);
 
         // 5. Pre-remount pinned-path absence verification for pending deletions (BEFORE overmount_games; uistart)
         const QStringList pendingCodes = library.pendingDeleteCodes();
         if (!pendingCodes.isEmpty()) {
             ctx.setStatus(QStringLiteral("Verifying removed games..."));
-            const QString verifyScript = buildPostRemovalVerificationScript(escapedUploadPath, pendingCodes);
+            const QString verifyScript = guard
+                + buildPostRemovalVerificationScript(escapedUploadPath, pendingCodes)
+                + guard;
             QByteArray verifyOut;
             const int verifyRc = mgr->shell()->execute(
                 QStringLiteral("sh"), verifyScript.toUtf8(), &verifyOut, nullptr, 15000, false);
-            bool verifyOk = false;
-            const QSet<QString> remainingCodes = parseRemoteGameCodesListing(
-                verifyRc, mgr->shell()->isOnline(), QString::fromUtf8(verifyOut), &verifyOk);
+            QSet<QString> remainingCodes;
+            const bool verifyOk = verifyRc == 0 && mgr->shell()->isOnline()
+                && mgr->shell()->sessionId() == info.sshSessionId
+                && parseVerifiedListing(verifyOut, remainingCodes);
             const games::PendingFinalizationPlan finPlan =
                 games::computeConfirmedPendingFinalizations(pendingCodes, true, verifyOk, remainingCodes);
             if (resultOut) {
@@ -1219,7 +1283,8 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
         if (resultOut) {
             resultOut->syncSucceeded = true;
         }
-        ctx.log(QStringLiteral("Synchronization complete."));
+        if (!resultOut || resultOut->unconfirmedPendingCodes.isEmpty())
+            ctx.log(QStringLiteral("Console transfer complete."));
         return true;
     } catch (...) {
         finishTransfer();

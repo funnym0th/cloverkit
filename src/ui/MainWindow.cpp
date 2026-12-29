@@ -2007,7 +2007,13 @@ void MainWindow::onSyncGamesClicked() {
     const QSet<QString> skipCodes = games::computeAutoImportSkipCodes(
         library_->tombstonedCodes(), library_->pendingDeleteCodeSet());
 
-    runAsyncTask(QStringLiteral("Synchronizing games..."), [this, opts, libDir, consoleType, pendingDeletes, canAutoImport, skipCodes](core::TaskContext& ctx) {
+    const auto syncSession = manager_->info().sshSessionId;
+    runAsyncTask(QStringLiteral("Synchronizing games..."), [this, syncSession, opts, libDir, consoleType, pendingDeletes, canAutoImport, skipCodes](core::TaskContext& ctx) {
+        if (!syncSession || manager_->shell()->sessionId() != syncSession) {
+            ctx.log(QStringLiteral("Console connection changed. Please reconnect and retry."));
+            return false;
+        }
+        const auto pin = manager_->shell()->pinSession(syncSession);
         // Check quickly if the console has any custom games missing locally before pulling a full archive
         ctx.setStatus(QStringLiteral("Checking console for unimported games..."));
         bool preListOk = false;
@@ -2029,7 +2035,10 @@ void MainWindow::onSyncGamesClicked() {
             }
             bool preImportOk = true;
             if (hasMissingRemoteGames) {
-                preImportOk = tasks::SyncTasks::importGamesFromConsole(manager_, libDir, ctx, true, skipCodes);
+                tasks::StagedImportResult imported;
+                preImportOk = tasks::SyncTasks::importGamesFromConsole(manager_, libDir, ctx, true, skipCodes, {}, &imported);
+                preImportOk = tasks::SyncTasks::shouldMarkInitialImportComplete(
+                    true, preImportOk, ctx.isCancelled(), imported);
             }
             if (!tasks::SyncTasks::shouldProceedWithSyncAfterPreImport(
                     hasMissingRemoteGames, preImportOk, ctx.isCancelled())) {
@@ -2055,6 +2064,10 @@ void MainWindow::onSyncGamesClicked() {
             ctx.log(syncLib.isDeletionStateBusy()
                         ? QStringLiteral("Library state is busy (locked by another process); aborting sync.")
                         : QStringLiteral("Library deletion state is unreadable; aborting sync."));
+            return false;
+        }
+        if (syncLib.pendingDeleteCodeSet() != QSet<QString>(pendingDeletes.begin(), pendingDeletes.end())) {
+            ctx.log(QStringLiteral("Pending deletions changed. Reload the library and retry synchronization."));
             return false;
         }
         for (const QString& code : pendingDeletes) {

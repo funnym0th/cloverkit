@@ -3137,7 +3137,7 @@ private slots:
         QVERIFY(missingCodes.isEmpty());
 
         bool okEmpty = false;
-        const QSet<QString> emptyCodes = SyncTasks::parseRemoteGameCodesListing(0, true, QString(), &okEmpty);
+        const QSet<QString> emptyCodes = SyncTasks::parseRemoteGameCodesListing(0, true, QStringLiteral("CLOVERKIT_LIST_COMPLETE\n"), &okEmpty);
         QVERIFY(okEmpty);
         QVERIFY(emptyCodes.isEmpty());
 
@@ -3180,7 +3180,7 @@ private slots:
         // Case C: Partial removal (g2 still present on console, g1 absent) -> finalize ONLY g1; keep g2 files + cancellable pending
         bool okPartial = false;
         const QSet<QString> partialCodes =
-            SyncTasks::parseRemoteGameCodesListing(0, true, g2.code + QLatin1Char('\n'), &okPartial);
+            SyncTasks::parseRemoteGameCodesListing(0, true, g2.code + QStringLiteral("\nCLOVERKIT_LIST_COMPLETE\n"), &okPartial);
         QVERIFY(okPartial);
         const PendingFinalizationPlan partialPlan =
             computeConfirmedPendingFinalizations(pending, true, okPartial, partialCodes);
@@ -3918,8 +3918,8 @@ private slots:
             QVERIFY(p.waitForFinished(5000));
             QCOMPARE(p.exitCode(), 0);
             bool ok = false;
-            const QSet<QString> rem = SyncTasks::parseRemoteGameCodesListing(
-                p.exitCode(), true, QString::fromUtf8(p.readAllStandardOutput()), &ok);
+            QSet<QString> rem;
+            ok = SyncTasks::parseVerifiedListing(p.readAllStandardOutput(), rem);
             QVERIFY(ok);
             QCOMPARE(rem, QSet<QString>{QStringLiteral("CLV-U-DEEP1")});
         }
@@ -4061,6 +4061,101 @@ private slots:
         QVERIFY(!mapOut.contains(codeMissing));
         QVERIFY(mapOut.contains(codePresent));
         QCOMPARE(mapOut.value(codePresent), false);
+    }
+
+    void testSyncStorageAndCommandFailures() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        ConsoleInfo info;
+        info.systemCode = QStringLiteral("snes-usa");
+        info.remoteGameSyncPath = tmp.filePath("games root");
+        const auto path = SyncTasks::resolveUploadPath(info);
+        const QString stub = QStringLiteral(
+            "hakchi() { case \"$1\" in findGameSyncStorage) echo %1;; eval) echo snes-usa;; esac; }\n")
+            .arg(escapeShellArg(info.remoteGameSyncPath));
+        auto run = [](const QString& script) {
+            QProcess shell;
+            shell.start(QStringLiteral("sh"), {QStringLiteral("-c"), script});
+            if (!shell.waitForFinished(5000) || shell.exitStatus() != QProcess::NormalExit) return -1;
+            return shell.exitCode();
+        };
+        const auto prepare = SyncTasks::prepareStorage(info, path);
+        const auto check = SyncTasks::storageCheck(info, path, true);
+        QCOMPARE(run(stub + check), 2);
+        QVERIFY(!QDir(info.remoteGameSyncPath).exists());
+        QVERIFY(QDir().mkpath(info.remoteGameSyncPath));
+        // Correct system and storage cannot compensate for a failed unmount.
+        QCOMPARE(run(stub + prepare), 2);
+        QVERIFY(!QDir(path).exists());
+        QCOMPARE(run(QString(stub).replace("snes-usa", "nes-jpn") + check), 2);
+        QVERIFY(!QDir(path).exists());
+        const auto success = QString(stub).replace("eval) echo snes-usa",
+            "eval) case \"$2\" in umount*) echo CLOVERKIT_UNMOUNTED;; *) echo snes-usa;; esac");
+        QCOMPARE(run(success + prepare), 0);
+        QVERIFY(QDir(path).exists());
+
+        QStringList codes;
+        for (int i = 0; i < 101; ++i) codes << QStringLiteral("CLV-U-%1").arg(i);
+        const auto batched = SyncTasks::removalScript(escapeShellArg(path), codes);
+        QCOMPARE(batched.count("find "), 2);
+        QCOMPARE(run("n=0\nfind() { n=$((n+1)); [ \"$n\" != 1 ] || return 17; }\n" + batched), 17);
+        QSet<QString> codesOut;
+        QVERIFY(!SyncTasks::parseVerifiedListing("/games/CLV-U-PART", codesOut));
+        QVERIFY(!SyncTasks::parseVerifiedListing("garbage\nCLOVERKIT_LIST_COMPLETE\n", codesOut));
+        QVERIFY(SyncTasks::parseVerifiedListing("CLOVERKIT_LIST_COMPLETE\n", codesOut));
+        QVERIFY(codesOut.isEmpty());
+
+        // Even before a channel is opened the pin rejects a different generation.
+        hakchi::shell::SshShell offline;
+        const auto pin = offline.pinSession(offline.sessionId() + 1);
+        try {
+            offline.executeSimple("true");
+            QFAIL("A changed session must abort the command");
+        } catch (const std::exception& ex) {
+            QVERIFY(QByteArray(ex.what()).contains("reconnected"));
+        }
+    }
+
+    void testAlreadyUnmountedRetry() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        ConsoleInfo info;
+        info.systemCode = "snes-usa";
+        info.remoteGameSyncPath = tmp.filePath("storage");
+        const auto game = tmp.filePath("game");
+        QVERIFY(QDir().mkpath(game));
+        QVERIFY(QDir().mkpath(info.remoteGameSyncPath));
+        const auto target = SyncTasks::resolveUploadPath(info);
+        const auto mounts = tmp.filePath("mounts");
+        const auto script = QStringLiteral(R"sh(
+hakchi() {
+    case "$1:$2" in
+        findGameSyncStorage:*) echo %1 ;;
+        eval:umount*) return 1 ;;
+        eval:*sftype*) echo snes-usa ;;
+        eval:*) echo %2 ;;
+    esac
+}
+)sh").arg(escapeShellArg(info.remoteGameSyncPath), escapeShellArg(game))
+            + SyncTasks::prepareStorage(info, target).replace("/proc/self/mounts", escapeShellArg(mounts));
+        auto run = [&]() { return QProcess::execute("sh", {"-c", script}); };
+        auto table = [&](const QByteArray& bytes) {
+            QFile f(mounts);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            QCOMPARE(f.write(bytes), bytes.size());
+        };
+        const QByteArray root("rootfs / rootfs rw 0 0\n");
+        QVERIFY(run() != 0); // inaccessible table
+        table({});
+        QVERIFY(run() != 0);
+        table(root + "incomplete\n");
+        QVERIFY(run() != 0);
+        table(root + "device " + game.toUtf8() + " ext4 rw 0 0\n");
+        QVERIFY(run() != 0);
+        QVERIFY(!QDir(target).exists());
+        table(root + "device " + game.toUtf8() + "-other ext4 rw 0 0\n");
+        QCOMPARE(run(), 0);
+        QVERIFY(QDir(target).exists());
     }
 };
 

@@ -43,6 +43,7 @@ struct ConsoleInfo {
     ConnectionState state = ConnectionState::Disconnected;
     QString ipAddress;
     ConsoleType detectedConsole = ConsoleType::Unknown;
+    quint64 sshSessionId = 0;
     QString systemCode;
     QString uniqueId;
     bool customFirmwareLoaded = false;

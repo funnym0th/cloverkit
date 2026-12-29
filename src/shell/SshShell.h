@@ -5,6 +5,7 @@
 
 #include <QMutex>
 #include <QThread>
+#include <QScopedValueRollback>
 #include <QTimer>
 #include <atomic>
 #include <functional>
@@ -20,6 +21,13 @@ class SshShell : public ISystemShell {
 public:
     explicit SshShell(QObject* parent = nullptr);
     ~SshShell() override;
+
+    // A sync worker may issue many commands. Check the handshake's generation
+    // under sessionMutex_ on every channel open, including cleanup commands.
+    quint64 sessionId() const { return sessionId_.load(); }
+    [[nodiscard]] QScopedValueRollback<quint64> pinSession(quint64 id) const {
+        return QScopedValueRollback<quint64>(requiredSession_, requiredSession_ ? requiredSession_ : id);
+    }
 
     bool isOnline() const override;
     QString ipAddress() const override;
@@ -63,6 +71,8 @@ private:
     void startConnectThread(std::function<void()> task);
     void joinConnectThread();
 
+    inline static thread_local quint64 requiredSession_ = 0;
+    std::atomic<quint64> sessionId_{0};
     mutable QMutex sessionMutex_;
     ssh_session_struct* session_ = nullptr;
     std::atomic<bool> online_{false};

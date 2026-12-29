@@ -95,6 +95,13 @@ public:
                                                 bool cancelled,
                                                 const StagedImportResult& res);
 
+    // Shell commands shared by sync and the offline command tests.
+    static QString prepareStorage(const core::ConsoleInfo& info, const QString& uploadPath);
+    static QString storageCheck(const core::ConsoleInfo& info, const QString& uploadPath,
+                                bool prepare);
+    static QString removalScript(const QString& escapedUploadPath, const QStringList& codes);
+    static bool parseVerifiedListing(const QByteArray& output, QSet<QString>& codes);
+
     // Build pre-remount full-recursive verification script for pending-delete names under uploadPath.
     static QString buildPostRemovalVerificationScript(const QString& escapedUploadPath,
                                                       const QStringList& pendingCodes);
