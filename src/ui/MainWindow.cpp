@@ -1366,18 +1366,21 @@ void MainWindow::onRefreshClicked() {
         ctx.setStatus(QStringLiteral("Refreshing console storage and games..."));
         manager_->refreshMemoryStats();
         const auto codes = tasks::SyncTasks::listRemoteGameCodes(manager_);
+        const auto remoteFiles = tasks::SyncTasks::listRemoteGameFiles(manager_);
         ctx.setStatus(QStringLiteral("Reading installed modules..."));
         const QStringList mods = manager_->getInstalledHmods();
         const QSet<QString> remoteBins = queryRemoteBinaries(manager_);
         const auto snap = manager_->info();
         const bool online = manager_->shell()->isOnline();
-        QMetaObject::invokeMethod(this, [this, snap, codes, online, mods, remoteBins]() {
+        QMetaObject::invokeMethod(this, [this, snap, codes, remoteFiles, online, mods, remoteBins]() {
             updateConsoleMetricsUi(snap);
             library_->setRemoteBinaries(online ? remoteBins : QSet<QString>{});
             if (gamesPage_) {
                 gamesPage_->setRemoteSyncedCodes(codes, online);
+                gamesPage_->setRemoteGameFiles(online ? remoteFiles : tasks::RemoteGameFiles{});
                 gamesPage_->setRemoteCoreEnvironment(online, remoteBins, mods);
             }
+            updateSyncActionBadge();
             modsList_->clear();
             for (const QString& m : mods) {
                 auto* item = new QListWidgetItem(QIcon::fromTheme(QStringLiteral("extension-symbolic")), m, modsList_);
