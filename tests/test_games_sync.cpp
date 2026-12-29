@@ -3594,7 +3594,7 @@ private slots:
             QVERIFY(fresh.isTombstoned(g1.code));
         }
 
-        // Path B: console restore (importStagedGamesDirectoryDetailed + finalizeRestoredConsoleGames)
+        // Path B: console restore (selection and state commit inside publication)
         // fails ONLY .selection.json -> tombstone survives fresh GameLibrary::reload()
         const QString stagingDir = tmp.filePath(QStringLiteral("staging"));
         const QString stagedG2 = QDir(stagingDir).filePath(QStringLiteral("000/") + g2.code);
@@ -3626,38 +3626,26 @@ private slots:
             QVERIFY(fresh.isTombstoned(g2.code));
         }
 
-        // Clear fault -> stage publishes g2, then inject .selection.json failure specifically
-        // inside finalizeRestoredConsoleGames() -> must roll back newly-published dir so fresh reload()
-        // preserves g2's tombstone!
+        // Fail the last state write after publication. A second selection write is no longer needed.
         DeletionStateStore::setWriteHookForTesting({});
         lib.importRom(rom1, false);
-        const StagedImportResult okStageRes =
-            SyncTasks::importStagedGamesDirectoryDetailed(stagingDir, libDir, restoreOpts);
-        QVERIFY(okStageRes.ok());
-        QCOMPARE(okStageRes.publishedCodes, QSet<QString>{g2.code});
-
         DeletionStateStore::setWriteHookForTesting([&](const QString& path) {
-            return path != selectionPath;
+            return path != DeletionStateStore::tombstonesFilePath(libDir);
         });
-        QString finalizeFailErr;
-        QVERIFY(!lib.finalizeRestoredConsoleGames({g2.code}, okStageRes.publishedCodes, &finalizeFailErr));
-        QVERIFY(!finalizeFailErr.isEmpty());
+        const auto failedCommit = SyncTasks::importStagedGamesDirectoryDetailed(stagingDir, libDir, restoreOpts);
+        QVERIFY(!failedCommit.ok());
+        QVERIFY(failedCommit.publishedCodes.isEmpty());
         {
             GameLibrary fresh(LibraryRole::PcLibrary, libDir);
             fresh.setIncludeOriginalGames(false);
             fresh.reload();
-            QVERIFY(fresh.findByCode(g2.code) == nullptr);
+            QVERIFY(!fresh.findByCode(g2.code));
             QVERIFY(fresh.isTombstoned(g2.code));
         }
-
-        // Clear fault -> retry console restore succeeds cleanly, selects g2, and clears tombstone
         DeletionStateStore::setWriteHookForTesting({});
-        const StagedImportResult retryStageRes =
-            SyncTasks::importStagedGamesDirectoryDetailed(stagingDir, libDir, restoreOpts);
-        QVERIFY(retryStageRes.ok());
-        QCOMPARE(retryStageRes.publishedCodes, QSet<QString>{g2.code});
-        QString restoreErr;
-        QVERIFY(lib.finalizeRestoredConsoleGames({g2.code}, retryStageRes.publishedCodes, &restoreErr));
+        const auto retry = SyncTasks::importStagedGamesDirectoryDetailed(stagingDir, libDir, restoreOpts);
+        QVERIFY(retry.ok());
+        QCOMPARE(retry.publishedCodes, QSet<QString>{g2.code});
 
         GameLibrary afterRetry(LibraryRole::PcLibrary, libDir);
         afterRetry.setIncludeOriginalGames(false);
@@ -3740,10 +3728,7 @@ private slots:
         QCOMPARE(res.publishedCodes, QSet<QString>{gB.code});
         QVERIFY(!res.publishedCodes.contains(gA.code));
 
-        // Finalize restore with BOTH approved, intersecting with exact publishedCodes -> ONLY B restored!
-        QString err;
-        QVERIFY(lib.finalizeRestoredConsoleGames({gA.code, gB.code}, res.publishedCodes, &err));
-
+        // Publication finalized only B while holding the state lock.
         GameLibrary restarted(LibraryRole::PcLibrary, libDir);
         restarted.setIncludeOriginalGames(false);
         restarted.reload();
@@ -4156,6 +4141,166 @@ hakchi() {
         table(root + "device " + game.toUtf8() + "-other ext4 rw 0 0\n");
         QCOMPARE(run(), 0);
         QVERIFY(QDir(target).exists());
+    }
+
+    void testInterruptedBackupCleanup_data() {
+        QTest::addColumn<QString>("phase");
+        QTest::newRow("before recursive cleanup") << QString("before");
+        QTest::newRow("after recursive cleanup") << QString("after");
+        QTest::newRow("replacement missing") << QString("missing");
+    }
+
+    void testInterruptedBackupCleanup() {
+        QFETCH(QString, phase);
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const auto root = tmp.path();
+        const QString code = "CLV-U-CLEAN";
+        const auto dest = tmp.filePath(code);
+        const auto stage = tmp.filePath(".stage");
+        QVERIFY(QDir().mkpath(dest));
+        QVERIFY(QDir().mkpath(stage));
+        DesktopFile df;
+        df.name = df.code = code;
+        df.exec = "/bin/sh";
+        QVERIFY(df.saveToFile(stage + "/" + code + ".desktop", false, false));
+        QVERIFY(DeletionStateStore::mutateTombstones(root, {code}, {}, nullptr, nullptr));
+        QString old, receipt, error;
+        QVERIFY(DeletionStateStore::withStateLockAndFreshDeletionState(root, [&](const FreshDeletionSnapshot& state) {
+            return DeletionStateStore::publishRestoreAlreadyLocked(root, code, stage, state, old, receipt, error);
+        }));
+        QVERIFY(!old.isEmpty() && QDir(old).exists());
+        QVERIFY(QFile::exists(receipt));
+        if (phase == "after") QVERIFY(QDir(old).removeRecursively());
+        if (phase == "missing") {
+            const auto away = tmp.filePath(".moved");
+            QVERIFY(QDir().rename(dest, away));
+            QStringList warnings;
+            QCOMPARE(recoverInterruptedImports(root, &warnings), 0);
+            QVERIFY(!warnings.isEmpty());
+            QVERIFY(QFile::exists(receipt));
+            QVERIFY(QDir(old).exists());
+            QVERIFY(QDir().rename(away, dest));
+        }
+        QCOMPARE(recoverInterruptedImports(root), 1);
+        QCOMPARE(recoverInterruptedImports(root), 0);
+        QVERIFY(!QFile::exists(receipt));
+        QVERIFY(!QDir(old).exists());
+        GameLibrary lib(LibraryRole::PcLibrary, root);
+        lib.reload();
+        QVERIFY(lib.findByCode(code));
+        QCOMPARE(lib.deleteGames({code}, {}).deletedNow, QStringList{code});
+    }
+
+    void testRestorePreservesReplacementAndSelection_data() {
+        QTest::addColumn<QString>("failure");
+        QTest::newRow("selection write") << QString("selection");
+        QTest::newRow("deletion write") << QString("deletion");
+        QTest::newRow("after backup rename") << QString("backup");
+        QTest::newRow("after publication") << QString("published");
+        QTest::newRow("before last state write") << QString("commit");
+        QTest::newRow("after last state write") << QString("committed");
+        QTest::newRow("pending cleanup failure") << QString("pending");
+        QTest::newRow("unrelated replacement") << QString("changed");
+    }
+
+    void testRestorePreservesReplacementAndSelection() {
+        QFETCH(QString, failure);
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString root = tmp.filePath("library");
+        const QString source = tmp.filePath("source");
+        const QString code = "CLV-U-PRIOR";
+        const QString dest = QDir(root).filePath(code);
+        const auto seed = [&](const QString& dir, const QByteArray& bytes) {
+            QVERIFY(QDir().mkpath(dir));
+            DesktopFile df;
+            df.code = df.name = code;
+            df.exec = QStringLiteral("/bin/game /var/games/%1/file.rom").arg(code);
+            QVERIFY(df.saveToFile(dir + "/" + code + ".desktop", false, false));
+            QFile rom(dir + "/file.rom");
+            QVERIFY(rom.open(QIODevice::WriteOnly));
+            QCOMPARE(rom.write(bytes), bytes.size());
+        };
+        seed(dest, "prior");
+        if (failure == "pending")
+            QVERIFY(DeletionStateStore::mutatePendingDeletes(root, {{code, true}}, {}, nullptr, nullptr));
+        seed(QDir(source).filePath(code), "replacement");
+        QVERIFY(DeletionStateStore::mutateTombstones(root, {code}, {}, nullptr, nullptr));
+        QVERIFY(DeletionStateStore::mutateUnselectedCodes(root, {code}, {}));
+        StagedImportOptions opts;
+        opts.allowedRestoreCodes = {code};
+        opts.renameDirHook = [](const QString&, const QString&) { return false; };
+        struct Interrupted {};
+        struct Reset {
+            ~Reset() { DeletionStateStore::setWriteHookForTesting({}); }
+        } reset;
+        DeletionStateStore::setWriteHookForTesting([&](const QString& path) {
+            const bool selection = path == DeletionStateStore::selectionFilePath(root);
+            const bool deletion = path == DeletionStateStore::tombstonesFilePath(root);
+            if (failure == "committed" && path == DeletionStateStore::tombstonesBackupPath(root))
+                throw Interrupted{};
+            if (failure == "pending" && path == DeletionStateStore::pendingDeletesFilePath(root)) return false;
+            if ((failure == "selection" && selection) || (failure == "deletion" && deletion)) return false;
+            if ((failure == "commit" && deletion)
+                || (selection && (failure == "backup" || failure == "published" || failure == "changed")))
+                throw Interrupted{};
+            return true;
+        });
+        bool interrupted = false;
+        try {
+            const auto result = SyncTasks::importStagedGamesDirectoryDetailed(source, root, opts);
+            QVERIFY(!result.ok());
+            QVERIFY(result.publishedCodes.isEmpty());
+        } catch (const Interrupted&) {
+            interrupted = true;
+        }
+        DeletionStateStore::setWriteHookForTesting({});
+        QCOMPARE(interrupted, failure != "selection" && failure != "deletion" && failure != "pending");
+        if (failure == "committed") {
+            GameLibrary restarted(LibraryRole::PcLibrary, root);
+            restarted.reload();
+            restarted.reload();
+            QVERIFY(!restarted.isTombstoned(code));
+            QVERIFY(restarted.findByCode(code) && restarted.findByCode(code)->selected);
+            QVERIFY(QDir(root).entryList({".*.bak-*", ".import-tx-*"}, QDir::Hidden | QDir::Dirs | QDir::Files).isEmpty());
+            QFile rom(dest + "/file.rom");
+            QVERIFY(rom.open(QIODevice::ReadOnly));
+            QCOMPARE(rom.readAll(), QByteArray("replacement"));
+            return;
+        }
+        if (failure == "backup" || failure == "changed") {
+            // Reconstruct the filesystem between renames using the actual durable journal.
+            QVERIFY(QDir().rename(dest, QDir(root).filePath(".interrupted-stage")));
+            if (failure == "changed") seed(dest, "unrelated");
+        }
+        for (int i = 0; i < 2; ++i) {
+            GameLibrary reopened(LibraryRole::PcLibrary, root);
+            reopened.setIncludeOriginalGames(false);
+            reopened.reload();
+            QVERIFY(reopened.isTombstoned(code));
+            QCOMPARE(reopened.isPendingDelete(code), failure == "pending");
+            if (failure == "pending") QVERIFY(reopened.pendingDeletePreviousSelection(code));
+            QFile rom(dest + "/file.rom");
+            QVERIFY(rom.open(QIODevice::ReadOnly));
+            QCOMPARE(rom.readAll(), failure == "changed" ? QByteArray("unrelated") : QByteArray("prior"));
+            QVERIFY(reopened.findByCode(code) && !reopened.findByCode(code)->selected);
+        }
+        if (failure == "changed") {
+            QVERIFY(!QDir(root).entryList({".*.bak-*"}, QDir::Hidden | QDir::Dirs).isEmpty());
+            QVERIFY(!SyncTasks::importStagedGamesDirectoryDetailed(source, root, opts).ok());
+            return;
+        }
+        const auto retry = SyncTasks::importStagedGamesDirectoryDetailed(source, root, opts);
+        QVERIFY2(retry.ok(), qPrintable(retry.error));
+        GameLibrary fresh(LibraryRole::PcLibrary, root);
+        fresh.reload();
+        QVERIFY(!fresh.isTombstoned(code));
+        QVERIFY(!fresh.isPendingDelete(code));
+        QVERIFY(fresh.findByCode(code) && fresh.findByCode(code)->selected);
+        QFile rom(dest + "/file.rom");
+        QVERIFY(rom.open(QIODevice::ReadOnly));
+        QCOMPARE(rom.readAll(), QByteArray("replacement"));
     }
 };
 

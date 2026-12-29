@@ -152,12 +152,6 @@ public:
         return tombstonesStatus_.damaged || pendingDeletesStatus_.damaged || seenCodesStatus_.damaged;
     }
 
-    // Finalize explicit manual console restoration ONLY for codes in (approvedRestoreCodes ∩ publishedCodes).
-    // Persists selection before clearing pending/tombstone state and never reconciles tombstones prematurely.
-    bool finalizeRestoredConsoleGames(const QSet<QString>& approvedRestoreCodes,
-                                      const QSet<QString>& publishedCodes,
-                                      QString* errorOut = nullptr);
-
     // 1:1 with Hakchi2-CE SnesGame.MakeSfrom
     static QByteArray convertSnesRomToSfrom(const QByteArray& rawRomNoHeader, uint8_t* outSaveCount = nullptr);
 

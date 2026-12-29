@@ -697,8 +697,7 @@ StagedImportResult SyncTasks::importStagedGamesDirectoryDetailed(const QString& 
         }
 
         // Step 2 (single non-recursive .state.lock transaction): re-read fresh tombstones/pending
-        // state, fail closed on unavailable state, skip newly tombstoned/pending codes, persist
-        // selection for approved restores before publishing, then swap in with a durable QSaveFile journal.
+        // state, skip unapproved codes and commit explicit restores before releasing the lock.
         bool lockBusy = false;
         bool published = false;
         bool skippedExistingUnderLock = false;
@@ -716,6 +715,10 @@ StagedImportResult SyncTasks::importStagedGamesDirectoryDetailed(const QString& 
                     publishError = QStringLiteral("Deletion state is unreadable; refusing to import %1.").arg(dirName);
                     return false;
                 }
+                if (QFileInfo::exists(QDir(libraryDir).filePath(".import-tx-" + dirName + ".json"))) {
+                    publishError = QStringLiteral("Unresolved recovery journal for %1. Copies preserved.").arg(dirName);
+                    return false;
+                }
                 const bool isDeletedOrPending =
                     snap.tombstones.contains(dirName) || snap.pendingDeletes.contains(dirName);
                 if (opts.recheckPcDeletionState
@@ -729,14 +732,10 @@ StagedImportResult SyncTasks::importStagedGamesDirectoryDetailed(const QString& 
                     return false;
                 }
 
-                // For explicit restores of tombstoned/pending games, persist selection BEFORE publishing
-                // so a .selection.json failure leaves tombstoned games unpublished and retryable.
                 if (opts.allowedRestoreCodes.contains(dirName) && isDeletedOrPending) {
-                    if (!games::DeletionStateStore::mutateUnselectedCodesAlreadyLocked(libraryDir, {}, {dirName})) {
-                        publishError = QStringLiteral(
-                            "Failed to update selection state (.selection.json) before restoring %1.").arg(dirName);
-                        return false;
-                    }
+                    published = games::DeletionStateStore::publishRestoreAlreadyLocked(
+                        libraryDir, dirName, siblingStageDir, snap, committedBackupDir, committedTxPath, publishError);
+                    return published;
                 }
 
                 // Atomic sibling swap with durable QSaveFile journal preserving existing destDir until swap succeeds.
@@ -784,7 +783,7 @@ StagedImportResult SyncTasks::importStagedGamesDirectoryDetailed(const QString& 
 
         // Retire obsolete backup OUTSIDE .state.lock
         if (published && !committedBackupDir.isEmpty()) {
-            if (QDir(committedBackupDir).removeRecursively()) {
+            if (QDir(committedBackupDir).removeRecursively() && !committedTxPath.isEmpty()) {
                 QFile::remove(committedTxPath);
             }
         }

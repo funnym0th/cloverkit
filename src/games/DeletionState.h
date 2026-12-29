@@ -152,11 +152,12 @@ public:
         const std::function<bool(const FreshDeletionSnapshot&)>& action,
         bool* outBusy = nullptr);
 
-    // Non-locking selection mutation for use ONLY inside a withStateLockAndFreshDeletionState() callback
-    // (where .state.lock is already held by the caller).
-    static bool mutateUnselectedCodesAlreadyLocked(const QString& libraryDir,
-                                                   const QSet<QString>& addUnselected,
-                                                   const QSet<QString>& removeUnselected);
+    // Called only with the store lock held. Cleanup of returned paths happens after unlock.
+    static bool publishRestoreAlreadyLocked(const QString& libraryDir, const QString& code,
+                                            const QString& stage, const FreshDeletionSnapshot& state,
+                                            QString& retired, QString& cleanupJournal, QString& error);
+    static void reconcileExisting(const QString& libraryDir, const QSet<QString>& candidates,
+                                  QSet<QString>& tombstones, StateFileStatus& status);
 
     // Write a durable QSaveFile swap journal (.import-tx-<id>.json) before moving destDir -> backupDir.
     static bool writeImportSwapJournal(const QString& journalPath,
@@ -173,6 +174,11 @@ public:
     static bool readTombstones(const QString& libraryDir,
                                QSet<QString>* outCodes,
                                StateFileStatus* outStatus);
+    static bool mutateTombstonesAlreadyLocked(const QString& libraryDir,
+                                          const QSet<QString>& addCodes,
+                                          const QSet<QString>& removeCodes,
+                                          QSet<QString>* outCodes,
+                                          StateFileStatus* outStatus);
     static bool mutateTombstones(const QString& libraryDir,
                                  const QSet<QString>& addCodes,
                                  const QSet<QString>& removeCodes,
@@ -204,6 +210,11 @@ public:
     static bool readPendingDeletes(const QString& libraryDir,
                                    QMap<QString, bool>* outMap,
                                    StateFileStatus* outStatus);
+    static bool mutatePendingDeletesAlreadyLocked(const QString& libraryDir,
+                                              const QMap<QString, bool>& addIfMissing,
+                                              const QSet<QString>& removeCodes,
+                                              QMap<QString, bool>* outMap,
+                                              StateFileStatus* outStatus);
     static bool mutatePendingDeletes(const QString& libraryDir,
                                      const QMap<QString, bool>& addIfMissing,
                                      const QSet<QString>& removeCodes,

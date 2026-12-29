@@ -14,6 +14,9 @@
 #include <QMutexLocker>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QUuid>
+#include <sys/stat.h>
+#include <cerrno>
 #include <atomic>
 #include <algorithm>
 
@@ -448,6 +451,118 @@ bool validateStagedGameDirectory(const QString& dirPath,
     return true;
 }
 
+namespace {
+QString restorePath(const QDir& root, const QString& code) {
+    return root.filePath(QStringLiteral(".import-tx-%1.json").arg(code));
+}
+
+QString directoryId(const QString& path) {
+    struct stat st{};
+    if (::lstat(QFile::encodeName(path).constData(), &st) != 0 || !S_ISDIR(st.st_mode)) return {};
+    return QStringLiteral("%1:%2").arg(qulonglong(st.st_dev)).arg(qulonglong(st.st_ino));
+}
+
+bool confirmedMissing(const QString& path) {
+    struct stat st{};
+    return ::lstat(QFile::encodeName(path).constData(), &st) != 0 && errno == ENOENT;
+}
+
+// Convert the live per-code journal to a unique cleanup receipt under the lock.
+// A late cleanup can never remove a newer restore's journal for the same code.
+QString cleanupPath(const QString& backup) {
+    return QFileInfo(backup).dir().filePath(".import-tx-cleanup-" + QFileInfo(backup).fileName() + ".json");
+}
+
+bool selectionContains(const QString& root, const QString& code, bool& unchecked) {
+    QFile file(DeletionStateStore::selectionFilePath(root));
+    unchecked = false;
+    if (confirmedMissing(file.fileName())) return true;
+    if (!file.open(QIODevice::ReadOnly)) return false;
+    const auto value = QJsonDocument::fromJson(file.readAll()).object().value(QStringLiteral("unselected"));
+    if (!value.isArray()) return false;
+    unchecked = value.toArray().contains(code);
+    return true;
+}
+
+// A v2 journal belongs to one explicit restore. Directory identities survive same-filesystem
+// renames. Never move an unrelated directory that another writer put at the same path.
+bool rollbackRestore(const QDir& root, const QJsonObject& tx, const QString& stage = {}) {
+    const auto code = tx.value("code").toString();
+    const auto dest = root.filePath(code);
+    const auto backup = root.filePath(tx.value("backupDir").toString());
+    const auto oldId = tx.value("oldId").toString();
+    const auto newId = tx.value("newId").toString();
+    if (newId.isEmpty() || !tx.value("unchecked").isBool() || !tx.value("tombstone").isBool()
+        || !tx.value("oldId").isString()) return false;
+    if (!confirmedMissing(dest) && directoryId(dest) != oldId && directoryId(dest) != newId) return false;
+    if (!oldId.isEmpty() && directoryId(backup) != oldId && directoryId(dest) != oldId) return false;
+    if (directoryId(dest) == newId) {
+        // Retain interrupted copies for inspection. Only the transaction's own copy can move.
+        if (!QDir().rename(dest, stage.isEmpty() ? root.filePath(".interrupted-" + tx.value("backupDir").toString()) : stage)) return false;
+    }
+    if (confirmedMissing(dest) && !oldId.isEmpty()) {
+        if (!QDir().rename(backup, dest)) return false;
+    }
+    if (oldId.isEmpty() ? !confirmedMissing(dest) : directoryId(dest) != oldId) return false;
+
+    const auto dir = root.path();
+    if (tx.value("tombstone").toBool()
+        && !DeletionStateStore::mutateTombstonesAlreadyLocked(dir, {code}, {}, nullptr, nullptr)) return false;
+    bool current = false;
+    if (!selectionContains(dir, code, current)) return false;
+    if (current != tx.value("unchecked").toBool()) {
+        if (!(current ? mutateUnselectedCodesUnlocked(dir, {}, {code})
+                      : mutateUnselectedCodesUnlocked(dir, {code}, {}))) return false;
+    }
+    // A pre-existing game beside a tombstone is a failed restore, not an implicit undelete.
+    if (!oldId.isEmpty() && tx.value("tombstone").toBool()
+        && !writeAtomically(root.filePath(".restore-hold-" + code), oldId.toUtf8())) return false;
+    return QFile::remove(restorePath(root, code));
+}
+} // namespace
+
+bool DeletionStateStore::publishRestoreAlreadyLocked(const QString& libraryDir, const QString& code,
+                                                     const QString& stage, const FreshDeletionSnapshot& state,
+                                                     QString& retired, QString& cleanupJournal, QString& error) {
+    const QDir root(libraryDir);
+    const auto dest = root.filePath(code);
+    const auto journal = restorePath(root, code);
+    const auto backupName = "." + code + ".bak-" + QUuid::createUuid().toString(QUuid::Id128);
+    const auto backup = root.filePath(backupName);
+    const auto oldId = directoryId(dest);
+    const auto newId = directoryId(stage);
+    bool unchecked = false;
+    error = QStringLiteral("Cannot safely restore %1. Check the library and recovery journal.").arg(code);
+    if (!confirmedMissing(journal) || newId.isEmpty() || (oldId.isEmpty() && !confirmedMissing(dest))
+        || !selectionContains(libraryDir, code, unchecked)) return false;
+
+    const bool tombstone = state.tombstones.contains(code);
+    const bool pending = state.pendingDeletes.contains(code);
+    QJsonObject tx{{"version", 2}, {"code", code}, {"destDir", code}, {"backupDir", backupName},
+                   {"oldId", oldId}, {"newId", newId}, {"unchecked", unchecked}, {"tombstone", tombstone}};
+    if (!writeAtomically(journal, QJsonDocument(tx).toJson(QJsonDocument::Compact))) return false;
+    // Clearing the last deletion record is the commit point. Until then recovery can
+    // restore both the old directory and the prior selection from this journal.
+    if ((!oldId.isEmpty() && !QDir().rename(dest, backup))
+        || !QDir().rename(stage, dest)
+        || !mutateUnselectedCodesUnlocked(libraryDir, {}, {code})
+        || (tombstone && !mutateTombstonesAlreadyLocked(libraryDir, {}, {code}, nullptr, nullptr))
+        || (pending && !mutatePendingDeletesAlreadyLocked(libraryDir, {}, {code}, nullptr, nullptr))) {
+        if (rollbackRestore(root, tx, stage)) {
+            error = QStringLiteral("Restore failed for %1. Previous state restored. Check write permissions and retry.").arg(code);
+        }
+        return false;
+    }
+    QFile::remove(root.filePath(".restore-hold-" + code));
+    if (oldId.isEmpty()) {
+        QFile::remove(journal);
+    } else if (QFile::rename(journal, cleanupPath(backup))) {
+        retired = backup;
+        cleanupJournal = cleanupPath(backup);
+    }
+    return true;
+}
+
 int recoverInterruptedImports(const QString& libraryDir, QStringList* warningsOut) {
     QDir root(libraryDir);
     if (!root.exists()) return 0;
@@ -490,7 +605,7 @@ int recoverInterruptedImports(const QString& libraryDir, QStringList* warningsOu
             const QString destName = obj.value(QStringLiteral("destDir")).toString();
             if (!isDeletionTrackableCode(code)
                 || destName != code
-                || !backupName.startsWith(QLatin1Char('.'))
+                || !backupName.startsWith("." + code + ".bak-")
                 || !isSafeRelativeChildDirName(backupName)
                 || !isSafeRelativeChildDirName(destName)) {
                 if (warningsOut) warningsOut->append(QStringLiteral("Malformed import journal %1; preserved.").arg(jName));
@@ -499,6 +614,68 @@ int recoverInterruptedImports(const QString& libraryDir, QStringList* warningsOu
 
             const QString fullDest = root.filePath(destName);
             const QString fullBackup = root.filePath(backupName);
+            if (obj.value("version").toInt() == 2) {
+                if (jPath == cleanupPath(fullBackup)) {
+                    // The swap already committed. Only delete the specific original directory.
+                    const QString oldId = obj.value("oldId").toString();
+                    if (confirmedMissing(fullBackup)) {
+                        if (QFile::remove(jPath)) ++resolved;
+                    } else if (!oldId.isEmpty() && directoryId(fullBackup) == oldId
+                               && !directoryId(fullDest).isEmpty() && directoryId(fullDest) == obj.value("newId").toString()
+                               && validateStagedGameDirectory(fullDest, code)) {
+                        backupsToRetire.push_back({fullBackup, jPath});
+                    } else if (warningsOut) {
+                        warningsOut->append(QStringLiteral("Cannot verify the replacement or backup for %1. Copy preserved.").arg(code));
+                    }
+                    continue;
+                }
+                QSet<QString> tombstones;
+                QMap<QString, bool> pending;
+                StateFileStatus status;
+                bool unchecked = false;
+                if (jPath == restorePath(root, code)
+                    && parseCodeSetFile(DeletionStateStore::tombstonesFilePath(libraryDir),
+                                        QStringLiteral("deleted"), &tombstones, &status)
+                    && parsePendingDeletesFile(DeletionStateStore::pendingDeletesFilePath(libraryDir), &pending, &status)) {
+                    if (pending.contains(code) || tombstones.contains(code)) {
+                        if (rollbackRestore(root, obj)) {
+                            ++resolved;
+                            continue;
+                        }
+                    } else if (!directoryId(fullDest).isEmpty() && directoryId(fullDest) == obj.value("newId").toString()
+                               && selectionContains(libraryDir, code, unchecked) && !unchecked
+                               && validateStagedGameDirectory(fullDest, code)
+                               && (confirmedMissing(fullBackup) || (!directoryId(fullBackup).isEmpty()
+                                   && directoryId(fullBackup) == obj.value("oldId").toString()))) {
+                        if (confirmedMissing(fullBackup)) {
+                            if (QFile::remove(jPath)) ++resolved;
+                            continue;
+                        }
+                        const auto receipt = cleanupPath(fullBackup);
+                        if (QFile::rename(jPath, receipt)) {
+                            backupsToRetire.push_back({fullBackup, receipt});
+                            continue;
+                        }
+                    }
+                }
+                if (warningsOut) warningsOut->append(QStringLiteral("Unresolved restore for %1. Copies preserved.").arg(code));
+                continue;
+            }
+            if (obj.value("version").toInt() != 1) continue;
+            // Older replacements did not journal selection or intent. Never retire their
+            // only backup while a deletion record still makes the result ambiguous.
+            if (QDir(fullBackup).exists() && QDir(fullDest).exists()) {
+                QSet<QString> tombstones;
+                QMap<QString, bool> pending;
+                StateFileStatus status;
+                if (!parseCodeSetFile(DeletionStateStore::tombstonesFilePath(libraryDir),
+                                      QStringLiteral("deleted"), &tombstones, &status)
+                    || !parsePendingDeletesFile(DeletionStateStore::pendingDeletesFilePath(libraryDir), &pending, &status)
+                    || tombstones.contains(code) || pending.contains(code)) {
+                    if (warningsOut) warningsOut->append(QStringLiteral("Unresolved legacy replacement for %1.").arg(code));
+                    continue;
+                }
+            }
             const bool destExists = QDir(fullDest).exists();
             const bool backupExists = QDir(fullBackup).exists();
 
@@ -539,7 +716,7 @@ int recoverInterruptedImports(const QString& libraryDir, QStringList* warningsOu
     // Retire obsolete backups OUTSIDE .state.lock
     for (const auto& pair : backupsToRetire) {
         if (QDir(pair.first).removeRecursively()) {
-            QFile::remove(pair.second);
+            if (!pair.second.isEmpty()) QFile::remove(pair.second);
             ++resolved;
         } else if (warningsOut) {
             warningsOut->append(QStringLiteral("Failed to remove obsolete import backup %1.").arg(pair.first));
@@ -788,12 +965,6 @@ bool DeletionStateStore::withStateLockAndFreshDeletionState(
     return action ? action(snap) : !snap.isUnavailable();
 }
 
-bool DeletionStateStore::mutateUnselectedCodesAlreadyLocked(const QString& libraryDir,
-                                                            const QSet<QString>& addUnselected,
-                                                            const QSet<QString>& removeUnselected) {
-    return mutateUnselectedCodesUnlocked(libraryDir, addUnselected, removeUnselected);
-}
-
 bool DeletionStateStore::writeImportSwapJournal(const QString& journalPath,
                                                 const QString& code,
                                                 const QString& backupDirName,
@@ -871,6 +1042,29 @@ bool DeletionStateStore::prunePendingDeletesIfDesktopMissing(const QString& libr
     return true;
 }
 
+void DeletionStateStore::reconcileExisting(const QString& libraryDir, const QSet<QString>& candidates,
+                                           QSet<QString>& tombstones, StateFileStatus& status) {
+    const QDir root(libraryDir);
+    bool busy = false;
+    withStateLockAndFreshDeletionState(libraryDir, [&](const FreshDeletionSnapshot& state) {
+        if (state.isUnavailable()) {
+            status = state.tombstonesStatus.isUnavailable() ? state.tombstonesStatus : state.pendingDeletesStatus;
+            return false;
+        }
+        QSet<QString> clear;
+        for (const auto& code : candidates) {
+            if (!state.tombstones.contains(code) || state.pendingDeletes.contains(code)
+                || !confirmedMissing(restorePath(root, code))
+                || !confirmedMissing(root.filePath(".restore-hold-" + code))
+                || !root.entryList({"." + code + ".bak-*"}, QDir::Hidden | QDir::Dirs).isEmpty()) continue;
+            const QFileInfo desktop(root.filePath(code + "/" + code + ".desktop"));
+            if (desktop.isFile() && !desktop.isSymLink()) clear.insert(code);
+        }
+        return mutateTombstonesAlreadyLocked(libraryDir, {}, clear, &tombstones, &status);
+    }, &busy);
+    if (busy) setBusyStatus(&status);
+}
+
 bool DeletionStateStore::readTombstones(const QString& libraryDir,
                                         QSet<QString>* outCodes,
                                         StateFileStatus* outStatus) {
@@ -892,6 +1086,14 @@ bool DeletionStateStore::mutateTombstones(const QString& libraryDir,
         setBusyStatus(outStatus);
         return false;
     }
+    return mutateTombstonesAlreadyLocked(libraryDir, addCodes, removeCodes, outCodes, outStatus);
+}
+
+bool DeletionStateStore::mutateTombstonesAlreadyLocked(const QString& libraryDir,
+                                          const QSet<QString>& addCodes,
+                                          const QSet<QString>& removeCodes,
+                                          QSet<QString>* outCodes,
+                                          StateFileStatus* outStatus) {
 
     QSet<QString> current;
     StateFileStatus status;
@@ -1154,6 +1356,14 @@ bool DeletionStateStore::mutatePendingDeletes(const QString& libraryDir,
         setBusyStatus(outStatus);
         return false;
     }
+    return mutatePendingDeletesAlreadyLocked(libraryDir, addIfMissing, removeCodes, outMap, outStatus);
+}
+
+bool DeletionStateStore::mutatePendingDeletesAlreadyLocked(const QString& libraryDir,
+                                              const QMap<QString, bool>& addIfMissing,
+                                              const QSet<QString>& removeCodes,
+                                              QMap<QString, bool>* outMap,
+                                              StateFileStatus* outStatus) {
 
     QMap<QString, bool> current;
     StateFileStatus status;

@@ -4,6 +4,7 @@
 #include "games/RomPatcher.h"
 
 #include <QCoreApplication>
+#include <QDebug>
 #include <QDir>
 #include <QDirIterator>
 #include <QElapsedTimer>
@@ -484,7 +485,9 @@ void GameLibrary::reloadInternal(bool reconcileTombstones) {
 
     // Recover any interrupted atomic import swap journals before scanning games or pruning pending deletes
     if (role_ == LibraryRole::PcLibrary) {
-        recoverInterruptedImports(libraryDir_);
+        QStringList warnings;
+        recoverInterruptedImports(libraryDir_, &warnings);
+        for (const auto& warning : warnings) qWarning().noquote() << warning;
     }
 
     const QStringList subdirs = root.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
@@ -1896,69 +1899,6 @@ void GameLibrary::loadPendingDeletes() {
     pendingDeletes_ = std::move(loaded);
 }
 
-bool GameLibrary::finalizeRestoredConsoleGames(const QSet<QString>& approvedRestoreCodes,
-                                               const QSet<QString>& publishedCodes,
-                                               QString* errorOut) {
-    if (errorOut) errorOut->clear();
-    if (role_ != LibraryRole::PcLibrary) return false;
-
-    reloadWithoutTombstoneReconcile();
-    if (isDeletionStateBusy()) {
-        if (errorOut) *errorOut = QStringLiteral("Library state is busy (locked by another process).");
-        return false;
-    }
-
-    QStringList restoredPending;
-    QSet<QString> restoredTombstones;
-    bool selectionFailed = false;
-
-    // Restore ONLY codes in (approvedRestoreCodes ∩ publishedCodes); never touch skipped games.
-    for (const QString& code : approvedRestoreCodes) {
-        if (!publishedCodes.contains(code)) continue;
-        const auto* entry = findByCode(code);
-        if (!entry) continue;
-        if (!setSelected(code, true, true)) {
-            selectionFailed = true;
-            // Roll back a newly-published tombstone-only directory so a fresh GameLibrary::reload()
-            // cannot reconcile away its surviving tombstone before a successful retry.
-            if (isTombstoned(code) && !isPendingDelete(code) && !entry->directory.isEmpty()) {
-                QDir(entry->directory).removeRecursively();
-            }
-            continue;
-        }
-        if (isPendingDelete(code)) {
-            restoredPending.append(code);
-        }
-        if (isTombstoned(code)) {
-            restoredTombstones.insert(code);
-        }
-    }
-
-    QStringList stateErrors;
-    if (selectionFailed) {
-        stateErrors << QStringLiteral("selection state (.selection.json)");
-    }
-    if (!restoredPending.isEmpty() && !clearPendingDeletes(restoredPending)) {
-        stateErrors << QStringLiteral("pending deletions (.pending_delete.json)");
-    }
-    if (!restoredTombstones.isEmpty() && !clearTombstones(restoredTombstones)) {
-        stateErrors << QStringLiteral("deletion history (.deleted.json)");
-    }
-
-    if (stateErrors.isEmpty()) {
-        reload();
-        return true;
-    }
-
-    reloadWithoutTombstoneReconcile();
-    if (errorOut) {
-        *errorOut = QStringLiteral(
-            "Imported game files, but failed to update %1. Retry the import after resolving the state file error.")
-                        .arg(stateErrors.join(QStringLiteral(", ")));
-    }
-    return false;
-}
-
 void GameLibrary::pruneOrphanedPendingDeletes() {
     if (role_ != LibraryRole::PcLibrary
         || pendingDeletesStatus_.isUnavailable()
@@ -2008,8 +1948,7 @@ void GameLibrary::reconcileTombstoneInvariant() {
     const QSet<QString> toClear = computeTombstonesToClearForInvariant(
         games_, pendingDeleteCodeSet(), tombstones_);
     if (!toClear.isEmpty()) {
-        DeletionStateStore::mutateTombstones(
-            libraryDir_, {}, toClear, &tombstones_, &tombstonesStatus_);
+        DeletionStateStore::reconcileExisting(libraryDir_, toClear, tombstones_, tombstonesStatus_);
     }
 }
 

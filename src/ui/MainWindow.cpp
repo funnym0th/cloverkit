@@ -2242,7 +2242,7 @@ void MainWindow::promptConsoleImportAndContinue(const QString& libDir,
     const QSet<QString> allowedRestoreCodes = restoreDeleted ? deletedOnConsole : QSet<QString>{};
     runAsyncTask(
         QStringLiteral("Importing games from console..."),
-        [this, libDir, skipCodes, allowedRestoreCodes, restoreDeleted, deletedOnConsole](core::TaskContext& importCtx) {
+        [this, libDir, skipCodes, allowedRestoreCodes](core::TaskContext& importCtx) {
             tasks::StagedImportResult importRes;
             bool ok = tasks::SyncTasks::importGamesFromConsole(
                 manager_, libDir, importCtx, false, skipCodes, allowedRestoreCodes, &importRes);
@@ -2250,23 +2250,8 @@ void MainWindow::promptConsoleImportAndContinue(const QString& libDir,
             if (ok || !publishedCodes.isEmpty()) {
                 QMetaObject::invokeMethod(
                     this,
-                    [this, restoreDeleted, deletedOnConsole, publishedCodes]() {
-                        if (restoreDeleted && !deletedOnConsole.isEmpty()) {
-                            library_->reloadWithoutTombstoneReconcile();
-                            if (library_->isDeletionStateBusy() && !promptBusyDeletionState()) {
-                                updateSyncActionBadge();
-                                return;
-                            }
-                            QString restoreErr;
-                            if (!library_->finalizeRestoredConsoleGames(deletedOnConsole, publishedCodes, &restoreErr)) {
-                                if (!restoreErr.isEmpty()) {
-                                    onLogMessage(restoreErr);
-                                    QMessageBox::warning(this, QStringLiteral("Restore Incomplete"), restoreErr);
-                                }
-                            }
-                        } else {
-                            library_->reload();
-                        }
+                    [this]() {
+                        library_->reload();
                         updateSyncActionBadge();
                     },
                     Qt::QueuedConnection);
