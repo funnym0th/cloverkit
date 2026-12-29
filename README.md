@@ -52,6 +52,13 @@ formats and specifications.
   (change, save current, disable, reset), and checks udev rules and USB
   networking in Tools → Connection Troubleshooting.
 
+## Packages
+
+Prebuilt packages are attached to [GitHub Releases](https://github.com/funnym0th/cloverkit/releases) and install the udev rules automatically:
+
+- **`.rpm`** — Fedora 44+ (x86_64)
+- **`.deb`** — Debian 12+ / Ubuntu 22.04+ (amd64)
+
 ## Requirements
 
 - Linux with a C++20 compiler
@@ -100,7 +107,8 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 cmake --install build --prefix /usr/local
 ```
 
-This installs the `cloverkit` binary, `.desktop` entry, scalable SVG icon
+This installs the `cloverkit` binary, `.desktop` entry, AppStream metadata
+(`share/metainfo/cloverkit.metainfo.xml`), scalable SVG icon
 (`share/icons/hicolor/scalable/apps/cloverkit.svg`), udev rules
 (`share/cloverkit/udev`), and runtime assets (`share/cloverkit/data`).
 
