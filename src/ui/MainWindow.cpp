@@ -1401,7 +1401,9 @@ void MainWindow::startInitialConsoleLoad() {
     const QStringList importedModels = qs.value(QStringLiteral("sync/initialImportedModels")).toStringList();
     const bool modelAlreadyImported = modelKey.isEmpty() || importedModels.contains(modelKey);
     const bool canAutoImport = games::canRunAutomaticImport(
-        library_->isTombstoneStateDamaged(), library_->isDeletionStateBusy());
+        library_->isTombstoneStateDamaged(),
+        library_->isDeletionStateBusy(),
+        library_->isPendingDeleteStateDamaged());
     const bool shouldCheckInitialImport = !modelAlreadyImported && canAutoImport;
     const QSet<QString> skipCodes = games::computeAutoImportSkipCodes(
         library_->tombstonedCodes(), library_->pendingDeleteCodeSet());
@@ -1757,6 +1759,10 @@ void MainWindow::onAddGamesClicked() {
     if (library_->isDeletionStateBusy() && !promptBusyDeletionState()) {
         return;
     }
+    if ((library_->isTombstoneStateDamaged() || library_->isPendingDeleteStateDamaged())
+        && !promptDamagedDeletionState(true)) {
+        return;
+    }
     const QStringList files = QFileDialog::getOpenFileNames(
         this, QStringLiteral("Add Games"), QDir::homePath(), games::CoreRegistry::fileDialogFilter());
     if (files.isEmpty()) return;
@@ -1991,7 +1997,9 @@ void MainWindow::onSyncGamesClicked() {
     const auto consoleType = library_->consoleType();
     const QStringList pendingDeletes = library_->pendingDeleteCodes();
     const bool canAutoImport = games::canRunAutomaticImport(
-        library_->isTombstoneStateDamaged(), library_->isDeletionStateBusy());
+        library_->isTombstoneStateDamaged(),
+        library_->isDeletionStateBusy(),
+        library_->isPendingDeleteStateDamaged());
     const QSet<QString> skipCodes = games::computeAutoImportSkipCodes(
         library_->tombstonedCodes(), library_->pendingDeleteCodeSet());
 
@@ -2011,9 +2019,18 @@ void MainWindow::onSyncGamesClicked() {
                     break;
                 }
             }
+            bool preImportOk = true;
             if (hasMissingRemoteGames) {
-                tasks::SyncTasks::importGamesFromConsole(manager_, libDir, ctx, true, skipCodes);
-                if (ctx.isCancelled()) return false;
+                preImportOk = tasks::SyncTasks::importGamesFromConsole(manager_, libDir, ctx, true, skipCodes);
+            }
+            if (!tasks::SyncTasks::shouldProceedWithSyncAfterPreImport(
+                    hasMissingRemoteGames, preImportOk, ctx.isCancelled())) {
+                if (!ctx.isCancelled()) {
+                    ctx.log(QStringLiteral("Pre-sync import of missing console games failed; aborting synchronization."));
+                }
+                return false;
+            }
+            if (hasMissingRemoteGames) {
                 QMetaObject::invokeMethod(library_, &games::GameLibrary::reload, Qt::QueuedConnection);
             }
         }
@@ -2036,29 +2053,58 @@ void MainWindow::onSyncGamesClicked() {
             syncLib.setSelected(code, false, false);
         }
 
+        const QString uploadPath = tasks::SyncTasks::resolveUploadPath(manager_->info(), opts);
         bool ok = tasks::SyncTasks::syncToConsole(manager_, syncLib, ctx, opts);
         if (ok) {
+            bool postUploadListOk = false;
+            const QSet<QString> postUploadCodes =
+                tasks::SyncTasks::listRemoteGameCodesInPath(manager_, uploadPath, &postUploadListOk);
             bool postListOk = false;
             auto codes = tasks::SyncTasks::listRemoteGameCodes(manager_, &postListOk);
             auto remoteFiles = tasks::SyncTasks::listRemoteGameFiles(manager_);
             const auto snap = manager_->info();
-            QMetaObject::invokeMethod(this, [this, preRemoteCodes, preListOk, codes, postListOk, remoteFiles, snap, pendingDeletes]() {
-                if (!pendingDeletes.isEmpty()) {
-                    library_->finalizePendingDeletes(pendingDeletes);
-                }
-                if (preListOk) {
-                    library_->recordSeenCodes(preRemoteCodes);
-                }
-                if (postListOk) {
-                    library_->recordSeenCodes(codes);
-                }
-                if (gamesPage_) {
-                    gamesPage_->setRemoteSyncedCodes(codes, true);
-                    gamesPage_->setRemoteGameFiles(remoteFiles);
-                }
-                updateSyncActionBadge();
-                updateConsoleMetricsUi(snap);
-            }, Qt::QueuedConnection);
+
+            const games::PendingFinalizationPlan finPlan =
+                games::computeConfirmedPendingFinalizations(
+                    pendingDeletes, ok, postUploadListOk, postUploadCodes);
+            const bool incompleteRemoval = !finPlan.unconfirmedCodes.isEmpty();
+            if (incompleteRemoval) {
+                ctx.log(QStringLiteral(
+                    "Incomplete synchronization: %1 pending deletion(s) could not be confirmed removed from %2 and were kept in your library.")
+                            .arg(finPlan.unconfirmedCodes.size())
+                            .arg(uploadPath));
+            }
+
+            QMetaObject::invokeMethod(
+                this,
+                [this, preRemoteCodes, preListOk, codes, postListOk, remoteFiles, snap, finPlan, incompleteRemoval]() {
+                    if (!finPlan.confirmedAbsentCodes.isEmpty()) {
+                        library_->finalizePendingDeletes(finPlan.confirmedAbsentCodes);
+                    }
+                    if (preListOk) {
+                        library_->recordSeenCodes(preRemoteCodes);
+                    }
+                    if (postListOk) {
+                        library_->recordSeenCodes(codes);
+                    }
+                    if (gamesPage_) {
+                        gamesPage_->setRemoteSyncedCodes(codes, true);
+                        gamesPage_->setRemoteGameFiles(remoteFiles);
+                    }
+                    updateSyncActionBadge();
+                    updateConsoleMetricsUi(snap);
+                    if (incompleteRemoval) {
+                        QMessageBox::warning(
+                            this,
+                            QStringLiteral("Incomplete Synchronization"),
+                            QStringLiteral(
+                                "%1 game(s) marked for deletion could not be confirmed removed from the console. "
+                                "Their local files and pending deletion status were preserved so you can retry or cancel.")
+                                .arg(finPlan.unconfirmedCodes.size()));
+                    }
+                },
+                Qt::QueuedConnection);
+            return !incompleteRemoval;
         } else if (preListOk) {
             QMetaObject::invokeMethod(this, [this, preRemoteCodes]() {
                 library_->recordSeenCodes(preRemoteCodes);
@@ -2158,7 +2204,7 @@ void MainWindow::promptConsoleImportAndContinue(const QString& libDir,
         QStringLiteral("Importing games from console..."),
         [this, libDir, skipCodes, restoreDeleted, deletedOnConsole](core::TaskContext& importCtx) {
             bool ok = tasks::SyncTasks::importGamesFromConsole(
-                manager_, libDir, importCtx, false, skipCodes);
+                manager_, libDir, importCtx, false, skipCodes, /*recheckPcDeletionState=*/!restoreDeleted);
             if (ok) {
                 QMetaObject::invokeMethod(
                     this,
@@ -2169,25 +2215,44 @@ void MainWindow::promptConsoleImportAndContinue(const QString& libDir,
                             return;
                         }
                         if (restoreDeleted && !deletedOnConsole.isEmpty()) {
+                            QStringList restoredCodes;
                             QStringList restoredPending;
                             QSet<QString> restoredTombstones;
                             for (const QString& code : deletedOnConsole) {
                                 if (!library_->findByCode(code)) continue;
+                                restoredCodes.append(code);
                                 if (library_->isPendingDelete(code)) {
                                     restoredPending.append(code);
                                 }
                                 if (library_->isTombstoned(code)) {
                                     restoredTombstones.insert(code);
                                 }
-                                library_->setSelected(code, true, true);
                             }
-                            if (!restoredPending.isEmpty()) {
-                                library_->clearPendingDeletes(restoredPending);
+                            QStringList stateErrors;
+                            if (!restoredPending.isEmpty() && !library_->clearPendingDeletes(restoredPending)) {
+                                stateErrors << QStringLiteral("pending deletions (.pending_delete.json)");
                             }
-                            if (!restoredTombstones.isEmpty()) {
-                                library_->clearTombstones(restoredTombstones);
+                            if (!restoredTombstones.isEmpty() && !library_->clearTombstones(restoredTombstones)) {
+                                stateErrors << QStringLiteral("deletion history (.deleted.json)");
+                            }
+                            bool selectionFailed = false;
+                            for (const QString& code : restoredCodes) {
+                                if (!library_->setSelected(code, true, true)) {
+                                    selectionFailed = true;
+                                }
+                            }
+                            if (selectionFailed) {
+                                stateErrors << QStringLiteral("selection state (.selection.json)");
                             }
                             library_->reload();
+                            if (!stateErrors.isEmpty()) {
+                                const QString msg = QStringLiteral(
+                                    "Imported game files, but failed to update %1. "
+                                    "Retry the import after resolving the state file error.")
+                                                        .arg(stateErrors.join(QStringLiteral(", ")));
+                                onLogMessage(msg);
+                                QMessageBox::warning(this, QStringLiteral("Restore Incomplete"), msg);
+                            }
                         }
                         updateSyncActionBadge();
                     },

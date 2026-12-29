@@ -5,6 +5,7 @@
 #include <QString>
 #include <QStringList>
 #include <QVector>
+#include <functional>
 
 namespace hakchi::games {
 
@@ -34,6 +35,22 @@ struct DeletePlan {
     QStringList markPendingCodes;
 };
 
+struct PendingFinalizationPlan {
+    QStringList confirmedAbsentCodes;
+    QStringList unconfirmedCodes;
+};
+
+struct FreshDeletionSnapshot {
+    QSet<QString> tombstones;
+    StateFileStatus tombstonesStatus;
+    QMap<QString, bool> pendingDeletes;
+    StateFileStatus pendingDeletesStatus;
+
+    bool isUnavailable() const {
+        return tombstonesStatus.isUnavailable() || pendingDeletesStatus.isUnavailable();
+    }
+};
+
 // Pure decision helpers (no I/O, no console dependency)
 
 bool isDeletionTrackableCode(const QString& code, bool isOriginal = false);
@@ -60,8 +77,18 @@ QStringList computeConsoleRemovalCodes(const QVector<GameEntry>& games,
 QSet<QString> computeAutoImportSkipCodes(const QSet<QString>& tombstones,
                                          const QSet<QString>& pendingDeletes);
 
-// Damaged or busy tombstones fail closed: skip automatic imports so deleted games cannot return.
-bool canRunAutomaticImport(bool tombstonesDamaged, bool tombstonesBusy = false);
+// Damaged tombstones/pending deletes or busy state fail closed: skip automatic imports so deleted games cannot return.
+bool canRunAutomaticImport(bool tombstonesDamaged,
+                           bool deletionStateBusy = false,
+                           bool pendingDeletesDamaged = false);
+
+// Partition pending deletions into those confirmed absent on the console after a successful sync
+// versus those that remain unconfirmed and must keep their local files + cancellable pending state.
+PendingFinalizationPlan computeConfirmedPendingFinalizations(
+    const QStringList& pendingDeletes,
+    bool syncSucceeded,
+    bool postSyncListingOk,
+    const QSet<QString>& postSyncRemoteCodes);
 
 // Filter a remote code listing to trackable custom games (excludes CLV-S-*, CLV-P-*, originals).
 QSet<QString> filterSeenCodes(const QSet<QString>& remoteCodes,
@@ -98,6 +125,19 @@ public:
     // Override QLockFile acquisition timeout (defaults to 5000 ms; useful for deterministic tests).
     static int lockTimeoutMs();
     static void setLockTimeoutMs(int timeoutMs);
+
+    // Optional deterministic write-failure injection hook for unit tests (empty in production).
+    // When set, returning false simulates a write/remove failure for targetPath.
+    using WriteHook = std::function<bool(const QString& targetPath)>;
+    static void setWriteHookForTesting(WriteHook hook);
+
+    // Non-recursive short transaction: acquires .state.lock ONCE, parses .deleted.json and
+    // .pending_delete.json directly without nested locking, and invokes action(snapshot).
+    // Returns false and sets *outBusy = true if the lock cannot be acquired (action is not called).
+    static bool withStateLockAndFreshDeletionState(
+        const QString& libraryDir,
+        const std::function<bool(const FreshDeletionSnapshot&)>& action,
+        bool* outBusy = nullptr);
 
     static bool readTombstones(const QString& libraryDir,
                                QSet<QString>* outCodes,

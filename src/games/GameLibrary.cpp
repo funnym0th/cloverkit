@@ -516,6 +516,7 @@ void GameLibrary::reload() {
     if (role_ == LibraryRole::PcLibrary) {
         loadSelectionState();
         loadPendingDeletes();
+        pruneOrphanedPendingDeletes();
         loadTombstones();
         loadSeenCodes();
         reconcileTombstoneInvariant();
@@ -1026,6 +1027,14 @@ GameEntry GameLibrary::importRom(const QString& romFilePath,
         if (pendingDeletesStatus_.busy || tombstonesStatus_.busy) {
             throw std::runtime_error("Library state is busy (locked by another process)");
         }
+        if (tombstonesStatus_.damaged) {
+            throw std::runtime_error(
+                "Deletion history (.deleted.json) is unreadable. Restore its backup or reset it before importing games.");
+        }
+        if (pendingDeletesStatus_.damaged) {
+            throw std::runtime_error(
+                "Pending deletions (.pending_delete.json) is unreadable. Restore its backup or reset it before importing games.");
+        }
     }
 
     QDir root(libraryDir_);
@@ -1132,16 +1141,33 @@ GameEntry GameLibrary::importRom(const QString& romFilePath,
     reload();
     if (findByCode(code)) {
         if (role_ == LibraryRole::PcLibrary) {
+            if (pendingDeletesStatus_.isUnavailable()) {
+                throw std::runtime_error(
+                    "Imported ROM files, but pending deletion state (.pending_delete.json) became unavailable. Retry import to finalize restoration.");
+            }
+            if (tombstonesStatus_.isUnavailable()) {
+                throw std::runtime_error(
+                    "Imported ROM files, but deletion history (.deleted.json) became unavailable. Retry import to finalize restoration.");
+            }
             bool stateCleared = false;
-            if (isPendingDelete(code) && !pendingDeletesStatus_.isUnavailable()) {
-                clearPendingDeletes({code});
+            if (isPendingDelete(code)) {
+                if (!clearPendingDeletes({code})) {
+                    throw std::runtime_error(
+                        "Imported ROM files, but failed to update pending deletions (.pending_delete.json). Retry import after resolving the write error.");
+                }
                 stateCleared = true;
             }
-            if (isTombstoned(code) && !tombstonesStatus_.isUnavailable()) {
-                clearTombstones({code});
+            if (isTombstoned(code)) {
+                if (!clearTombstones({code})) {
+                    throw std::runtime_error(
+                        "Imported ROM files, but failed to update deletion history (.deleted.json). Retry import after resolving the write error.");
+                }
                 stateCleared = true;
             }
-            setSelected(code, true, true);
+            if (!setSelected(code, true, true)) {
+                throw std::runtime_error(
+                    "Imported ROM files, but failed to save selection state (.selection.json). Retry import after resolving the write error.");
+            }
             if (stateCleared) {
                 emit libraryChanged();
             }
@@ -1626,17 +1652,17 @@ bool GameLibrary::decompressGame(const QString& code, QString* errorOut) {
     return true;
 }
 
-void GameLibrary::setSelected(const QString& code, bool selected, bool persist) {
-    if (auto* entry = findByCode(code)) {
-        entry->selected = selected;
-        if (persist && role_ == LibraryRole::PcLibrary && !entry->isOriginal) {
-            if (selected) {
-                DeletionStateStore::mutateUnselectedCodes(libraryDir_, {}, {code});
-            } else {
-                DeletionStateStore::mutateUnselectedCodes(libraryDir_, {code}, {});
-            }
+bool GameLibrary::setSelected(const QString& code, bool selected, bool persist) {
+    auto* entry = findByCode(code);
+    if (!entry) return false;
+    entry->selected = selected;
+    if (persist && role_ == LibraryRole::PcLibrary && !entry->isOriginal) {
+        if (selected) {
+            return DeletionStateStore::mutateUnselectedCodes(libraryDir_, {}, {code});
         }
+        return DeletionStateStore::mutateUnselectedCodes(libraryDir_, {code}, {});
     }
+    return true;
 }
 
 void GameLibrary::saveSelectionState() const {
@@ -1715,10 +1741,11 @@ bool GameLibrary::cancelPendingDelete(const QString& code) {
     return true;
 }
 
-void GameLibrary::clearPendingDeletes(const QStringList& codes) {
-    if (role_ != LibraryRole::PcLibrary || codes.isEmpty()) return;
+bool GameLibrary::clearPendingDeletes(const QStringList& codes) {
+    if (role_ != LibraryRole::PcLibrary) return false;
+    if (codes.isEmpty()) return true;
     const QSet<QString> toRemove(codes.begin(), codes.end());
-    DeletionStateStore::mutatePendingDeletes(
+    return DeletionStateStore::mutatePendingDeletes(
         libraryDir_, {}, toRemove, &pendingDeletes_, &pendingDeletesStatus_);
 }
 
@@ -1753,7 +1780,8 @@ bool GameLibrary::isTombstoned(const QString& code) const {
 }
 
 bool GameLibrary::clearTombstones(const QSet<QString>& codes) {
-    if (role_ != LibraryRole::PcLibrary || codes.isEmpty()) return false;
+    if (role_ != LibraryRole::PcLibrary) return false;
+    if (codes.isEmpty()) return true;
     return DeletionStateStore::mutateTombstones(
         libraryDir_, {}, codes, &tombstones_, &tombstonesStatus_);
 }
@@ -1842,14 +1870,20 @@ void GameLibrary::loadPendingDeletes() {
         pendingDeletes_.clear();
         return;
     }
+    pendingDeletes_ = std::move(loaded);
+}
+
+void GameLibrary::pruneOrphanedPendingDeletes() {
+    if (role_ != LibraryRole::PcLibrary
+        || pendingDeletesStatus_.isUnavailable()
+        || pendingDeletes_.isEmpty()) {
+        return;
+    }
 
     QSet<QString> orphaned;
-    pendingDeletes_.clear();
-    for (auto it = loaded.constBegin(); it != loaded.constEnd(); ++it) {
+    for (auto it = pendingDeletes_.constBegin(); it != pendingDeletes_.constEnd(); ++it) {
         const auto* entry = findByCode(it.key());
-        if (entry && !entry->isOriginal) {
-            pendingDeletes_.insert(it.key(), it.value());
-        } else {
+        if (!entry || entry->isOriginal) {
             orphaned.insert(it.key());
         }
     }

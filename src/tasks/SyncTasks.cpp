@@ -13,6 +13,7 @@
 #include <QSet>
 #include <QTemporaryFile>
 #include <QTimeZone>
+#include <QUuid>
 #include <cmath>
 
 namespace hakchi::tasks {
@@ -278,6 +279,41 @@ QVector<SyncFileInfo> SyncTasks::buildLocalSyncSet(const games::GameLibrary& lib
     return set;
 }
 
+QString SyncTasks::resolveUploadPath(const core::ConsoleInfo& info, const SyncOptions& opts) {
+    QString uploadPath = info.remoteGameSyncPath;
+    if (opts.separateGameStorage && !info.systemCode.isEmpty()) {
+        uploadPath += QLatin1Char('/') + info.systemCode;
+    }
+    return uploadPath;
+}
+
+bool SyncTasks::shouldProceedWithSyncAfterPreImport(bool hasMissingGames,
+                                                    bool preImportSucceeded,
+                                                    bool cancelled) {
+    if (cancelled) return false;
+    if (hasMissingGames && !preImportSucceeded) return false;
+    return true;
+}
+
+QSet<QString> SyncTasks::parseRemoteGameCodesListing(int exitCode,
+                                                     bool shellOnline,
+                                                     const QString& stdoutText,
+                                                     bool* okOut) {
+    if (okOut) *okOut = false;
+    QSet<QString> codes;
+    if (exitCode != 0 || !shellOnline) {
+        return codes;
+    }
+    for (const QString& line : stdoutText.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+        const QString code = line.trimmed();
+        if (code.startsWith(QStringLiteral("CLV-"))) {
+            codes.insert(code);
+        }
+    }
+    if (okOut) *okOut = true;
+    return codes;
+}
+
 QSet<QString> SyncTasks::listRemoteGameCodes(core::HakchiManager* mgr, bool* okOut) {
     if (okOut) *okOut = false;
     QSet<QString> codes;
@@ -291,17 +327,29 @@ QSet<QString> SyncTasks::listRemoteGameCodes(core::HakchiManager* mgr, bool* okO
     try {
         QByteArray outBytes;
         const int rc = mgr->shell()->execute(cmd, {}, &outBytes, nullptr, 4000, false);
-        if (rc != 0 || !mgr->shell()->isOnline()) {
-            return codes;
-        }
-        const QString out = QString::fromUtf8(outBytes);
-        for (const QString& line : out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
-            const QString code = line.trimmed();
-            if (code.startsWith(QStringLiteral("CLV-"))) {
-                codes.insert(code);
-            }
-        }
-        if (okOut) *okOut = true;
+        return parseRemoteGameCodesListing(rc, mgr->shell()->isOnline(), QString::fromUtf8(outBytes), okOut);
+    } catch (...) {
+    }
+    return codes;
+}
+
+QSet<QString> SyncTasks::listRemoteGameCodesInPath(core::HakchiManager* mgr,
+                                                   const QString& remotePath,
+                                                   bool* okOut) {
+    if (okOut) *okOut = false;
+    QSet<QString> codes;
+    if (!mgr || !mgr->shell()->isOnline() || remotePath.isEmpty()) return codes;
+
+    // Explicitly fail (exit 2) if remotePath does not exist so an unavailable/missing
+    // destination is never mistaken for an empty game directory.
+    const QString cmd = QStringLiteral(
+        R"sh(if [ ! -d %1 ]; then exit 2; fi; find %1 -name 'CLV-*.desktop' -exec basename {} .desktop \;)sh")
+        .arg(core::escapeShellArg(remotePath));
+
+    try {
+        QByteArray outBytes;
+        const int rc = mgr->shell()->execute(cmd, {}, &outBytes, nullptr, 4000, false);
+        return parseRemoteGameCodesListing(rc, mgr->shell()->isOnline(), QString::fromUtf8(outBytes), okOut);
     } catch (...) {
     }
     return codes;
@@ -432,63 +480,202 @@ bool SyncTasks::cacheOriginalBoxArt(core::HakchiManager* mgr,
     return true;
 }
 
+StagedImportResult SyncTasks::importStagedGamesDirectoryDetailed(const QString& stagingDir,
+                                                                 const QString& libraryDir,
+                                                                 const StagedImportOptions& opts) {
+    StagedImportResult result;
+    if (!QDir().mkpath(libraryDir)) {
+        result.failedCount = 1;
+        result.error = QStringLiteral("Cannot create library directory.");
+        return result;
+    }
+
+    auto renameDir = [&](const QString& srcPath, const QString& dstPath) -> bool {
+        if (opts.renameDirHook) {
+            return opts.renameDirHook(srcPath, dstPath);
+        }
+        return QDir().rename(srcPath, dstPath);
+    };
+    auto copyFile = [&](const QString& srcFile, const QString& dstFile) -> bool {
+        if (opts.copyFileHook) {
+            return opts.copyFileHook(srcFile, dstFile);
+        }
+        return QFile::copy(srcFile, dstFile);
+    };
+
+    // Include QDir::Hidden so `.storage/` subdirectories are never skipped!
+    QDirIterator it(stagingDir, QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString dirPath = it.next();
+        const QFileInfo dirInfo(dirPath);
+        if (dirInfo.isSymLink()) continue;
+
+        const QString dirName = dirInfo.fileName();
+        // Skip folder entries (CLV-S-*), stock built-in games (CLV-P-*), and explicitly skipped codes
+        if (!games::isDeletionTrackableCode(dirName)) {
+            continue;
+        }
+        if (opts.skipCodes.contains(dirName)) {
+            result.skippedCodes.append(dirName);
+            ++result.skippedCount;
+            continue;
+        }
+        if (!QFile::exists(QDir(dirPath).filePath(dirName + QStringLiteral(".desktop")))) {
+            continue;
+        }
+
+        const QString destDir = QDir(libraryDir).filePath(dirName);
+        if (opts.onlyMissing && QDir(destDir).exists()) {
+            result.skippedCodes.append(dirName);
+            ++result.skippedCount;
+            continue;
+        }
+
+        // Step 1 (outside .state.lock): prepare full game directory in a unique hidden sibling
+        // inside libraryDir (same filesystem as destDir; never touches destDir until ready).
+        const QString uniqueSuffix = QUuid::createUuid().toString(QUuid::Id128);
+        const QString siblingStageDir = QDir(libraryDir).filePath(
+            QStringLiteral(".import-stage-%1-%2").arg(dirName, uniqueSuffix));
+
+        bool stagedOk = renameDir(dirPath, siblingStageDir);
+        if (!stagedOk) {
+            QDir(siblingStageDir).removeRecursively();
+            if (!QDir().mkpath(siblingStageDir)) {
+                result.failedCodes.append(dirName);
+                ++result.failedCount;
+                result.error = QStringLiteral("Failed to create staging directory for %1.").arg(dirName);
+                continue;
+            }
+            bool copyOk = true;
+            QDirIterator copyIt(dirPath, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
+            while (copyIt.hasNext()) {
+                const QString srcFile = copyIt.next();
+                if (QFileInfo(srcFile).isSymLink()) continue;
+                const QString rel = QDir(dirPath).relativeFilePath(srcFile);
+                const QString dstFile = QDir(siblingStageDir).filePath(rel);
+                if (!QDir().mkpath(QFileInfo(dstFile).absolutePath()) || !copyFile(srcFile, dstFile)) {
+                    copyOk = false;
+                    break;
+                }
+            }
+            if (!copyOk) {
+                QDir(siblingStageDir).removeRecursively();
+                result.failedCodes.append(dirName);
+                ++result.failedCount;
+                result.error = QStringLiteral("Failed to copy game files for %1.").arg(dirName);
+                continue;
+            }
+        }
+
+        // Optional deterministic test barrier (runs outside lock, right before acquiring .state.lock).
+        if (opts.beforePublishHook) {
+            opts.beforePublishHook(dirName);
+        }
+
+        // Step 2 (single non-recursive .state.lock transaction): re-read fresh tombstones/pending
+        // state, fail closed on unavailable state, skip newly tombstoned/pending codes, then swap in.
+        bool lockBusy = false;
+        bool published = false;
+        bool skippedUnderLock = false;
+        bool stateFailed = false;
+        QString publishError;
+
+        games::DeletionStateStore::withStateLockAndFreshDeletionState(
+            libraryDir,
+            [&](const games::FreshDeletionSnapshot& snap) -> bool {
+                if (snap.isUnavailable()) {
+                    stateFailed = true;
+                    publishError = QStringLiteral("Deletion state is unreadable; refusing to import %1.").arg(dirName);
+                    return false;
+                }
+                if (opts.recheckPcDeletionState
+                    && (snap.tombstones.contains(dirName) || snap.pendingDeletes.contains(dirName))) {
+                    skippedUnderLock = true;
+                    return false;
+                }
+                if (opts.onlyMissing && QDir(destDir).exists()) {
+                    skippedUnderLock = true;
+                    return false;
+                }
+
+                // Atomic sibling swap preserving existing destDir until replacement succeeds.
+                if (QDir(destDir).exists()) {
+                    const QString backupDir = QDir(libraryDir).filePath(
+                        QStringLiteral(".%1.bak-%2").arg(dirName, QUuid::createUuid().toString(QUuid::Id128)));
+                    if (!QDir().rename(destDir, backupDir)) {
+                        publishError = QStringLiteral("Failed to back up existing directory for %1.").arg(dirName);
+                        return false;
+                    }
+                    if (!QDir().rename(siblingStageDir, destDir)) {
+                        // Restore backup so existing game is never lost
+                        QDir().rename(backupDir, destDir);
+                        publishError = QStringLiteral("Failed to publish replacement directory for %1.").arg(dirName);
+                        return false;
+                    }
+                    QDir(backupDir).removeRecursively();
+                } else {
+                    if (!QDir().rename(siblingStageDir, destDir)) {
+                        publishError = QStringLiteral("Failed to publish directory for %1.").arg(dirName);
+                        return false;
+                    }
+                }
+                published = true;
+                return true;
+            },
+            &lockBusy);
+
+        if (published) {
+            result.importedCodes.append(dirName);
+            ++result.importedCount;
+        } else {
+            QDir(siblingStageDir).removeRecursively();
+            if (lockBusy || stateFailed) {
+                result.stateUnavailable = true;
+                result.failedCodes.append(dirName);
+                ++result.failedCount;
+                result.error = lockBusy
+                    ? QStringLiteral("Library state is busy (locked by another process).")
+                    : publishError;
+            } else if (skippedUnderLock) {
+                result.skippedCodes.append(dirName);
+                ++result.skippedCount;
+            } else {
+                result.failedCodes.append(dirName);
+                ++result.failedCount;
+                if (!publishError.isEmpty()) result.error = publishError;
+            }
+        }
+    }
+    return result;
+}
+
 int SyncTasks::importStagedGamesDirectory(const QString& stagingDir,
                                           const QString& libraryDir,
                                           bool onlyMissing,
                                           const QSet<QString>& skipCodes) {
-    int importedCount = 0;
-    QDir().mkpath(libraryDir);
-    // Include QDir::Hidden so `.storage/` subdirectories are never skipped!
-    QDirIterator it(stagingDir, QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
-    while (it.hasNext()) {
-        QString dirPath = it.next();
-        QFileInfo dirInfo(dirPath);
-        if (dirInfo.isSymLink()) continue;
-
-        QString dirName = dirInfo.fileName();
-        // Skip folder entries (CLV-S-*), stock built-in games (CLV-P-*), and explicitly skipped codes
-        if (!games::isDeletionTrackableCode(dirName) || skipCodes.contains(dirName)) {
-            continue;
-        }
-        if (!QFile::exists(QDir(dirPath).filePath(dirName + QStringLiteral(".desktop")))) continue;
-
-        QString destDir = QDir(libraryDir).filePath(dirName);
-        if (onlyMissing && QDir(destDir).exists()) {
-            continue;
-        }
-        QDir(destDir).removeRecursively();
-        if (QDir().rename(dirPath, destDir)) {
-            ++importedCount;
-        } else {
-            QDir().mkpath(destDir);
-            QDirIterator copyIt(dirPath, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
-            while (copyIt.hasNext()) {
-                QString srcFile = copyIt.next();
-                QString rel = QDir(dirPath).relativeFilePath(srcFile);
-                QString dstFile = QDir(destDir).filePath(rel);
-                QDir().mkpath(QFileInfo(dstFile).absolutePath());
-                QFile::copy(srcFile, dstFile);
-            }
-            ++importedCount;
-        }
-    }
-    return importedCount;
+    StagedImportOptions opts;
+    opts.onlyMissing = onlyMissing;
+    opts.skipCodes = skipCodes;
+    opts.recheckPcDeletionState = true;
+    return importStagedGamesDirectoryDetailed(stagingDir, libraryDir, opts).importedCount;
 }
 
 bool SyncTasks::importGamesFromConsole(core::HakchiManager* mgr,
                                        games::GameLibrary* library,
                                        core::TaskContext& ctx,
                                        bool onlyMissing,
-                                       const QSet<QString>& skipCodes) {
+                                       const QSet<QString>& skipCodes,
+                                       bool recheckPcDeletionState) {
     if (!library) return false;
-    return importGamesFromConsole(mgr, library->libraryDir(), ctx, onlyMissing, skipCodes);
+    return importGamesFromConsole(mgr, library->libraryDir(), ctx, onlyMissing, skipCodes, recheckPcDeletionState);
 }
 
 bool SyncTasks::importGamesFromConsole(core::HakchiManager* mgr,
                                        const QString& libraryDir,
                                        core::TaskContext& ctx,
                                        bool onlyMissing,
-                                       const QSet<QString>& skipCodes) {
+                                       const QSet<QString>& skipCodes,
+                                       bool recheckPcDeletionState) {
     if (!mgr->shell()->isOnline()) {
         ctx.log(QStringLiteral("Console is not connected."));
         return false;
@@ -563,10 +750,21 @@ bool SyncTasks::importGamesFromConsole(core::HakchiManager* mgr,
         return false;
     }
 
-    const int importedCount = importStagedGamesDirectory(stagingDir, libraryDir, onlyMissing, skipCodes);
+    StagedImportOptions stageOpts;
+    stageOpts.onlyMissing = onlyMissing;
+    stageOpts.skipCodes = skipCodes;
+    stageOpts.recheckPcDeletionState = recheckPcDeletionState;
+    const StagedImportResult importRes = importStagedGamesDirectoryDetailed(stagingDir, libraryDir, stageOpts);
 
     QDir(stagingDir).removeRecursively();
-    ctx.log(QStringLiteral("Imported %1 custom game(s) from console.").arg(importedCount));
+    if (!importRes.ok()) {
+        ctx.log(QStringLiteral("Import failed (%1 imported, %2 failed): %3")
+                    .arg(importRes.importedCount)
+                    .arg(importRes.failedCount)
+                    .arg(importRes.error.isEmpty() ? QStringLiteral("Unknown error.") : importRes.error));
+        return false;
+    }
+    ctx.log(QStringLiteral("Imported %1 custom game(s) from console.").arg(importRes.importedCount));
     return true;
 }
 
@@ -585,10 +783,7 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
         totalLocalBytes += f.fileSize;
     }
 
-    QString uploadPath = mgr->info().remoteGameSyncPath;
-    if (opts.separateGameStorage && !mgr->info().systemCode.isEmpty()) {
-        uploadPath += QLatin1Char('/') + mgr->info().systemCode;
-    }
+    const QString uploadPath = resolveUploadPath(mgr->info(), opts);
     ctx.setStatus(QStringLiteral("Checking free space..."));
     mgr->refreshMemoryStats();
     const int64_t avail =
@@ -633,7 +828,7 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
         if (!removalCodes.isEmpty()) {
             ctx.setStatus(QStringLiteral("Removing %1 game(s)...").arg(removalCodes.size()));
             constexpr int kMaxCodesPerFind = 100;
-            QString rmScript;
+            QString rmScript = QStringLiteral("set -e\n");
             for (int i = 0; i < removalCodes.size(); i += kMaxCodesPerFind) {
                 const int end = std::min(i + kMaxCodesPerFind, static_cast<int>(removalCodes.size()));
                 QStringList namePreds;
@@ -641,13 +836,15 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
                 for (int j = i; j < end; ++j) {
                     namePreds << QStringLiteral("-name %1").arg(core::escapeShellArg(removalCodes[j]));
                 }
-                rmScript += QStringLiteral(R"sh(find %1 \( %2 \) -exec rm -rf {} + 2>/dev/null || true)sh")
+                rmScript += QStringLiteral(R"sh(find %1 -depth \( %2 \) -exec rm -rf {} +)sh")
                                 .arg(escapedUploadPath, namePreds.join(QStringLiteral(" -o ")))
                             + QLatin1Char('\n');
             }
             const int rmRc = mgr->shell()->execute(QStringLiteral("sh"), rmScript.toUtf8(), nullptr, nullptr, 15000, false);
             if (rmRc != 0) {
-                ctx.log(QStringLiteral("Warning: failed to remove one or more games (exit %1).").arg(rmRc));
+                ctx.log(QStringLiteral("Failed to remove one or more games from console (exit %1); aborting sync.").arg(rmRc));
+                finishTransfer();
+                return false;
             }
         }
 

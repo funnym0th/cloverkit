@@ -106,7 +106,7 @@ public:
     bool removeGame(const QString& code);
     int removeGames(const QStringList& codes);
 
-    void setSelected(const QString& code, bool selected, bool persist = true);
+    bool setSelected(const QString& code, bool selected, bool persist = true);
     void saveSelectionState() const;
 
     bool isPendingDelete(const QString& code) const;
@@ -115,7 +115,7 @@ public:
     bool pendingDeletePreviousSelection(const QString& code, bool fallback = true) const;
     void setPendingDelete(const QString& code, bool pending, bool prevSelected = true);
     bool cancelPendingDelete(const QString& code);
-    void clearPendingDeletes(const QStringList& codes);
+    bool clearPendingDeletes(const QStringList& codes);
     bool isPendingDeleteStateDamaged() const { return pendingDeletesStatus_.damaged; }
     bool isPendingDeleteStateBusy() const { return pendingDeletesStatus_.busy; }
     bool hasPendingDeleteBackup() const;
@@ -168,6 +168,7 @@ private:
     void loadOriginalGames();
     void loadSelectionState();
     void loadPendingDeletes();
+    void pruneOrphanedPendingDeletes();
     void loadTombstones();
     void loadSeenCodes();
     void reconcileTombstoneInvariant();

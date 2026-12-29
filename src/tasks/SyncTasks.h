@@ -8,8 +8,10 @@
 #include <QDateTime>
 #include <QHash>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 #include <cstdint>
+#include <functional>
 
 namespace hakchi::tasks {
 
@@ -33,10 +35,50 @@ struct SyncFileInfo {
 // Maps custom game code ("CLV-U-...") -> (relInsideGame -> SyncFileInfo)
 using RemoteGameFiles = QHash<QString, QHash<QString, SyncFileInfo>>;
 
+struct StagedImportResult {
+    int importedCount = 0;
+    int skippedCount = 0;
+    int failedCount = 0;
+    bool stateUnavailable = false;
+    QStringList importedCodes;
+    QStringList skippedCodes;
+    QStringList failedCodes;
+    QString error;
+
+    bool ok() const { return failedCount == 0 && !stateUnavailable; }
+};
+
+struct StagedImportOptions {
+    bool onlyMissing = false;
+    QSet<QString> skipCodes;
+    // When true, re-reads .deleted.json and .pending_delete.json under a single .state.lock
+    // immediately before publishing each staged directory and skips any tombstoned/pending code.
+    bool recheckPcDeletionState = true;
+
+    // Optional deterministic hooks for unit testing (empty in production).
+    std::function<void(const QString& code)> beforePublishHook;
+    std::function<bool(const QString& srcPath, const QString& dstPath)> renameDirHook;
+    std::function<bool(const QString& srcFile, const QString& dstFile)> copyFileHook;
+};
+
 class SyncTasks {
 public:
     // Exact parser for Hakchi2-CE's `find . -type f -exec sh -c "stat \"{}\" -c \"%n %s %y\"" \;`
     static QVector<SyncFileInfo> parseRemoteStatOutput(const QString& output);
+
+    // Resolve the exact remote uploadPath used by syncToConsole() (including separateGameStorage).
+    static QString resolveUploadPath(const core::ConsoleInfo& info, const SyncOptions& opts = {});
+
+    // Pure decision helper: abort sync if pre-sync import failed or was cancelled.
+    static bool shouldProceedWithSyncAfterPreImport(bool hasMissingGames,
+                                                    bool preImportSucceeded,
+                                                    bool cancelled);
+
+    // Parse output/exit status from a remote directory listing (distinguishes empty existing dir from missing/error).
+    static QSet<QString> parseRemoteGameCodesListing(int exitCode,
+                                                     bool shellOnline,
+                                                     const QString& stdoutText,
+                                                     bool* okOut = nullptr);
 
     // Build canonical "./000/..." (or "./001/...", "./002/..." when split) file list from selected games
     static QVector<SyncFileInfo> buildLocalSyncSet(const games::GameLibrary& library,
@@ -45,6 +87,12 @@ public:
     // 100% read-only: list CLV-* game codes currently installed on the console (fast .desktop scan).
     // When okOut is non-null, sets *okOut = true only after a complete, successful remote listing.
     static QSet<QString> listRemoteGameCodes(core::HakchiManager* mgr, bool* okOut = nullptr);
+
+    // 100% read-only: list CLV-* game codes inside a specific remote directory (e.g. exact uploadPath).
+    // Returns okOut = false if remotePath does not exist or enumeration fails; distinguishes empty existing dir (okOut = true, {}).
+    static QSet<QString> listRemoteGameCodesInPath(core::HakchiManager* mgr,
+                                                   const QString& remotePath,
+                                                   bool* okOut = nullptr);
 
     // 100% read-only: stat files for custom games currently installed on the console
     static RemoteGameFiles listRemoteGameFiles(core::HakchiManager* mgr);
@@ -58,7 +106,13 @@ public:
                                     games::GameLibrary* library,
                                     core::TaskContext& ctx);
 
-    // Import extracted CLV-* game folders from a staging directory into libraryDir, skipping skipCodes.
+    // Import extracted CLV-* game folders from a staging directory into libraryDir safely via
+    // sibling staging + single-lock fresh deletion state check + atomic sibling swap.
+    static StagedImportResult importStagedGamesDirectoryDetailed(const QString& stagingDir,
+                                                                 const QString& libraryDir,
+                                                                 const StagedImportOptions& opts = {});
+
+    // Convenience wrapper returning imported count (uses safe sibling swap + fresh state recheck).
     static int importStagedGamesDirectory(const QString& stagingDir,
                                           const QString& libraryDir,
                                           bool onlyMissing = false,
@@ -69,12 +123,14 @@ public:
                                        games::GameLibrary* library,
                                        core::TaskContext& ctx,
                                        bool onlyMissing = false,
-                                       const QSet<QString>& skipCodes = {});
+                                       const QSet<QString>& skipCodes = {},
+                                       bool recheckPcDeletionState = true);
     static bool importGamesFromConsole(core::HakchiManager* mgr,
                                        const QString& libraryDir,
                                        core::TaskContext& ctx,
                                        bool onlyMissing = false,
-                                       const QSet<QString>& skipCodes = {});
+                                       const QSet<QString>& skipCodes = {},
+                                       bool recheckPcDeletionState = true);
 
     // Non-destructive sync: uploads checked custom games & links checked originals (never deletes existing console games)
     static bool syncToConsole(core::HakchiManager* mgr,

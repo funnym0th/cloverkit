@@ -9,6 +9,8 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QLockFile>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <atomic>
@@ -20,6 +22,17 @@ namespace {
 
 std::atomic<int> gLockTimeoutMs{5000};
 constexpr int kStaleLockMs = 30000;
+QMutex gWriteHookMutex;
+DeletionStateStore::WriteHook gWriteHook;
+
+bool allowWriteForPath(const QString& path) {
+    DeletionStateStore::WriteHook hook;
+    {
+        QMutexLocker lock(&gWriteHookMutex);
+        hook = gWriteHook;
+    }
+    return !hook || hook(path);
+}
 
 bool acquireStateLock(QLockFile& lock, const QString& libraryDir) {
     QDir().mkpath(libraryDir);
@@ -36,6 +49,9 @@ void setBusyStatus(StateFileStatus* outStatus) {
 }
 
 bool writeAtomically(const QString& path, const QByteArray& data) {
+    if (!allowWriteForPath(path)) {
+        return false;
+    }
     QSaveFile f(path);
     if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         return false;
@@ -360,8 +376,29 @@ QSet<QString> computeAutoImportSkipCodes(const QSet<QString>& tombstones,
     return skip;
 }
 
-bool canRunAutomaticImport(bool tombstonesDamaged, bool tombstonesBusy) {
-    return !tombstonesDamaged && !tombstonesBusy;
+bool canRunAutomaticImport(bool tombstonesDamaged,
+                           bool deletionStateBusy,
+                           bool pendingDeletesDamaged) {
+    return !tombstonesDamaged && !deletionStateBusy && !pendingDeletesDamaged;
+}
+
+PendingFinalizationPlan computeConfirmedPendingFinalizations(
+    const QStringList& pendingDeletes,
+    bool syncSucceeded,
+    bool postSyncListingOk,
+    const QSet<QString>& postSyncRemoteCodes) {
+    PendingFinalizationPlan plan;
+    QSet<QString> seen;
+    for (const QString& code : pendingDeletes) {
+        if (!isDeletionTrackableCode(code) || seen.contains(code)) continue;
+        seen.insert(code);
+        if (syncSucceeded && postSyncListingOk && !postSyncRemoteCodes.contains(code)) {
+            plan.confirmedAbsentCodes.append(code);
+        } else {
+            plan.unconfirmedCodes.append(code);
+        }
+    }
+    return plan;
 }
 
 QSet<QString> filterSeenCodes(const QSet<QString>& remoteCodes,
@@ -452,6 +489,33 @@ int DeletionStateStore::lockTimeoutMs() {
 
 void DeletionStateStore::setLockTimeoutMs(int timeoutMs) {
     gLockTimeoutMs.store(timeoutMs >= 0 ? timeoutMs : 5000);
+}
+
+void DeletionStateStore::setWriteHookForTesting(WriteHook hook) {
+    QMutexLocker lock(&gWriteHookMutex);
+    gWriteHook = std::move(hook);
+}
+
+bool DeletionStateStore::withStateLockAndFreshDeletionState(
+    const QString& libraryDir,
+    const std::function<bool(const FreshDeletionSnapshot&)>& action,
+    bool* outBusy) {
+    if (outBusy) *outBusy = false;
+    QLockFile lock(lockFilePath(libraryDir));
+    if (!acquireStateLock(lock, libraryDir)) {
+        if (outBusy) *outBusy = true;
+        return false;
+    }
+
+    FreshDeletionSnapshot snap;
+    parseCodeSetFile(tombstonesFilePath(libraryDir),
+                     QStringLiteral("deleted"),
+                     &snap.tombstones,
+                     &snap.tombstonesStatus);
+    parsePendingDeletesFile(pendingDeletesFilePath(libraryDir),
+                            &snap.pendingDeletes,
+                            &snap.pendingDeletesStatus);
+    return action ? action(snap) : !snap.isUnavailable();
 }
 
 bool DeletionStateStore::readTombstones(const QString& libraryDir,
@@ -762,7 +826,14 @@ bool DeletionStateStore::mutatePendingDeletes(const QString& libraryDir,
     const QString backupPath = pendingDeletesBackupPath(libraryDir);
     if (current.isEmpty()) {
         if (QFileInfo::exists(path)) {
-            QFile::remove(path);
+            if (!allowWriteForPath(path) || !QFile::remove(path)) {
+                if (outStatus) {
+                    outStatus->damaged = false;
+                    outStatus->busy = false;
+                    outStatus->error = QStringLiteral("Failed to remove .pending_delete.json.");
+                }
+                return false;
+            }
         }
         if (QFileInfo::exists(backupPath)) {
             QFile::remove(backupPath);
