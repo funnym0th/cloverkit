@@ -156,6 +156,8 @@ public:
     static bool publishRestoreAlreadyLocked(const QString& libraryDir, const QString& code,
                                             const QString& stage, const FreshDeletionSnapshot& state,
                                             QString& retired, QString& cleanupJournal, QString& error);
+    static QStringList retireGames(const QString& libraryDir, const QStringList& codes,
+                                   bool pendingOnly, StateFileStatus& status);
     static void reconcileExisting(const QString& libraryDir, const QSet<QString>& candidates,
                                   QSet<QString>& tombstones, StateFileStatus& status);
 
@@ -165,8 +167,8 @@ public:
                                        const QString& backupDirName,
                                        const QString& destDirName);
 
-    // Acquire .state.lock and prune only candidateOrphans whose <code>/<code>.desktop is STILL absent on disk.
-    static bool prunePendingDeletesIfDesktopMissing(const QString& libraryDir,
+    // Acquire .state.lock and prune only candidateOrphans whose directory is confirmed absent after recovery.
+    static bool prunePendingDeletesIfDirectoryMissing(const QString& libraryDir,
                                                     const QSet<QString>& candidateOrphans,
                                                     QMap<QString, bool>* outMap,
                                                     StateFileStatus* outStatus);

@@ -977,7 +977,7 @@ bool DeletionStateStore::writeImportSwapJournal(const QString& journalPath,
     return writeAtomically(journalPath, QJsonDocument(obj).toJson(QJsonDocument::Compact));
 }
 
-bool DeletionStateStore::prunePendingDeletesIfDesktopMissing(const QString& libraryDir,
+bool DeletionStateStore::prunePendingDeletesIfDirectoryMissing(const QString& libraryDir,
                                                              const QSet<QString>& candidateOrphans,
                                                              QMap<QString, bool>* outMap,
                                                              StateFileStatus* outStatus) {
@@ -998,10 +998,8 @@ bool DeletionStateStore::prunePendingDeletesIfDesktopMissing(const QString& libr
     const QDir root(libraryDir);
     for (const QString& code : candidateOrphans) {
         if (!current.contains(code)) continue;
-        // Recheck desktop existence while holding .state.lock so a game added by another instance
-        // between scan and lock acquisition is never pruned.
-        const QString desktopPath = root.filePath(code + QLatin1Char('/') + code + QStringLiteral(".desktop"));
-        if (!QFileInfo::exists(desktopPath)) {
+        if (confirmedMissing(root.filePath(code)) && confirmedMissing(restorePath(root, code))
+            && root.entryList({"." + code + ".bak-*"}, QDir::Hidden | QDir::Dirs).isEmpty()) {
             current.remove(code);
             changed = true;
         }
@@ -1040,6 +1038,67 @@ bool DeletionStateStore::prunePendingDeletesIfDesktopMissing(const QString& libr
     if (outMap) *outMap = std::move(current);
     if (outStatus) *outStatus = {};
     return true;
+}
+
+QStringList DeletionStateStore::retireGames(const QString& libraryDir, const QStringList& codes,
+                                           bool pendingOnly, StateFileStatus& status) {
+    const QDir root(libraryDir);
+    QStringList removed, retired;
+    bool busy = false;
+    withStateLockAndFreshDeletionState(libraryDir, [&](const FreshDeletionSnapshot& state) {
+        if (state.isUnavailable()) {
+            status = state.tombstonesStatus.isUnavailable() ? state.tombstonesStatus : state.pendingDeletesStatus;
+            return false;
+        }
+        QSet<QString> seen;
+        if (!pendingOnly && !parseCodeSetFile(seenCodesFilePath(libraryDir), QStringLiteral("seen"), &seen, &status))
+            return false;
+        QSet<QString> eligible;
+        QSet<QString> uncheckedCodes;
+        for (const auto& code : codes) {
+            if (!isDeletionTrackableCode(code) || state.pendingDeletes.contains(code) != pendingOnly
+                || seen.contains(code) || !confirmedMissing(restorePath(root, code))
+                || !root.entryList({"." + code + ".bak-*"}, QDir::Hidden | QDir::Dirs).isEmpty()) continue;
+            bool unchecked = false;
+            if (!selectionContains(libraryDir, code, unchecked)) continue;
+            const auto path = root.filePath(code);
+            if (!confirmedMissing(path) && directoryId(path).isEmpty()) continue;
+            if (unchecked) uncheckedCodes.insert(code);
+            eligible.insert(code);
+        }
+        if (eligible.isEmpty() || !mutateTombstonesAlreadyLocked(libraryDir, eligible, {}, nullptr, &status))
+            return false;
+        QSet<QString> undoTombstones;
+        for (const auto& code : eligible) {
+            const auto path = root.filePath(code);
+            const auto hidden = root.filePath(".deleted-" + code + "-" + QUuid::createUuid().toString(QUuid::Id128));
+            const bool unchecked = uncheckedCodes.contains(code);
+            const bool exists = !confirmedMissing(path);
+            if (exists && (!allowWriteForPath(hidden) || !QDir().rename(path, hidden))) {
+                if (!state.tombstones.contains(code)) undoTombstones.insert(code);
+                continue;
+            }
+            if ((unchecked && !mutateUnselectedCodesUnlocked(libraryDir, {}, {code}))
+                || (pendingOnly && !mutatePendingDeletesAlreadyLocked(libraryDir, {}, {code}, nullptr, &status))) {
+                if (unchecked) mutateUnselectedCodesUnlocked(libraryDir, {code}, {});
+                if (exists && !QDir().rename(hidden, path)) {
+                    status.error = QStringLiteral("Recovery copy retained at %1").arg(hidden);
+                } else if (!state.tombstones.contains(code)) {
+                    undoTombstones.insert(code);
+                }
+                continue;
+            }
+            QFile::remove(root.filePath(".restore-hold-" + code));
+            removed.append(code);
+            if (exists) retired.append(hidden);
+        }
+        // Undo only this batch's newly written intent, before another reader sees it.
+        return undoTombstones.isEmpty()
+            || mutateTombstonesAlreadyLocked(libraryDir, {}, undoTombstones, nullptr, &status);
+    }, &busy);
+    if (busy) setBusyStatus(&status);
+    for (const auto& path : retired) QDir(path).removeRecursively();
+    return removed;
 }
 
 void DeletionStateStore::reconcileExisting(const QString& libraryDir, const QSet<QString>& candidates,

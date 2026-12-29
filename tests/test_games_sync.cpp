@@ -12,6 +12,8 @@
 #include "tasks/SaveTasks.h"
 #include "tasks/SyncTasks.h"
 
+#include <QSemaphore>
+#include <future>
 #include <QLockFile>
 #include <QMutex>
 #include <QThread>
@@ -4041,7 +4043,7 @@ private slots:
         }
 
         // Pass BOTH as candidate orphans -> under lock, ONLY codeMissing is pruned; codePresent survives!
-        QVERIFY(DeletionStateStore::prunePendingDeletesIfDesktopMissing(
+        QVERIFY(DeletionStateStore::prunePendingDeletesIfDirectoryMissing(
             libDir, {codeMissing, codePresent}, &mapOut, &st));
         QVERIFY(!mapOut.contains(codeMissing));
         QVERIFY(mapOut.contains(codePresent));
@@ -4192,6 +4194,38 @@ hakchi() {
         QCOMPARE(lib.deleteGames({code}, {}).deletedNow, QStringList{code});
     }
 
+    void testFailedRetirementDoesNotLeaveIntent() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const auto root = tmp.path();
+        const QString bad = "CLV-U-BAD", good = "CLV-U-GOOD", prior = "CLV-U-PRIOR";
+        for (const auto& code : {bad, good, prior}) QVERIFY(QDir().mkpath(tmp.filePath(code)));
+        const auto selection = DeletionStateStore::selectionFilePath(root);
+        QFile file(selection);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("invalid");
+        file.close();
+        StateFileStatus status;
+        QVERIFY(DeletionStateStore::retireGames(root, {bad}, false, status).isEmpty());
+        QVERIFY(!QFile::exists(DeletionStateStore::tombstonesFilePath(root)));
+        QVERIFY(file.remove());
+        QVERIFY(DeletionStateStore::mutateTombstones(root, {prior}, {}, nullptr, nullptr));
+        struct Reset {
+            ~Reset() { DeletionStateStore::setWriteHookForTesting({}); }
+        } reset;
+        DeletionStateStore::setWriteHookForTesting([&](const QString& path) {
+            return !path.startsWith(tmp.filePath(".deleted-" + bad + "-"))
+                && !path.startsWith(tmp.filePath(".deleted-" + prior + "-"));
+        });
+        QCOMPARE(DeletionStateStore::retireGames(root, {bad, good, prior}, false, status), QStringList{good});
+        QSet<QString> stored;
+        QVERIFY(DeletionStateStore::readTombstones(root, &stored, &status));
+        QCOMPARE(stored, (QSet<QString>{good, prior}));
+        QVERIFY(QDir(tmp.filePath(bad)).exists());
+        QVERIFY(QDir(tmp.filePath(prior)).exists());
+        QVERIFY(!QDir(tmp.filePath(good)).exists());
+    }
+
     void testRestorePreservesReplacementAndSelection_data() {
         QTest::addColumn<QString>("failure");
         QTest::newRow("selection write") << QString("selection");
@@ -4301,6 +4335,70 @@ hakchi() {
         QFile rom(dest + "/file.rom");
         QVERIFY(rom.open(QIODevice::ReadOnly));
         QCOMPARE(rom.readAll(), QByteArray("replacement"));
+    }
+
+    void testPendingDirectoryWithoutDesktopSurvives() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QMap<QString, bool> original{{"CLV-U-A", true}, {"CLV-U-B", false}};
+        for (const auto& code : original.keys()) QVERIFY(QDir().mkpath(tmp.filePath(code)));
+        QVERIFY(DeletionStateStore::mutatePendingDeletes(tmp.path(), original, {}, nullptr, nullptr));
+        GameLibrary lib(LibraryRole::PcLibrary, tmp.path());
+        lib.reload();
+        for (const auto& code : original.keys()) {
+            QVERIFY(lib.isPendingDelete(code));
+            QCOMPARE(lib.pendingDeletePreviousSelection(code), original.value(code));
+            QVERIFY(QDir().rmdir(tmp.filePath(code)));
+        }
+        lib.reload();
+        QVERIFY(lib.pendingDeleteCodes().isEmpty());
+    }
+
+    void testReconcileAfterConcurrentDeletion() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString root = tmp.path();
+        const QString code = "CLV-U-RACE";
+        QVERIFY(QDir().mkpath(tmp.filePath(code)));
+        DesktopFile df;
+        df.code = df.name = code;
+        df.exec = "/bin/sh";
+        QVERIFY(df.saveToFile(tmp.filePath(code + "/" + code + ".desktop"), false, false));
+        QSemaphore durable, resume;
+        struct Reset {
+            ~Reset() { DeletionStateStore::setWriteHookForTesting({}); }
+        } reset;
+        DeletionStateStore::setWriteHookForTesting([&](const QString& path) {
+            if (path == DeletionStateStore::tombstonesBackupPath(root)) {
+                durable.release();
+                return resume.tryAcquire(1, 5000);
+            }
+            return true;
+        });
+        auto deleting = std::async(std::launch::async, [&]() {
+            GameLibrary lib(LibraryRole::PcLibrary, root);
+            lib.setIncludeOriginalGames(false);
+            lib.reload();
+            return lib.deleteGames({code}, {}).deletedNow;
+        });
+        QVERIFY(durable.tryAcquire(1, 5000));
+        QLockFile competing(DeletionStateStore::lockFilePath(root));
+        const bool held = !competing.tryLock(0);
+        if (!held) competing.unlock();
+        const bool visible = QDir(tmp.filePath(code)).exists();
+        resume.release();
+        QCOMPARE(deleting.get(), QStringList{code});
+        QVERIFY(held && visible);
+        DeletionStateStore::setWriteHookForTesting({});
+        // Simulate a caller that completed its scan while the game was still visible.
+        QSet<QString> stale{code};
+        StateFileStatus status;
+        DeletionStateStore::reconcileExisting(root, {code}, stale, status);
+        QVERIFY(stale.contains(code));
+        GameLibrary reopened(LibraryRole::PcLibrary, root);
+        reopened.reload();
+        QVERIFY(reopened.isTombstoned(code));
+        QVERIFY(!reopened.findByCode(code));
     }
 };
 
