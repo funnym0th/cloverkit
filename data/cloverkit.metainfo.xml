@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.funnym0th.cloverkit</id>
+  <name>CloverKit</name>
+  <summary>Manage NES and SNES Classic consoles</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <developer id="io.github.funnym0th">
+    <name>funnym0th</name>
+  </developer>
+
+  <description>
+    <p>
+      CloverKit is a native Linux desktop manager for NES Classic, Famicom Mini,
+      Famicom Mini Shonen Jump, SNES Classic, and Super Famicom Mini consoles
+      running hakchi. It communicates over USB FEL and SSH/RNDIS without Wine,
+      Mono, or .NET.
+    </p>
+    <ul>
+      <li>Manage built-in and custom games with differential sync and folder splitting</li>
+      <li>Prepare USB-HOST drives without a console connected</li>
+      <li>Install, repair, reset, and back up custom kernels and NAND partitions</li>
+      <li>Browse and install .hmod packages and edit console settings</li>
+      <li>Export, import, and delete in-game SRAM saves and suspend slots individually</li>
+      <li>Forward console controllers over SSH to /dev/uinput</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">cloverkit.desktop</launchable>
+
+  <categories>
+    <category>Game</category>
+    <category>Utility</category>
+  </categories>
+
+  <url type="homepage">https://github.com/funnym0th/cloverkit</url>
+  <url type="bugtracker">https://github.com/funnym0th/cloverkit/issues</url>
+  <url type="vcs-browser">https://github.com/funnym0th/cloverkit</url>
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>Games view with built-in game selected</caption>
+      <image>https://raw.githubusercontent.com/funnym0th/cloverkit/v0.1.2/docs/screenshots/games-original.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Games view with custom game and compatibility warning</caption>
+      <image>https://raw.githubusercontent.com/funnym0th/cloverkit/v0.1.2/docs/screenshots/games-custom-warning.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Console info and storage view</caption>
+      <image>https://raw.githubusercontent.com/funnym0th/cloverkit/v0.1.2/docs/screenshots/console.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Installed modules view</caption>
+      <image>https://raw.githubusercontent.com/funnym0th/cloverkit/v0.1.2/docs/screenshots/mods.png</image>
+    </screenshot>
+  </screenshots>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.1.2" date="2026-12-28">
+      <url type="details">https://github.com/funnym0th/cloverkit/releases/tag/v0.1.2</url>
+    </release>
+    <release version="0.1.1" date="2026-12-28">
+      <url type="details">https://github.com/funnym0th/cloverkit/releases/tag/v0.1.1</url>
+    </release>
+    <release version="0.1.0" date="2026-12-27">
+      <url type="details">https://github.com/funnym0th/cloverkit/releases/tag/v0.1.0</url>
+    </release>
+  </releases>
+</component>

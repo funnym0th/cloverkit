@@ -160,6 +160,7 @@ add_test(NAME test_games_sync COMMAND test_games_sync)
 include(GNUInstallDirs)
 install(TARGETS cloverkit RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES data/cloverkit.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(FILES data/cloverkit.metainfo.xml DESTINATION ${CMAKE_INSTALL_DATADIR}/metainfo)
 install(FILES data/icons/cloverkit.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
 install(FILES udev/99-hakchi.rules DESTINATION ${CMAKE_INSTALL_DATADIR}/cloverkit/udev)
 option(CLOVERKIT_INSTALL_UDEV_RULES "Install udev rules to <prefix>/lib/udev/rules.d" ON)
@@ -204,6 +205,7 @@ set(CPACK_RPM_EXCLUDE_FROM_AUTO_FILELIST_ADDITION
     /usr/lib/udev
     /usr/lib/udev/rules.d
     /usr/share/applications
+    /usr/share/metainfo
     /usr/share/icons
     /usr/share/icons/hicolor
     /usr/share/icons/hicolor/scalable
