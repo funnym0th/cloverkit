@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/ConsoleTypes.h"
+#include "games/DeletionState.h"
 #include "games/DesktopFile.h"
 
 #include <QImage>
@@ -30,12 +31,20 @@ struct CoverOptions {
     bool centerThumbnail = false;
 };
 
+struct DeleteGamesResult {
+    QStringList deletedNow;
+    QStringList markedPending;
+    QStringList failed;
+    bool tombstoneStateDamaged = false;
+};
+
 class GameLibrary : public QObject {
     Q_OBJECT
 
 public:
-    explicit GameLibrary(QString libraryDir = {}, QObject* parent = nullptr);
+    explicit GameLibrary(LibraryRole role, QString libraryDir = {}, QObject* parent = nullptr);
 
+    LibraryRole role() const { return role_; }
     QString libraryDir() const { return libraryDir_; }
     QString cacheDir() const;
     void setLibraryDir(const QString& dir);
@@ -85,17 +94,51 @@ public:
     bool setCoverImage(const QString& code, const QString& imagePath);
     bool setCoverImage(const QString& code, const QImage& image);
     bool clearCoverImage(const QString& code);
+
+    // Explicit deletion intent:
+    // - deleteGames(): user deletion (follows seen/unseen policy; writes tombstones for unseen)
+    // - finalizePendingDeletes(): post-sync cleanup (writes tombstones before removing files)
+    // - removeGame()/removeGames(): internal removal (never writes tombstones)
+    DeleteGamesResult deleteGames(const QStringList& codes,
+                                  const QSet<QString>& currentlyOnConsole = {});
+    int finalizePendingDeletes(const QStringList& codes);
     bool removeGame(const QString& code);
     int removeGames(const QStringList& codes);
+
     void setSelected(const QString& code, bool selected, bool persist = true);
     void saveSelectionState() const;
 
     bool isPendingDelete(const QString& code) const;
     QStringList pendingDeleteCodes() const;
+    QSet<QString> pendingDeleteCodeSet() const;
     bool pendingDeletePreviousSelection(const QString& code, bool fallback = true) const;
     void setPendingDelete(const QString& code, bool pending, bool prevSelected = true);
     bool cancelPendingDelete(const QString& code);
     void clearPendingDeletes(const QStringList& codes);
+    bool isPendingDeleteStateDamaged() const { return pendingDeletesStatus_.damaged; }
+    bool hasPendingDeleteBackup() const;
+    bool restorePendingDeleteBackup();
+    bool resetPendingDeleteState();
+
+    // Library-wide tombstones (.deleted.json)
+    bool isTombstoned(const QString& code) const;
+    const QSet<QString>& tombstonedCodes() const { return tombstones_; }
+    bool clearTombstones(const QSet<QString>& codes);
+    bool isTombstoneStateDamaged() const { return tombstonesStatus_.damaged; }
+    QString tombstoneStateError() const { return tombstonesStatus_.error; }
+    bool hasTombstoneBackup() const;
+    bool restoreTombstoneBackup();
+    bool resetTombstoneState();
+
+    // Seen-on-console code union (.seen_codes.json)
+    bool isSeenCode(const QString& code) const;
+    const QSet<QString>& seenCodes() const { return seenCodes_; }
+    bool recordSeenCodes(const QSet<QString>& remoteCodes);
+    bool isSeenCodesStateDamaged() const { return seenCodesStatus_.damaged; }
+    QString seenCodesStateError() const { return seenCodesStatus_.error; }
+    bool hasSeenCodesBackup() const;
+    bool restoreSeenCodesBackup();
+    bool resetSeenCodesState();
 
     // 1:1 with Hakchi2-CE SnesGame.MakeSfrom
     static QByteArray convertSnesRomToSfrom(const QByteArray& rawRomNoHeader, uint8_t* outSaveCount = nullptr);
@@ -114,13 +157,21 @@ private:
     void loadOriginalGames();
     void loadSelectionState();
     void loadPendingDeletes();
-    void savePendingDeletes() const;
+    void loadTombstones();
+    void loadSeenCodes();
+    void reconcileTombstoneInvariant();
 
+    LibraryRole role_ = LibraryRole::PcLibrary;
     QString libraryDir_;
     QString customPatchesDir_;
     core::ConsoleType consoleType_ = core::ConsoleType::SNES_USA;
     QSet<QString> remoteBinaries_;
     QMap<QString, bool> pendingDeletes_;
+    StateFileStatus pendingDeletesStatus_;
+    QSet<QString> tombstones_;
+    StateFileStatus tombstonesStatus_;
+    QSet<QString> seenCodes_;
+    StateFileStatus seenCodesStatus_;
     bool includeOriginalGames_ = true;
     bool autoPatchOnImport_ = true;
     CoverOptions coverOptions_;

@@ -202,7 +202,7 @@ QString folderNameForIndex(int gameIndex, int totalSelected, int maxPerFolder) {
 QVector<SyncFileInfo> SyncTasks::buildLocalSyncSet(const games::GameLibrary& library, const SyncOptions& opts) {
     QVector<const games::GameEntry*> selectedGames;
     for (const auto& g : library.games()) {
-        if (g.selected) selectedGames.push_back(&g);
+        if (g.selected && !library.isPendingDelete(g.code)) selectedGames.push_back(&g);
     }
 
     const int totalSelected = selectedGames.size();
@@ -278,23 +278,30 @@ QVector<SyncFileInfo> SyncTasks::buildLocalSyncSet(const games::GameLibrary& lib
     return set;
 }
 
-QSet<QString> SyncTasks::listRemoteGameCodes(core::HakchiManager* mgr) {
+QSet<QString> SyncTasks::listRemoteGameCodes(core::HakchiManager* mgr, bool* okOut) {
+    if (okOut) *okOut = false;
     QSet<QString> codes;
     if (!mgr || !mgr->shell()->isOnline()) return codes;
 
     const QString remotePath = mgr->info().remoteGameSyncPath;
     const QString cmd = QStringLiteral(
-        R"sh(find %1 -name 'CLV-*.desktop' -exec basename {} .desktop \; 2>/dev/null)sh")
+        R"sh(if [ -d %1 ]; then find %1 -name 'CLV-*.desktop' -exec basename {} .desktop \; 2>/dev/null; fi)sh")
         .arg(core::escapeShellArg(remotePath));
 
     try {
-        const QString out = mgr->shell()->executeSimple(cmd, 4000, false);
+        QByteArray outBytes;
+        const int rc = mgr->shell()->execute(cmd, {}, &outBytes, nullptr, 4000, false);
+        if (rc != 0 || !mgr->shell()->isOnline()) {
+            return codes;
+        }
+        const QString out = QString::fromUtf8(outBytes);
         for (const QString& line : out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
             const QString code = line.trimmed();
             if (code.startsWith(QStringLiteral("CLV-"))) {
                 codes.insert(code);
             }
         }
+        if (okOut) *okOut = true;
     } catch (...) {
     }
     return codes;
@@ -425,18 +432,63 @@ bool SyncTasks::cacheOriginalBoxArt(core::HakchiManager* mgr,
     return true;
 }
 
+int SyncTasks::importStagedGamesDirectory(const QString& stagingDir,
+                                          const QString& libraryDir,
+                                          bool onlyMissing,
+                                          const QSet<QString>& skipCodes) {
+    int importedCount = 0;
+    QDir().mkpath(libraryDir);
+    // Include QDir::Hidden so `.storage/` subdirectories are never skipped!
+    QDirIterator it(stagingDir, QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        QString dirPath = it.next();
+        QFileInfo dirInfo(dirPath);
+        if (dirInfo.isSymLink()) continue;
+
+        QString dirName = dirInfo.fileName();
+        // Skip folder entries (CLV-S-*), stock built-in games (CLV-P-*), and explicitly skipped codes
+        if (!games::isDeletionTrackableCode(dirName) || skipCodes.contains(dirName)) {
+            continue;
+        }
+        if (!QFile::exists(QDir(dirPath).filePath(dirName + QStringLiteral(".desktop")))) continue;
+
+        QString destDir = QDir(libraryDir).filePath(dirName);
+        if (onlyMissing && QDir(destDir).exists()) {
+            continue;
+        }
+        QDir(destDir).removeRecursively();
+        if (QDir().rename(dirPath, destDir)) {
+            ++importedCount;
+        } else {
+            QDir().mkpath(destDir);
+            QDirIterator copyIt(dirPath, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
+            while (copyIt.hasNext()) {
+                QString srcFile = copyIt.next();
+                QString rel = QDir(dirPath).relativeFilePath(srcFile);
+                QString dstFile = QDir(destDir).filePath(rel);
+                QDir().mkpath(QFileInfo(dstFile).absolutePath());
+                QFile::copy(srcFile, dstFile);
+            }
+            ++importedCount;
+        }
+    }
+    return importedCount;
+}
+
 bool SyncTasks::importGamesFromConsole(core::HakchiManager* mgr,
                                        games::GameLibrary* library,
                                        core::TaskContext& ctx,
-                                       bool onlyMissing) {
+                                       bool onlyMissing,
+                                       const QSet<QString>& skipCodes) {
     if (!library) return false;
-    return importGamesFromConsole(mgr, library->libraryDir(), ctx, onlyMissing);
+    return importGamesFromConsole(mgr, library->libraryDir(), ctx, onlyMissing, skipCodes);
 }
 
 bool SyncTasks::importGamesFromConsole(core::HakchiManager* mgr,
                                        const QString& libraryDir,
                                        core::TaskContext& ctx,
-                                       bool onlyMissing) {
+                                       bool onlyMissing,
+                                       const QSet<QString>& skipCodes) {
     if (!mgr->shell()->isOnline()) {
         ctx.log(QStringLiteral("Console is not connected."));
         return false;
@@ -511,43 +563,7 @@ bool SyncTasks::importGamesFromConsole(core::HakchiManager* mgr,
         return false;
     }
 
-    int importedCount = 0;
-    // Include QDir::Hidden so `.storage/` subdirectories are never skipped!
-    QDirIterator it(stagingDir, QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
-    while (it.hasNext()) {
-        QString dirPath = it.next();
-        QFileInfo dirInfo(dirPath);
-        if (dirInfo.isSymLink()) continue;
-
-        QString dirName = dirInfo.fileName();
-        // Skip folder entries (CLV-S-*) and stock built-in games (CLV-P-*)
-        if (!dirName.startsWith(QStringLiteral("CLV-"))
-            || dirName.startsWith(QStringLiteral("CLV-S-"))
-            || dirName.startsWith(QStringLiteral("CLV-P-"))) {
-            continue;
-        }
-        if (!QFile::exists(QDir(dirPath).filePath(dirName + QStringLiteral(".desktop")))) continue;
-
-        QString destDir = QDir(libraryDir).filePath(dirName);
-        if (onlyMissing && QDir(destDir).exists()) {
-            continue;
-        }
-        QDir(destDir).removeRecursively();
-        if (QDir().rename(dirPath, destDir)) {
-            ++importedCount;
-        } else {
-            QDir().mkpath(destDir);
-            QDirIterator copyIt(dirPath, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
-            while (copyIt.hasNext()) {
-                QString srcFile = copyIt.next();
-                QString rel = QDir(dirPath).relativeFilePath(srcFile);
-                QString dstFile = QDir(destDir).filePath(rel);
-                QDir().mkpath(QFileInfo(dstFile).absolutePath());
-                QFile::copy(srcFile, dstFile);
-            }
-            ++importedCount;
-        }
-    }
+    const int importedCount = importStagedGamesDirectory(stagingDir, libraryDir, onlyMissing, skipCodes);
 
     QDir(stagingDir).removeRecursively();
     ctx.log(QStringLiteral("Imported %1 custom game(s) from console.").arg(importedCount));
@@ -611,31 +627,27 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
         QHash<QString, SyncFileInfo> remoteByPath;
         for (const auto& f : remoteSet) remoteByPath.insert(f.relativePath, f);
 
-        // 1. Remove ONLY custom games that are explicitly unchecked in the local library
-        QStringList uncheckedCodes;
-        for (const auto& g : library.games()) {
-            if (!g.isOriginal && !g.selected) {
-                uncheckedCodes << g.code;
-            }
-        }
-        if (!uncheckedCodes.isEmpty()) {
-            ctx.setStatus(QStringLiteral("Removing %1 unchecked game(s)...").arg(uncheckedCodes.size()));
+        // 1. Remove explicitly listed custom games: unchecked + pending deletion + tombstoned
+        const QStringList removalCodes = games::computeConsoleRemovalCodes(
+            library.games(), library.pendingDeleteCodeSet(), library.tombstonedCodes());
+        if (!removalCodes.isEmpty()) {
+            ctx.setStatus(QStringLiteral("Removing %1 game(s)...").arg(removalCodes.size()));
             QStringList namePreds;
-            namePreds.reserve(uncheckedCodes.size());
-            for (const QString& code : uncheckedCodes) {
+            namePreds.reserve(removalCodes.size());
+            for (const QString& code : removalCodes) {
                 namePreds << QStringLiteral("-name %1").arg(core::escapeShellArg(code));
             }
             const QString rmCmd = QStringLiteral(R"sh(find %1 \( %2 \) -exec rm -rf {} + 2>/dev/null || true)sh")
                                       .arg(escapedUploadPath, namePreds.join(QStringLiteral(" -o ")));
             const int rmRc = mgr->shell()->execute(rmCmd, {}, nullptr, nullptr, 15000, false);
             if (rmRc != 0) {
-                ctx.log(QStringLiteral("Warning: failed to remove one or more unchecked games (exit %1).").arg(rmRc));
+                ctx.log(QStringLiteral("Warning: failed to remove one or more games (exit %1).").arg(rmRc));
             }
         }
 
         // 1b. Move games on-console when only their folder index changed (avoids full ROM re-upload)
-        // Map "<code >" -> "<folder>" from remoteSet (skipping CLV-S-* / CLV-P-* / unchecked games)
-        const QSet<QString> uncheckedSet(uncheckedCodes.begin(), uncheckedCodes.end());
+        // Map "<code>" -> "<folder>" from remoteSet (skipping CLV-S-* / CLV-P-* / unchecked / pending / tombstoned)
+        const QSet<QString> removalSet(removalCodes.begin(), removalCodes.end());
         QHash<QString, QString> remoteFolderByCode;
         QHash<QString, QHash<QString, SyncFileInfo>> remoteFilesByGame;
         for (const auto& rf : remoteSet) {
@@ -644,10 +656,7 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
             if (parts.size() < 4 || parts[0] != QStringLiteral(".")) continue;
             const QString& folder = parts[1];
             const QString& code = parts[2];
-            if (!code.startsWith(QStringLiteral("CLV-"))
-                || code.startsWith(QStringLiteral("CLV-S-"))
-                || code.startsWith(QStringLiteral("CLV-P-"))
-                || uncheckedSet.contains(code)) {
+            if (!games::isDeletionTrackableCode(code) || removalSet.contains(code)) {
                 continue;
             }
             if (!remoteFolderByCode.contains(code)) {

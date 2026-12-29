@@ -1050,7 +1050,7 @@ void UsbDriveDialog::reloadAllFolders() {
         const QString folderPath = QDir(gamesBaseDir_).filePath(folderName);
         games::GameLibrary* lib = existingByPath.take(folderPath);
         if (!lib) {
-            lib = new games::GameLibrary(folderPath, this);
+            lib = new games::GameLibrary(games::LibraryRole::UsbLibrary, folderPath, this);
             {
                 QSignalBlocker blocker(lib);
                 lib->setIncludeOriginalGames(false);
@@ -1689,7 +1689,7 @@ void UsbDriveDialog::importFiles(const QStringList& files) {
         auto getWorkerLib = [&](const QString& folderPath) -> games::GameLibrary& {
             auto it = workerLibs.find(folderPath);
             if (it == workerLibs.end()) {
-                auto lib = std::make_shared<games::GameLibrary>(folderPath);
+                auto lib = std::make_shared<games::GameLibrary>(games::LibraryRole::UsbLibrary, folderPath);
                 lib->setIncludeOriginalGames(false);
                 lib->setConsoleType(core::ConsoleType::Unknown);
                 lib->setCoverOptions(coverOpts);
@@ -1853,7 +1853,7 @@ void UsbDriveDialog::runCompressOperation(const QVector<SelectedGameRef>& target
         auto getWorkerLib = [&](const QString& folderPath) -> games::GameLibrary& {
             auto it = workerLibs.find(folderPath);
             if (it == workerLibs.end()) {
-                auto lib = std::make_shared<games::GameLibrary>(folderPath);
+                auto lib = std::make_shared<games::GameLibrary>(games::LibraryRole::UsbLibrary, folderPath);
                 lib->setIncludeOriginalGames(false);
                 lib->setConsoleType(core::ConsoleType::Unknown);
                 lib->setCoverOptions(coverOpts);

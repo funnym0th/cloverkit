@@ -1538,14 +1538,22 @@ void GamesPage::onRemoveClicked() {
     }
     if (customCodes.isEmpty()) return;
 
-    QStringList onConsoleCodes;
-    QStringList localOnlyCodes;
-    for (const QString& code : customCodes) {
-        if (consoleOnline_ && remoteSyncedCodes_.contains(code)) {
-            onConsoleCodes.append(code);
-        } else {
-            localOnlyCodes.append(code);
-        }
+    const QSet<QString> currentlyOnConsole = consoleOnline_ ? remoteSyncedCodes_ : QSet<QString>{};
+    const games::DeletePlan plan = games::planDeletions(
+        library_->games(),
+        customCodes,
+        library_->seenCodes(),
+        library_->isSeenCodesStateDamaged(),
+        currentlyOnConsole);
+    if (plan.deleteNowCodes.isEmpty() && plan.markPendingCodes.isEmpty()) return;
+
+    if (library_->isTombstoneStateDamaged() && !plan.deleteNowCodes.isEmpty()) {
+        QMessageBox::warning(
+            this,
+            QStringLiteral("Unreadable Deletion History"),
+            QStringLiteral("The deletion history file (.deleted.json) could not be read. "
+                           "Restore its backup or reset it before deleting local-only games."));
+        return;
     }
 
     QString text;
@@ -1558,17 +1566,19 @@ void GamesPage::onRemoveClicked() {
     }
 
     QStringList infoParts;
-    if (!onConsoleCodes.isEmpty() && !localOnlyCodes.isEmpty()) {
+    if (!plan.markPendingCodes.isEmpty() && !plan.deleteNowCodes.isEmpty()) {
         infoParts << QStringLiteral(
-            "%1 game(s) are currently on the console and will be removed from the console on the next Synchronize, "
-            "then deleted from your library once sync succeeds. %2 local-only game(s) will be deleted immediately.")
-            .arg(onConsoleCodes.size())
-            .arg(localOnlyCodes.size());
-    } else if (!onConsoleCodes.isEmpty()) {
+            "%1 game(s) will be marked for deletion and removed from the console on the next Synchronize, "
+            "then deleted from your library once sync succeeds. %2 game(s) will be deleted immediately.")
+            .arg(plan.markPendingCodes.size())
+            .arg(plan.deleteNowCodes.size());
+    } else if (!plan.markPendingCodes.isEmpty()) {
         infoParts << QStringLiteral(
-            "%1 game(s) currently on the console will be removed from the console on the next Synchronize "
-            "and deleted from your library once sync succeeds.")
-            .arg(onConsoleCodes.size());
+            "%1 game(s) will be marked for deletion and removed from the console on the next Synchronize, "
+            "then deleted from your library once sync succeeds.")
+            .arg(plan.markPendingCodes.size());
+    } else {
+        infoParts << QStringLiteral("%1 game(s) will be deleted immediately.").arg(plan.deleteNowCodes.size());
     }
     infoParts << QStringLiteral("Your original ROM files are not affected. Edited metadata and box art will also be deleted.");
 
@@ -1583,20 +1593,19 @@ void GamesPage::onRemoveClicked() {
     box.exec();
     if (box.clickedButton() != deleteBtn) return;
 
-    if (!onConsoleCodes.isEmpty()) {
-        for (const QString& code : onConsoleCodes) {
-            const auto* entry = library_->findByCode(code);
-            const bool prevSelected = entry ? entry->selected : true;
-            library_->setSelected(code, false, false);
-            library_->setPendingDelete(code, true, prevSelected);
-        }
-        library_->saveSelectionState();
-    }
-    if (!localOnlyCodes.isEmpty()) {
-        library_->removeGames(localOnlyCodes);
-    }
-    if (!onConsoleCodes.isEmpty() && localOnlyCodes.isEmpty()) {
-        rebuildList();
+    const games::DeleteGamesResult res = library_->deleteGames(customCodes, currentlyOnConsole);
+    if (res.tombstoneStateDamaged) {
+        QMessageBox::warning(
+            this,
+            QStringLiteral("Unreadable Deletion History"),
+            QStringLiteral("The deletion history file (.deleted.json) could not be read. No files were deleted."));
+    } else if (!res.failed.isEmpty()) {
+        QMessageBox::warning(
+            this,
+            QStringLiteral("Delete Failed"),
+            QStringLiteral("Could not delete %1 game(s): %2")
+                .arg(res.failed.size())
+                .arg(res.failed.join(QStringLiteral(", "))));
     }
 }
 

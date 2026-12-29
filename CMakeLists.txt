@@ -29,6 +29,8 @@ add_library(hakchi_core STATIC
     src/core/TaskRunner.cpp
     src/games/DesktopFile.h
     src/games/DesktopFile.cpp
+    src/games/DeletionState.h
+    src/games/DeletionState.cpp
     src/games/CartDatabase.h
     src/games/CartDatabase.cpp
     src/games/CoreRegistry.h

@@ -42,8 +42,9 @@ public:
     static QVector<SyncFileInfo> buildLocalSyncSet(const games::GameLibrary& library,
                                                    const SyncOptions& opts = {});
 
-    // 100% read-only: list CLV-* game codes currently installed on the console (fast .desktop scan)
-    static QSet<QString> listRemoteGameCodes(core::HakchiManager* mgr);
+    // 100% read-only: list CLV-* game codes currently installed on the console (fast .desktop scan).
+    // When okOut is non-null, sets *okOut = true only after a complete, successful remote listing.
+    static QSet<QString> listRemoteGameCodes(core::HakchiManager* mgr, bool* okOut = nullptr);
 
     // 100% read-only: stat files for custom games currently installed on the console
     static RemoteGameFiles listRemoteGameFiles(core::HakchiManager* mgr);
@@ -57,15 +58,23 @@ public:
                                     games::GameLibrary* library,
                                     core::TaskContext& ctx);
 
+    // Import extracted CLV-* game folders from a staging directory into libraryDir, skipping skipCodes.
+    static int importStagedGamesDirectory(const QString& stagingDir,
+                                          const QString& libraryDir,
+                                          bool onlyMissing = false,
+                                          const QSet<QString>& skipCodes = {});
+
     // 100% read-only: pull existing CLV-* games from the connected console into local library
     static bool importGamesFromConsole(core::HakchiManager* mgr,
                                        games::GameLibrary* library,
                                        core::TaskContext& ctx,
-                                       bool onlyMissing = false);
+                                       bool onlyMissing = false,
+                                       const QSet<QString>& skipCodes = {});
     static bool importGamesFromConsole(core::HakchiManager* mgr,
                                        const QString& libraryDir,
                                        core::TaskContext& ctx,
-                                       bool onlyMissing = false);
+                                       bool onlyMissing = false,
+                                       const QSet<QString>& skipCodes = {});
 
     // Non-destructive sync: uploads checked custom games & links checked originals (never deletes existing console games)
     static bool syncToConsole(core::HakchiManager* mgr,

@@ -344,14 +344,17 @@ QString find7zBinary();
 
 } // namespace
 
-GameLibrary::GameLibrary(QString libraryDir, QObject* parent)
+GameLibrary::GameLibrary(LibraryRole role, QString libraryDir, QObject* parent)
     : QObject(parent),
+      role_(role),
       libraryDir_(std::move(libraryDir)) {
     if (libraryDir_.isEmpty()) {
         libraryDir_ = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/games");
     }
-    QDir().mkpath(libraryDir_);
-    QDir().mkpath(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/patches"));
+    if (role_ == LibraryRole::PcLibrary) {
+        QDir().mkpath(libraryDir_);
+        QDir().mkpath(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/patches"));
+    }
 }
 
 QString GameLibrary::cacheDir() const {
@@ -361,7 +364,9 @@ QString GameLibrary::cacheDir() const {
 void GameLibrary::setLibraryDir(const QString& dir) {
     if (dir.isEmpty() || dir == libraryDir_) return;
     libraryDir_ = dir;
-    QDir().mkpath(libraryDir_);
+    if (role_ == LibraryRole::PcLibrary) {
+        QDir().mkpath(libraryDir_);
+    }
     reload();
 }
 
@@ -460,6 +465,11 @@ void GameLibrary::reload() {
     QDir root(libraryDir_);
     if (!root.exists()) {
         pendingDeletes_.clear();
+        pendingDeletesStatus_ = {};
+        tombstones_.clear();
+        tombstonesStatus_ = {};
+        seenCodes_.clear();
+        seenCodesStatus_ = {};
         emit libraryChanged();
         return;
     }
@@ -503,8 +513,20 @@ void GameLibrary::reload() {
         return a.desktop.name.compare(b.desktop.name, Qt::CaseInsensitive) < 0;
     });
 
-    loadSelectionState();
-    loadPendingDeletes();
+    if (role_ == LibraryRole::PcLibrary) {
+        loadSelectionState();
+        loadPendingDeletes();
+        loadTombstones();
+        loadSeenCodes();
+        reconcileTombstoneInvariant();
+    } else {
+        pendingDeletes_.clear();
+        pendingDeletesStatus_ = {};
+        tombstones_.clear();
+        tombstonesStatus_ = {};
+        seenCodes_.clear();
+        seenCodesStatus_ = {};
+    }
     emit libraryChanged();
 }
 
@@ -1100,7 +1122,25 @@ GameEntry GameLibrary::importRom(const QString& romFilePath,
     }
 
     reload();
-    setSelected(code, true);
+    if (findByCode(code)) {
+        if (role_ == LibraryRole::PcLibrary) {
+            bool stateCleared = false;
+            if (isPendingDelete(code)) {
+                clearPendingDeletes({code});
+                stateCleared = true;
+            }
+            if (isTombstoned(code) && !tombstonesStatus_.damaged) {
+                clearTombstones({code});
+                stateCleared = true;
+            }
+            setSelected(code, true, true);
+            if (stateCleared) {
+                emit libraryChanged();
+            }
+        } else {
+            setSelected(code, true, false);
+        }
+    }
     if (autoCompress) {
         compressGame(code);
     }
@@ -1194,37 +1234,170 @@ bool GameLibrary::clearCoverImage(const QString& code) {
     return true;
 }
 
-bool GameLibrary::removeGame(const QString& code) {
-    auto* entry = findByCode(code);
-    if (!entry || entry->isOriginal || entry->directory.isEmpty()) return false;
-    bool ok = QDir(entry->directory).removeRecursively();
-    if (pendingDeletes_.remove(code) > 0) {
-        savePendingDeletes();
+DeleteGamesResult GameLibrary::deleteGames(const QStringList& codes,
+                                           const QSet<QString>& currentlyOnConsole) {
+    DeleteGamesResult result;
+    if (role_ != LibraryRole::PcLibrary || codes.isEmpty()) {
+        return result;
     }
+
+    // Refresh deletion state from disk so decisions see the latest updates from any instance
+    loadSeenCodes();
+    loadTombstones();
+    loadPendingDeletes();
+
+    const DeletePlan plan = planDeletions(
+        games_, codes, seenCodes_, seenCodesStatus_.damaged, currentlyOnConsole);
+
+    // 1. Never-seen games: write tombstone BEFORE removing files (step 11)
+    if (!plan.deleteNowCodes.isEmpty()) {
+        if (tombstonesStatus_.damaged) {
+            result.tombstoneStateDamaged = true;
+            result.failed.append(plan.deleteNowCodes);
+        } else {
+            const QSet<QString> toTombstone(plan.deleteNowCodes.begin(), plan.deleteNowCodes.end());
+            if (!DeletionStateStore::mutateTombstones(
+                    libraryDir_, toTombstone, {}, &tombstones_, &tombstonesStatus_)) {
+                result.tombstoneStateDamaged = tombstonesStatus_.damaged;
+                result.failed.append(plan.deleteNowCodes);
+            } else {
+                QSet<QString> removedSet;
+                for (const QString& code : plan.deleteNowCodes) {
+                    const auto* entry = findByCode(code);
+                    if (!entry || entry->isOriginal || entry->directory.isEmpty()) {
+                        continue;
+                    }
+                    if (QDir(entry->directory).removeRecursively()) {
+                        result.deletedNow.append(code);
+                        removedSet.insert(code);
+                    } else {
+                        result.failed.append(code);
+                    }
+                }
+                if (!removedSet.isEmpty()) {
+                    if (!pendingDeletesStatus_.damaged) {
+                        DeletionStateStore::mutatePendingDeletes(
+                            libraryDir_, {}, removedSet, &pendingDeletes_, &pendingDeletesStatus_);
+                    }
+                    DeletionStateStore::mutateUnselectedCodes(libraryDir_, {}, removedSet);
+                }
+            }
+        }
+    }
+
+    // 2. Previously seen (or unknown-history) games: keep files, mark pending deletion, unselect
+    if (!plan.markPendingCodes.isEmpty()) {
+        if (pendingDeletesStatus_.damaged) {
+            result.failed.append(plan.markPendingCodes);
+        } else {
+            QMap<QString, bool> toMark;
+            QSet<QString> toUnselect;
+            for (const QString& code : plan.markPendingCodes) {
+                const auto* entry = findByCode(code);
+                if (!entry || entry->isOriginal) continue;
+                toMark.insert(code, entry->selected);
+                toUnselect.insert(code);
+            }
+            if (!toMark.isEmpty()) {
+                if (DeletionStateStore::mutatePendingDeletes(
+                        libraryDir_, toMark, {}, &pendingDeletes_, &pendingDeletesStatus_)) {
+                    DeletionStateStore::mutateUnselectedCodes(libraryDir_, toUnselect, {});
+                    for (const QString& code : plan.markPendingCodes) {
+                        if (toMark.contains(code)) {
+                            result.markedPending.append(code);
+                        }
+                    }
+                } else {
+                    result.failed.append(plan.markPendingCodes);
+                }
+            }
+        }
+    }
+
     reload();
-    saveSelectionState();
-    return ok;
+    return result;
+}
+
+int GameLibrary::finalizePendingDeletes(const QStringList& codes) {
+    if (role_ != LibraryRole::PcLibrary || codes.isEmpty()) {
+        return 0;
+    }
+
+    loadTombstones();
+    loadPendingDeletes();
+    if (tombstonesStatus_.damaged || pendingDeletesStatus_.damaged) {
+        return 0;
+    }
+
+    QStringList toFinalize;
+    QSet<QString> toFinalizeSet;
+    for (const QString& code : codes) {
+        if (!isDeletionTrackableCode(code)) continue;
+        if (!pendingDeletes_.contains(code)) continue;
+        if (toFinalizeSet.contains(code)) continue;
+        toFinalize.append(code);
+        toFinalizeSet.insert(code);
+    }
+    if (toFinalize.isEmpty()) {
+        return 0;
+    }
+
+    // Step 11: write tombstones BEFORE removing files
+    if (!DeletionStateStore::mutateTombstones(
+            libraryDir_, toFinalizeSet, {}, &tombstones_, &tombstonesStatus_)) {
+        return 0;
+    }
+
+    int finalized = 0;
+    QSet<QString> removedSet;
+    const QDir root(libraryDir_);
+    for (const QString& code : toFinalize) {
+        QString dirPath;
+        if (const auto* entry = findByCode(code); entry && !entry->isOriginal && !entry->directory.isEmpty()) {
+            dirPath = entry->directory;
+        } else {
+            dirPath = root.filePath(code);
+        }
+        if (!QDir(dirPath).exists() || QDir(dirPath).removeRecursively()) {
+            ++finalized;
+            removedSet.insert(code);
+        }
+    }
+
+    if (!removedSet.isEmpty()) {
+        DeletionStateStore::mutatePendingDeletes(
+            libraryDir_, {}, removedSet, &pendingDeletes_, &pendingDeletesStatus_);
+        DeletionStateStore::mutateUnselectedCodes(libraryDir_, {}, removedSet);
+    }
+
+    reload();
+    return finalized;
+}
+
+bool GameLibrary::removeGame(const QString& code) {
+    return removeGames({code}) > 0;
 }
 
 int GameLibrary::removeGames(const QStringList& codes) {
     int removed = 0;
-    bool pendingChanged = false;
+    QSet<QString> removedSet;
     for (const QString& code : codes) {
         auto* entry = findByCode(code);
         if (!entry || entry->isOriginal || entry->directory.isEmpty()) continue;
         if (QDir(entry->directory).removeRecursively()) {
             ++removed;
-            if (pendingDeletes_.remove(code) > 0) {
-                pendingChanged = true;
-            }
+            removedSet.insert(code);
         }
     }
-    if (pendingChanged) {
-        savePendingDeletes();
-    }
     if (removed > 0) {
+        if (role_ == LibraryRole::PcLibrary) {
+            if (!pendingDeletesStatus_.damaged) {
+                DeletionStateStore::mutatePendingDeletes(
+                    libraryDir_, {}, removedSet, &pendingDeletes_, &pendingDeletesStatus_);
+            }
+            DeletionStateStore::mutateUnselectedCodes(libraryDir_, {}, removedSet);
+        }
         reload();
-        saveSelectionState();
     }
     return removed;
 }
@@ -1438,38 +1611,38 @@ bool GameLibrary::decompressGame(const QString& code, QString* errorOut) {
 void GameLibrary::setSelected(const QString& code, bool selected, bool persist) {
     if (auto* entry = findByCode(code)) {
         entry->selected = selected;
-        if (persist) {
-            saveSelectionState();
+        if (persist && role_ == LibraryRole::PcLibrary && !entry->isOriginal) {
+            if (selected) {
+                DeletionStateStore::mutateUnselectedCodes(libraryDir_, {}, {code});
+            } else {
+                DeletionStateStore::mutateUnselectedCodes(libraryDir_, {code}, {});
+            }
         }
     }
 }
 
 void GameLibrary::saveSelectionState() const {
-    QJsonArray unselected;
+    if (role_ != LibraryRole::PcLibrary) return;
+
+    QSet<QString> addUnselected;
+    QSet<QString> removeUnselected;
     for (const auto& g : games_) {
-        if (!g.selected) {
-            unselected.append(g.code);
+        if (g.isOriginal) continue;
+        if (g.selected) {
+            removeUnselected.insert(g.code);
+        } else {
+            addUnselected.insert(g.code);
         }
     }
-    QJsonObject obj;
-    obj.insert(QStringLiteral("unselected"), unselected);
-
-    QFile f(QDir(libraryDir_).filePath(QStringLiteral(".selection.json")));
-    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        f.write(QJsonDocument(obj).toJson(QJsonDocument::Compact));
-    }
+    DeletionStateStore::mutateUnselectedCodes(libraryDir_, addUnselected, removeUnselected);
 }
 
 void GameLibrary::loadSelectionState() {
-    QFile f(QDir(libraryDir_).filePath(QStringLiteral(".selection.json")));
-    if (!f.open(QIODevice::ReadOnly)) return;
-
-    auto doc = QJsonDocument::fromJson(f.readAll());
-    if (!doc.isObject()) return;
+    if (role_ != LibraryRole::PcLibrary) return;
 
     QSet<QString> unselectedSet;
-    for (const auto& v : doc.object().value(QStringLiteral("unselected")).toArray()) {
-        unselectedSet.insert(v.toString());
+    if (!DeletionStateStore::readUnselectedCodes(libraryDir_, &unselectedSet)) {
+        return;
     }
     for (auto& g : games_) {
         g.selected = g.isOriginal ? true : !unselectedSet.contains(g.code);
@@ -1484,108 +1657,200 @@ QStringList GameLibrary::pendingDeleteCodes() const {
     return pendingDeletes_.keys();
 }
 
+QSet<QString> GameLibrary::pendingDeleteCodeSet() const {
+    QSet<QString> set;
+    for (auto it = pendingDeletes_.constBegin(); it != pendingDeletes_.constEnd(); ++it) {
+        set.insert(it.key());
+    }
+    return set;
+}
+
 bool GameLibrary::pendingDeletePreviousSelection(const QString& code, bool fallback) const {
     return pendingDeletes_.value(code, fallback);
 }
 
 void GameLibrary::setPendingDelete(const QString& code, bool pending, bool prevSelected) {
-    if (code.isEmpty()) return;
+    if (role_ != LibraryRole::PcLibrary || code.isEmpty()) return;
     if (pending) {
         const auto* entry = findByCode(code);
-        if (!entry || entry->isOriginal) return;
-        if (!pendingDeletes_.contains(code)) {
-            pendingDeletes_.insert(code, prevSelected);
-            savePendingDeletes();
-        }
+        if (!entry || entry->isOriginal || !isDeletionTrackableCode(code, entry->isOriginal)) return;
+        QMap<QString, bool> toAdd;
+        toAdd.insert(code, prevSelected);
+        DeletionStateStore::mutatePendingDeletes(
+            libraryDir_, toAdd, {}, &pendingDeletes_, &pendingDeletesStatus_);
     } else {
-        if (pendingDeletes_.remove(code) > 0) {
-            savePendingDeletes();
-        }
+        DeletionStateStore::mutatePendingDeletes(
+            libraryDir_, {}, {code}, &pendingDeletes_, &pendingDeletesStatus_);
     }
 }
 
 bool GameLibrary::cancelPendingDelete(const QString& code) {
-    auto it = pendingDeletes_.find(code);
-    if (it == pendingDeletes_.end()) return false;
+    if (role_ != LibraryRole::PcLibrary) return false;
+    auto it = pendingDeletes_.constFind(code);
+    if (it == pendingDeletes_.constEnd()) return false;
     const bool prevSelected = it.value();
-    pendingDeletes_.erase(it);
-    savePendingDeletes();
+    if (!DeletionStateStore::mutatePendingDeletes(
+            libraryDir_, {}, {code}, &pendingDeletes_, &pendingDeletesStatus_)) {
+        return false;
+    }
     setSelected(code, prevSelected, true);
     return true;
 }
 
 void GameLibrary::clearPendingDeletes(const QStringList& codes) {
-    bool changed = false;
-    for (const QString& code : codes) {
-        if (pendingDeletes_.remove(code) > 0) {
-            changed = true;
-        }
-    }
-    if (changed) {
-        savePendingDeletes();
-    }
+    if (role_ != LibraryRole::PcLibrary || codes.isEmpty()) return;
+    const QSet<QString> toRemove(codes.begin(), codes.end());
+    DeletionStateStore::mutatePendingDeletes(
+        libraryDir_, {}, toRemove, &pendingDeletes_, &pendingDeletesStatus_);
 }
 
-void GameLibrary::savePendingDeletes() const {
-    const QString path = QDir(libraryDir_).filePath(QStringLiteral(".pending_delete.json"));
-    if (pendingDeletes_.isEmpty()) {
-        QFile::remove(path);
-        return;
-    }
+bool GameLibrary::hasPendingDeleteBackup() const {
+    return role_ == LibraryRole::PcLibrary && DeletionStateStore::hasValidPendingDeletesBackup(libraryDir_);
+}
 
-    QJsonObject obj;
-    for (auto it = pendingDeletes_.cbegin(); it != pendingDeletes_.cend(); ++it) {
-        obj.insert(it.key(), it.value());
-    }
+bool GameLibrary::restorePendingDeleteBackup() {
+    if (role_ != LibraryRole::PcLibrary) return false;
+    const bool ok = DeletionStateStore::restorePendingDeletesBackup(
+        libraryDir_, &pendingDeletes_, &pendingDeletesStatus_);
+    if (ok) reload();
+    return ok;
+}
 
-    QSaveFile f(path);
-    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        f.write(QJsonDocument(obj).toJson(QJsonDocument::Compact));
-        f.commit();
+bool GameLibrary::resetPendingDeleteState() {
+    if (role_ != LibraryRole::PcLibrary) return false;
+    const bool ok = DeletionStateStore::resetPendingDeletes(
+        libraryDir_, &pendingDeletes_, &pendingDeletesStatus_);
+    if (ok) reload();
+    return ok;
+}
+
+bool GameLibrary::isTombstoned(const QString& code) const {
+    return tombstones_.contains(code);
+}
+
+bool GameLibrary::clearTombstones(const QSet<QString>& codes) {
+    if (role_ != LibraryRole::PcLibrary || codes.isEmpty()) return false;
+    return DeletionStateStore::mutateTombstones(
+        libraryDir_, {}, codes, &tombstones_, &tombstonesStatus_);
+}
+
+bool GameLibrary::hasTombstoneBackup() const {
+    return role_ == LibraryRole::PcLibrary && DeletionStateStore::hasValidTombstonesBackup(libraryDir_);
+}
+
+bool GameLibrary::restoreTombstoneBackup() {
+    if (role_ != LibraryRole::PcLibrary) return false;
+    const bool ok = DeletionStateStore::restoreTombstonesBackup(
+        libraryDir_, &tombstones_, &tombstonesStatus_);
+    if (ok) reload();
+    return ok;
+}
+
+bool GameLibrary::resetTombstoneState() {
+    if (role_ != LibraryRole::PcLibrary) return false;
+    const bool ok = DeletionStateStore::resetTombstones(
+        libraryDir_, &tombstones_, &tombstonesStatus_);
+    if (ok) reload();
+    return ok;
+}
+
+bool GameLibrary::isSeenCode(const QString& code) const {
+    return seenCodes_.contains(code);
+}
+
+bool GameLibrary::recordSeenCodes(const QSet<QString>& remoteCodes) {
+    if (role_ != LibraryRole::PcLibrary) return false;
+    QSet<QString> originalCodes;
+    for (const auto& g : games_) {
+        if (g.isOriginal) {
+            originalCodes.insert(g.code);
+        }
     }
+    const QSet<QString> filtered = filterSeenCodes(remoteCodes, originalCodes);
+    if (filtered.isEmpty()) {
+        return !seenCodesStatus_.damaged;
+    }
+    return DeletionStateStore::mutateSeenCodes(
+        libraryDir_, filtered, &seenCodes_, &seenCodesStatus_);
+}
+
+bool GameLibrary::hasSeenCodesBackup() const {
+    return role_ == LibraryRole::PcLibrary && DeletionStateStore::hasValidSeenCodesBackup(libraryDir_);
+}
+
+bool GameLibrary::restoreSeenCodesBackup() {
+    if (role_ != LibraryRole::PcLibrary) return false;
+    const bool ok = DeletionStateStore::restoreSeenCodesBackup(
+        libraryDir_, &seenCodes_, &seenCodesStatus_);
+    if (ok) reload();
+    return ok;
+}
+
+bool GameLibrary::resetSeenCodesState() {
+    if (role_ != LibraryRole::PcLibrary) return false;
+    const bool ok = DeletionStateStore::resetSeenCodes(
+        libraryDir_, &seenCodes_, &seenCodesStatus_);
+    if (ok) reload();
+    return ok;
 }
 
 void GameLibrary::loadPendingDeletes() {
-    pendingDeletes_.clear();
-    const QString path = QDir(libraryDir_).filePath(QStringLiteral(".pending_delete.json"));
-    QFile f(path);
-    if (!f.open(QIODevice::ReadOnly)) return;
-
-    const auto doc = QJsonDocument::fromJson(f.readAll());
-    bool needsRewrite = false;
-
-    auto addCandidate = [this, &needsRewrite](const QString& code, bool prevSelected) {
-        const auto* entry = findByCode(code);
-        if (entry && !entry->isOriginal) {
-            pendingDeletes_.insert(code, prevSelected);
-        } else {
-            needsRewrite = true;
-        }
-    };
-
-    if (doc.isObject()) {
-        const QJsonObject obj = doc.object();
-        if (obj.size() == 1 && obj.value(QStringLiteral("pending_delete")).isArray()) {
-            // Legacy format: {"pending_delete": ["CLV-..."]}
-            for (const auto& v : obj.value(QStringLiteral("pending_delete")).toArray()) {
-                addCandidate(v.toString(), true);
-            }
-            needsRewrite = true;
-        } else {
-            for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
-                addCandidate(it.key(), it.value().toBool(true));
-            }
-        }
-    } else if (doc.isArray()) {
-        // Legacy bare array format: ["CLV-..."]
-        for (const auto& v : doc.array()) {
-            addCandidate(v.toString(), true);
-        }
-        needsRewrite = true;
+    if (role_ != LibraryRole::PcLibrary) {
+        pendingDeletes_.clear();
+        pendingDeletesStatus_ = {};
+        return;
     }
 
-    if (needsRewrite) {
-        savePendingDeletes();
+    QMap<QString, bool> loaded;
+    if (!DeletionStateStore::readPendingDeletes(libraryDir_, &loaded, &pendingDeletesStatus_)) {
+        pendingDeletes_.clear();
+        return;
+    }
+
+    QSet<QString> orphaned;
+    pendingDeletes_.clear();
+    for (auto it = loaded.constBegin(); it != loaded.constEnd(); ++it) {
+        const auto* entry = findByCode(it.key());
+        if (entry && !entry->isOriginal) {
+            pendingDeletes_.insert(it.key(), it.value());
+        } else {
+            orphaned.insert(it.key());
+        }
+    }
+
+    if (!orphaned.isEmpty()) {
+        DeletionStateStore::mutatePendingDeletes(
+            libraryDir_, {}, orphaned, &pendingDeletes_, &pendingDeletesStatus_);
+    }
+}
+
+void GameLibrary::loadTombstones() {
+    if (role_ != LibraryRole::PcLibrary) {
+        tombstones_.clear();
+        tombstonesStatus_ = {};
+        return;
+    }
+    DeletionStateStore::readTombstones(libraryDir_, &tombstones_, &tombstonesStatus_);
+}
+
+void GameLibrary::loadSeenCodes() {
+    if (role_ != LibraryRole::PcLibrary) {
+        seenCodes_.clear();
+        seenCodesStatus_ = {};
+        return;
+    }
+    DeletionStateStore::readSeenCodes(libraryDir_, &seenCodes_, &seenCodesStatus_);
+}
+
+void GameLibrary::reconcileTombstoneInvariant() {
+    if (role_ != LibraryRole::PcLibrary || tombstonesStatus_.damaged || tombstones_.isEmpty()) {
+        return;
+    }
+    const QSet<QString> toClear = computeTombstonesToClearForInvariant(
+        games_, pendingDeleteCodeSet(), tombstones_);
+    if (!toClear.isEmpty()) {
+        DeletionStateStore::mutateTombstones(
+            libraryDir_, {}, toClear, &tombstones_, &tombstonesStatus_);
     }
 }
 

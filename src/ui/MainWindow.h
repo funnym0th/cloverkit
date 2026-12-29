@@ -114,6 +114,10 @@ private:
     void updateStatusDot();
     void updateConsoleMetricsUi(const core::ConsoleInfo& info);
     void startInitialConsoleLoad();
+    bool promptDamagedDeletionState(bool forcePrompt = false);
+    void promptConsoleImportAndContinue(const QString& libDir,
+                                        const QSet<QString>& remoteCodes,
+                                        bool listedOk);
     void startKernelInstallOrReset(bool isReset);
     void launchKernelFlashTask(bool isReset);
     void promptKernelUpdateAndContinue(bool isReset, const core::HmodUpdateCheck& upd);
@@ -212,8 +216,14 @@ private:
         QPointer<QWidget> parentGuard;
         core::HmodUpdateCheck check;
     };
+    struct PendingConsoleImportPrompt {
+        QString libDir;
+        QSet<QString> remoteCodes;
+        bool listedOk = false;
+    };
     std::optional<PendingKernelPrompt> pendingKernelPrompt_;
     std::optional<PendingManualKernelCheck> pendingManualKernelCheck_;
+    std::optional<PendingConsoleImportPrompt> pendingConsoleImportPrompt_;
     std::optional<QMap<QString, QString>> pendingRemoteConfigSync_;
     std::optional<bool> pendingKernelFlashIsReset_;
     TaskCancelPolicy currentTaskPolicy_ = TaskCancelPolicy::ReadOnly;
@@ -225,6 +235,7 @@ private:
     AppSettings settings_;
     core::ConnectionState lastConsoleState_ = core::ConnectionState::Disconnected;
     bool needsInitialSyncRefresh_ = false;
+    bool damagedStatePrompted_ = false;
 
     // Collapsible log dock
     QDockWidget* logDock_ = nullptr;
