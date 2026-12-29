@@ -1020,6 +1020,14 @@ GameEntry GameLibrary::importRom(const QString& romFilePath,
         execLine = CoreRegistry::buildExec(*coreOpt, code, outFileName);
     }
 
+    if (role_ == LibraryRole::PcLibrary) {
+        loadPendingDeletes();
+        loadTombstones();
+        if (pendingDeletesStatus_.busy || tombstonesStatus_.busy) {
+            throw std::runtime_error("Library state is busy (locked by another process)");
+        }
+    }
+
     QDir root(libraryDir_);
     QString gameDir = root.filePath(code);
     const QString desktopPath = QDir(gameDir).filePath(code + QStringLiteral(".desktop"));

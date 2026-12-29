@@ -2720,7 +2720,7 @@ private slots:
         // 3. Automatic import is blocked while busy
         QVERIFY(!canRunAutomaticImport(busyLib.isTombstoneStateDamaged(), busyLib.isTombstoneStateBusy()));
 
-        // 4. Deletions & finalizations fail closed (no files deleted, no state modified)
+        // 4. Deletions, finalizations, and manual ROM re-imports fail closed (no files created/deleted, no state modified)
         const DeleteGamesResult delRes = busyLib.deleteGames({g3.code}, {});
         QVERIFY(delRes.stateBusy);
         QVERIFY(!delRes.tombstoneStateDamaged);
@@ -2729,6 +2729,25 @@ private slots:
         QVERIFY(QDir(g3.directory).exists());
         QCOMPARE(busyLib.finalizePendingDeletes({g2.code}), 0);
         QVERIFY(QDir(g2.directory).exists());
+
+        bool import1Threw = false;
+        try {
+            busyLib.importRom(rom1, false);
+        } catch (const std::exception&) {
+            import1Threw = true;
+        }
+        QVERIFY(import1Threw);
+        QVERIFY(!QDir(g1.directory).exists());
+
+        bool import2Threw = false;
+        try {
+            busyLib.importRom(rom2, false);
+        } catch (const std::exception&) {
+            import2Threw = true;
+        }
+        QVERIFY(import2Threw);
+        QVERIFY(busyLib.isDeletionStateBusy());
+        QVERIFY(!busyLib.isDeletionStateDamaged());
 
         // 5. All existing state files on disk remain byte-identical
         QCOMPARE(readBytes(deletedPath), deletedBefore);

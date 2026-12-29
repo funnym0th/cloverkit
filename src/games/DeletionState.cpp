@@ -503,6 +503,7 @@ bool DeletionStateStore::mutateTombstones(const QString& libraryDir,
         if (!writeWithBackup(path, tombstonesBackupPath(libraryDir), payload)) {
             if (outStatus) {
                 outStatus->damaged = false;
+                outStatus->busy = false;
                 outStatus->error = QStringLiteral("Failed to write .deleted.json.");
             }
             return false;
@@ -630,6 +631,7 @@ bool DeletionStateStore::mutateSeenCodes(const QString& libraryDir,
         if (!writeWithBackup(path, seenCodesBackupPath(libraryDir), payload)) {
             if (outStatus) {
                 outStatus->damaged = false;
+                outStatus->busy = false;
                 outStatus->error = QStringLiteral("Failed to write .seen_codes.json.");
             }
             return false;
@@ -770,6 +772,7 @@ bool DeletionStateStore::mutatePendingDeletes(const QString& libraryDir,
         if (!writeWithBackup(path, backupPath, payload)) {
             if (outStatus) {
                 outStatus->damaged = false;
+                outStatus->busy = false;
                 outStatus->error = QStringLiteral("Failed to write .pending_delete.json.");
             }
             return false;

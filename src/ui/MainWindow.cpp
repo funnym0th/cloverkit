@@ -1401,7 +1401,7 @@ void MainWindow::startInitialConsoleLoad() {
     const QStringList importedModels = qs.value(QStringLiteral("sync/initialImportedModels")).toStringList();
     const bool modelAlreadyImported = modelKey.isEmpty() || importedModels.contains(modelKey);
     const bool canAutoImport = games::canRunAutomaticImport(
-        library_->isTombstoneStateDamaged(), library_->isTombstoneStateBusy());
+        library_->isTombstoneStateDamaged(), library_->isDeletionStateBusy());
     const bool shouldCheckInitialImport = !modelAlreadyImported && canAutoImport;
     const QSet<QString> skipCodes = games::computeAutoImportSkipCodes(
         library_->tombstonedCodes(), library_->pendingDeleteCodeSet());
@@ -1754,6 +1754,9 @@ void MainWindow::onAddGamesClicked() {
     if (!WaitingConsoleDialog::waitForConsole(manager_, WaitingConsoleDialog::Mode::SshOnline, this)) {
         return;
     }
+    if (library_->isDeletionStateBusy() && !promptBusyDeletionState()) {
+        return;
+    }
     const QStringList files = QFileDialog::getOpenFileNames(
         this, QStringLiteral("Add Games"), QDir::homePath(), games::CoreRegistry::fileDialogFilter());
     if (files.isEmpty()) return;
@@ -1988,7 +1991,7 @@ void MainWindow::onSyncGamesClicked() {
     const auto consoleType = library_->consoleType();
     const QStringList pendingDeletes = library_->pendingDeleteCodes();
     const bool canAutoImport = games::canRunAutomaticImport(
-        library_->isTombstoneStateDamaged(), library_->isTombstoneStateBusy());
+        library_->isTombstoneStateDamaged(), library_->isDeletionStateBusy());
     const QSet<QString> skipCodes = games::computeAutoImportSkipCodes(
         library_->tombstonedCodes(), library_->pendingDeleteCodeSet());
 
@@ -2161,6 +2164,10 @@ void MainWindow::promptConsoleImportAndContinue(const QString& libDir,
                     this,
                     [this, restoreDeleted, deletedOnConsole]() {
                         library_->reload();
+                        if (library_->isDeletionStateBusy() && !promptBusyDeletionState()) {
+                            updateSyncActionBadge();
+                            return;
+                        }
                         if (restoreDeleted && !deletedOnConsole.isEmpty()) {
                             QStringList restoredPending;
                             QSet<QString> restoredTombstones;
