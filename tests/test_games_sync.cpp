@@ -1698,6 +1698,118 @@ private slots:
         QVERIFY(reloaded.pendingDeleteCodes().isEmpty());
         QVERIFY(!QFile::exists(jsonPath));
     }
+
+    void testBpsHardening() {
+        QByteArray src("ABCDEF");
+        const uint32_t srcCrc = static_cast<uint32_t>(
+            ::crc32(0, reinterpret_cast<const Bytef*>(src.constData()), src.size()));
+
+        auto encodeVarInt = [](uint64_t val) {
+            QByteArray out;
+            for (;;) {
+                uint8_t x = static_cast<uint8_t>(val & 0x7Fu);
+                val >>= 7;
+                if (val == 0) {
+                    out.append(static_cast<char>(0x80u | x));
+                    break;
+                }
+                out.append(static_cast<char>(x));
+                --val;
+            }
+            return out;
+        };
+
+        auto finalizeBps = [&](QByteArray body, uint32_t targetCrc) {
+            auto appendLe32 = [&](uint32_t v) {
+                char b[4] = {
+                    static_cast<char>(v & 0xFFu),
+                    static_cast<char>((v >> 8) & 0xFFu),
+                    static_cast<char>((v >> 16) & 0xFFu),
+                    static_cast<char>((v >> 24) & 0xFFu),
+                };
+                body.append(b, 4);
+            };
+            appendLe32(srcCrc);
+            appendLe32(targetCrc);
+            const uint32_t patchCrc = static_cast<uint32_t>(
+                ::crc32(0, reinterpret_cast<const Bytef*>(body.constData()), body.size()));
+            appendLe32(patchCrc);
+            return body;
+        };
+
+        // 1. TargetCopy reading at/ahead of outputOffset must fail (even when within targetSize)
+        {
+            QByteArray body("BPS1");
+            body += encodeVarInt(6); // sourceSize
+            body += encodeVarInt(6); // targetSize
+            body += encodeVarInt(0); // metadataSize
+            // TargetCopy (cmd 3), length 1 -> ((1 - 1) << 2) | 3 = 3, rel = 0 (offset 0 == outputOffset 0)
+            body += encodeVarInt(3);
+            body += encodeVarInt(0);
+            const QByteArray patch = finalizeBps(body, 0u);
+            QByteArray out;
+            QString err;
+            QVERIFY(!RomPatcher::applyBps(src, patch, out, &err));
+            QVERIFY(!err.isEmpty());
+        }
+
+        // 2. Incomplete output stream must fail before CRC32 even if target CRC matches zero-filled buffer
+        {
+            QByteArray expected("AB\0\0\0\0", 6);
+            const uint32_t expectedCrc = static_cast<uint32_t>(
+                ::crc32(0, reinterpret_cast<const Bytef*>(expected.constData()), expected.size()));
+            QByteArray body("BPS1");
+            body += encodeVarInt(6); // sourceSize
+            body += encodeVarInt(6); // targetSize
+            body += encodeVarInt(0); // metadataSize
+            // SourceRead (cmd 0), length 2 -> ((2 - 1) << 2) | 0 = 4 (stops 4 bytes short)
+            body += encodeVarInt(4);
+            const QByteArray patch = finalizeBps(body, expectedCrc);
+            QByteArray out;
+            QString err;
+            QVERIFY(!RomPatcher::applyBps(src, patch, out, &err));
+            QVERIFY(!err.isEmpty());
+        }
+
+        // 3. Huge relative offset in SourceCopy/TargetCopy must fail cleanly without signed overflow
+        {
+            QByteArray body("BPS1");
+            body += encodeVarInt(6);
+            body += encodeVarInt(6);
+            body += encodeVarInt(0);
+            // SourceCopy (cmd 2), length 1 -> 2; rel = (INT64_MAX << 1) -> huge positive delta
+            body += encodeVarInt(2);
+            body += encodeVarInt(0xFFFFFFFFFFFFFFFEULL);
+            const QByteArray patch = finalizeBps(body, 0u);
+            QByteArray out;
+            QString err;
+            QVERIFY(!RomPatcher::applyBps(src, patch, out, &err));
+            QVERIFY(!err.isEmpty());
+        }
+
+        // 4. Valid RLE TargetCopy (targetRelOffset < outputOffset) succeeds
+        {
+            QByteArray expected("AAAAAA");
+            const uint32_t expectedCrc = static_cast<uint32_t>(
+                ::crc32(0, reinterpret_cast<const Bytef*>(expected.constData()), expected.size()));
+            QByteArray body("BPS1");
+            body += encodeVarInt(6);
+            body += encodeVarInt(6);
+            body += encodeVarInt(0);
+            // TargetRead (cmd 1), length 1 -> 1, literal 'A'
+            body += encodeVarInt(1);
+            body.append('A');
+            // TargetCopy (cmd 3), length 5 -> ((5 - 1) << 2) | 3 = 19, rel = 0 (reads from 0 < outputOffset 1)
+            body += encodeVarInt(19);
+            body += encodeVarInt(0);
+            const QByteArray patch = finalizeBps(body, expectedCrc);
+            QByteArray out;
+            QString err;
+            QVERIFY(RomPatcher::applyBps(src, patch, out, &err));
+            QCOMPARE(out, expected);
+        }
+    }
+
     void testIsGameModifiedOnRemoteIgnoresHiddenFiles() {
         QTemporaryDir tmp;
         QVERIFY(tmp.isValid());

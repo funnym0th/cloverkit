@@ -192,13 +192,25 @@ bool RomPatcher::applyBps(const QByteArray& source,
     }
     pos += static_cast<qsizetype>(metadataSize);
 
-    outTarget.resize(static_cast<qsizetype>(targetSize));
+    outTarget.fill('\0', static_cast<qsizetype>(targetSize));
     auto* dst = reinterpret_cast<uint8_t*>(outTarget.data());
     const auto* src = reinterpret_cast<const uint8_t*>(source.constData());
 
     int64_t outputOffset = 0;
     int64_t sourceRelOffset = 0;
     int64_t targetRelOffset = 0;
+
+    auto applyRelOffset = [](int64_t& offset, uint64_t rel, int64_t maxVal) -> bool {
+        const uint64_t delta = rel >> 1;
+        if (rel & 1u) {
+            if (delta > static_cast<uint64_t>(offset)) return false;
+            offset -= static_cast<int64_t>(delta);
+        } else {
+            if (delta > static_cast<uint64_t>(maxVal - offset)) return false;
+            offset += static_cast<int64_t>(delta);
+        }
+        return true;
+    };
 
     while (pos < footerPos) {
         uint64_t data = 0;
@@ -240,9 +252,8 @@ bool RomPatcher::applyBps(const QByteArray& source,
                     if (errorOut) *errorOut = QStringLiteral("Corrupt BPS SourceCopy offset.");
                     return false;
                 }
-                sourceRelOffset += (rel & 1u) ? -static_cast<int64_t>(rel >> 1)
-                                              : static_cast<int64_t>(rel >> 1);
-                if (sourceRelOffset < 0 || sourceRelOffset + length > source.size()) {
+                if (!applyRelOffset(sourceRelOffset, rel, static_cast<int64_t>(source.size()))
+                    || length > source.size() - sourceRelOffset) {
                     if (errorOut) *errorOut = QStringLiteral("BPS SourceCopy out of bounds.");
                     return false;
                 }
@@ -258,9 +269,9 @@ bool RomPatcher::applyBps(const QByteArray& source,
                     if (errorOut) *errorOut = QStringLiteral("Corrupt BPS TargetCopy offset.");
                     return false;
                 }
-                targetRelOffset += (rel & 1u) ? -static_cast<int64_t>(rel >> 1)
-                                              : static_cast<int64_t>(rel >> 1);
-                if (targetRelOffset < 0 || targetRelOffset + length > static_cast<int64_t>(targetSize)) {
+                if (!applyRelOffset(targetRelOffset, rel, static_cast<int64_t>(targetSize))
+                    || targetRelOffset >= outputOffset
+                    || targetRelOffset + length > static_cast<int64_t>(targetSize)) {
                     if (errorOut) *errorOut = QStringLiteral("BPS TargetCopy out of bounds.");
                     return false;
                 }
@@ -270,6 +281,11 @@ bool RomPatcher::applyBps(const QByteArray& source,
                 break;
             }
         }
+    }
+
+    if (outputOffset != static_cast<int64_t>(targetSize)) {
+        if (errorOut) *errorOut = QStringLiteral("Incomplete BPS output.");
+        return false;
     }
 
     const uint32_t actualTargetCrc = calcCrc32(dst, static_cast<size_t>(targetSize));
