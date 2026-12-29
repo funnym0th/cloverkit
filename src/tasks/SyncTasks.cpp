@@ -352,7 +352,7 @@ bool SyncTasks::isGameModifiedOnRemote(const games::GameEntry& game,
 
     int localCount = 0;
     QDir root(game.directory);
-    QDirIterator it(game.directory, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
+    QDirIterator it(game.directory, QDir::Files, QDirIterator::Subdirectories);
     while (it.hasNext()) {
         it.next();
         const QFileInfo fi = it.fileInfo();
@@ -746,6 +746,9 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
             if (parts.size() < 4 || parts[0] != QStringLiteral(".")) continue;
             const QString& folder = parts[1];
             const QString& code = parts[2];
+            if (movedCodes.contains(code) && folder == remoteFolderByCode.value(code)) {
+                continue;
+            }
             const auto localIt = localFolderByCode.constFind(code);
             if (localIt != localFolderByCode.constEnd() && localIt.value() != folder) {
                 staleDupDirs.insert(QStringLiteral("./%1/%2").arg(folder, code));

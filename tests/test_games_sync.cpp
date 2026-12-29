@@ -1698,6 +1698,61 @@ private slots:
         QVERIFY(reloaded.pendingDeleteCodes().isEmpty());
         QVERIFY(!QFile::exists(jsonPath));
     }
+    void testIsGameModifiedOnRemoteIgnoresHiddenFiles() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString gameDir = tmp.filePath(QStringLiteral("CLV-U-PATCH"));
+        QVERIFY(QDir().mkpath(gameDir));
+
+        const QString romPath = QDir(gameDir).filePath(QStringLiteral("game.sfc"));
+        {
+            QFile f(romPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("ROMDATA12345");
+        }
+        const QString desktopPath = QDir(gameDir).filePath(QStringLiteral("CLV-U-PATCH.desktop"));
+        {
+            QFile f(desktopPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("[Desktop Entry]\nName=Patched Game\n");
+        }
+        // Hidden marker file written by GamesPage::onPatchRomClicked()
+        const QString patchedPath = QDir(gameDir).filePath(QStringLiteral(".patched"));
+        {
+            QFile f(patchedPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("fix.bps\n");
+        }
+
+        GameEntry game;
+        game.code = QStringLiteral("CLV-U-PATCH");
+        game.directory = gameDir;
+        game.isOriginal = false;
+
+        RemoteGameFiles remoteFiles;
+        auto addRemote = [&](const QString& relName, const QString& absPath) {
+            const QFileInfo fi(absPath);
+            SyncFileInfo rf;
+            rf.relativePath = QStringLiteral("./000/CLV-U-PATCH/%1").arg(relName);
+            rf.fileSize = fi.size();
+            rf.mtimeUnixSec = fi.lastModified().toSecsSinceEpoch();
+            remoteFiles[game.code].insert(relName, rf);
+        };
+        addRemote(QStringLiteral("game.sfc"), romPath);
+        addRemote(QStringLiteral("CLV-U-PATCH.desktop"), desktopPath);
+
+        // Hidden .patched file is not uploaded, so game must not be flagged as Modified
+        QVERIFY(!SyncTasks::isGameModifiedOnRemote(game, remoteFiles));
+
+        // Adding a visible file (e.g. gamegenie.txt) must flag the game as Modified
+        {
+            QFile f(QDir(gameDir).filePath(QStringLiteral("gamegenie.txt")));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("DD62-37A7\n");
+        }
+        QVERIFY(SyncTasks::isGameModifiedOnRemote(game, remoteFiles));
+    }
 };
 
 QTEST_MAIN(TestGamesSync)
