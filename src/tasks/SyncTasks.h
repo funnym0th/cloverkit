@@ -93,6 +93,10 @@ public:
                                                 const games::GameLibrary& library,
                                                 const SyncOptions& opts = {});
 
+    // Build shell script that removes stale CLV-S-* navigation folders under uploadPath not present in localSet.
+    static QString buildStaleFolderCleanupScript(const QString& uploadPath,
+                                                 const QVector<SyncFileInfo>& localSet);
+
     // Pure decision helper: abort sync if pre-sync import failed or was cancelled.
     static bool shouldProceedWithSyncAfterPreImport(bool hasMissingGames,
                                                     bool preImportSucceeded,
