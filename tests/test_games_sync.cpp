@@ -2019,6 +2019,14 @@ private slots:
             QVERIFY(f.open(QIODevice::WriteOnly));
             f.write("[Desktop Entry]\nName=Patched Game\n");
         }
+        const QString mainPngPath = QDir(gameDir).filePath(QStringLiteral("CLV-U-PATCH.png"));
+        const QString smallPngPath = QDir(gameDir).filePath(QStringLiteral("CLV-U-PATCH_small.png"));
+        {
+            QImage cover(64, 64, QImage::Format_RGB32);
+            cover.fill(Qt::darkBlue);
+            QVERIFY(cover.save(mainPngPath, "PNG"));
+            QVERIFY(cover.scaled(40, 40).save(smallPngPath, "PNG"));
+        }
         // Hidden marker file written by GamesPage::onPatchRomClicked()
         const QString patchedPath = QDir(gameDir).filePath(QStringLiteral(".patched"));
         {
@@ -2043,6 +2051,8 @@ private slots:
         };
         addRemote(QStringLiteral("game.sfc"), romPath);
         addRemote(QStringLiteral("CLV-U-PATCH.desktop"), desktopPath);
+        addRemote(QStringLiteral("CLV-U-PATCH.png"), mainPngPath);
+        addRemote(QStringLiteral("CLV-U-PATCH_small.png"), smallPngPath);
 
         // Hidden .patched file is not uploaded, so game must not be flagged as Modified
         QVERIFY(!SyncTasks::isGameModifiedOnRemote(game, remoteFiles));
@@ -4929,6 +4939,116 @@ hakchi() {
         QVERIFY(!QDir(uploadDir + QStringLiteral("/001/CLV-S-00000")).exists());
         QVERIFY(QDir(uploadDir + QStringLiteral("/000/CLV-P-SAAAE")).exists());
         QVERIFY(QDir(uploadDir + QStringLiteral("/001/CLV-U-KEEP1")).exists());
+    }
+
+    void testMissingGameCoverPngsEmitInlineFallbacksWithoutTouchingLibrary() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString libDir = tmp.filePath(QStringLiteral("lib"));
+        GameLibrary lib(LibraryRole::PcLibrary, libDir);
+        lib.setConsoleType(ConsoleType::SNES_USA);
+        lib.setIncludeOriginalGames(false);
+        lib.reload();
+
+        auto makeRom = [&](const QString& name, char fill) {
+            const QString p = tmp.filePath(name);
+            QFile f(p);
+            if (f.open(QIODevice::WriteOnly)) {
+                f.write(QByteArray(65536, fill));
+            }
+            return p;
+        };
+
+        // 1. Game with NO .png and NO _small.png in PC library
+        const GameEntry noArt = lib.importRom(makeRom(QStringLiteral("NoArt.sfc"), '\x31'), false);
+        QVERIFY(!QFile::exists(QDir(noArt.directory).filePath(noArt.code + QStringLiteral(".png"))));
+        QVERIFY(!QFile::exists(QDir(noArt.directory).filePath(noArt.code + QStringLiteral("_small.png"))));
+
+        // 2. Game with custom .png ONLY (missing _small.png)
+        const GameEntry mainOnly = lib.importRom(makeRom(QStringLiteral("MainOnly.sfc"), '\x32'), false);
+        const QString mainOnlyPng = QDir(mainOnly.directory).filePath(mainOnly.code + QStringLiteral(".png"));
+        {
+            QImage img(120, 120, QImage::Format_RGB32);
+            img.fill(QColor(0xCC, 0x22, 0x11));
+            QVERIFY(img.save(mainOnlyPng, "PNG"));
+        }
+
+        // 3. Game with BOTH custom .png and _small.png
+        const GameEntry fullArt = lib.importRom(makeRom(QStringLiteral("FullArt.sfc"), '\x33'), false);
+        const QString fullArtPng = QDir(fullArt.directory).filePath(fullArt.code + QStringLiteral(".png"));
+        const QString fullArtSmall = QDir(fullArt.directory).filePath(fullArt.code + QStringLiteral("_small.png"));
+        {
+            QImage img(100, 100, QImage::Format_RGB32);
+            img.fill(QColor(0x11, 0x88, 0x33));
+            QVERIFY(img.save(fullArtPng, "PNG"));
+            QVERIFY(img.scaled(40, 40).save(fullArtSmall, "PNG"));
+        }
+
+        const QStringList noArtFilesBefore = QDir(noArt.directory).entryList(QDir::AllEntries | QDir::NoDotAndDotDot);
+        const QStringList mainOnlyFilesBefore = QDir(mainOnly.directory).entryList(QDir::AllEntries | QDir::NoDotAndDotDot);
+
+        const auto syncSet = SyncTasks::buildLocalSyncSet(lib, {});
+        auto findEntry = [&](const QString& rel) -> const SyncFileInfo* {
+            for (const auto& e : syncSet) {
+                if (e.relativePath == rel) return &e;
+            }
+            return nullptr;
+        };
+
+        // 1. noArt gets inline fallback .png (204x204) and _small.png (40x40); PC dir is untouched
+        const SyncFileInfo* noArtMain = findEntry(QStringLiteral("./000/%1/%1.png").arg(noArt.code));
+        const SyncFileInfo* noArtSmall = findEntry(QStringLiteral("./000/%1/%1_small.png").arg(noArt.code));
+        QVERIFY(noArtMain != nullptr);
+        QVERIFY(noArtSmall != nullptr);
+        QVERIFY(noArtMain->localPath.isEmpty() && !noArtMain->inlineData.isEmpty());
+        QVERIFY(noArtSmall->localPath.isEmpty() && !noArtSmall->inlineData.isEmpty());
+        QImage decMain;
+        QImage decSmall;
+        QVERIFY(decMain.loadFromData(noArtMain->inlineData, "PNG"));
+        QVERIFY(decSmall.loadFromData(noArtSmall->inlineData, "PNG"));
+        QCOMPARE(decMain.size(), QSize(204, 204));
+        QCOMPARE(decSmall.size(), QSize(40, 40));
+        QCOMPARE(QDir(noArt.directory).entryList(QDir::AllEntries | QDir::NoDotAndDotDot), noArtFilesBefore);
+
+        // 2. mainOnly keeps its own disk .png and gets inline _small.png scaled from its own red cover; PC dir untouched
+        const SyncFileInfo* mainOnlyDisk = findEntry(QStringLiteral("./000/%1/%1.png").arg(mainOnly.code));
+        const SyncFileInfo* mainOnlySmall = findEntry(QStringLiteral("./000/%1/%1_small.png").arg(mainOnly.code));
+        QVERIFY(mainOnlyDisk != nullptr && mainOnlySmall != nullptr);
+        QCOMPARE(mainOnlyDisk->localPath, mainOnlyPng);
+        QVERIFY(mainOnlyDisk->inlineData.isEmpty());
+        QVERIFY(mainOnlySmall->localPath.isEmpty() && !mainOnlySmall->inlineData.isEmpty());
+        QImage scaledFromRed;
+        QVERIFY(scaledFromRed.loadFromData(mainOnlySmall->inlineData, "PNG"));
+        QCOMPARE(scaledFromRed.size(), QSize(40, 40));
+        QCOMPARE(scaledFromRed.pixelColor(20, 20), QColor(0xCC, 0x22, 0x11));
+        QCOMPARE(QDir(mainOnly.directory).entryList(QDir::AllEntries | QDir::NoDotAndDotDot), mainOnlyFilesBefore);
+
+        // 3. fullArt keeps BOTH disk files untouched (no inline override)
+        const SyncFileInfo* fullDiskMain = findEntry(QStringLiteral("./000/%1/%1.png").arg(fullArt.code));
+        const SyncFileInfo* fullDiskSmall = findEntry(QStringLiteral("./000/%1/%1_small.png").arg(fullArt.code));
+        QVERIFY(fullDiskMain != nullptr && fullDiskSmall != nullptr);
+        QCOMPARE(fullDiskMain->localPath, fullArtPng);
+        QVERIFY(fullDiskMain->inlineData.isEmpty());
+        QCOMPARE(fullDiskSmall->localPath, fullArtSmall);
+        QVERIFY(fullDiskSmall->inlineData.isEmpty());
+
+        // 4. isGameModifiedOnRemote aligns with buildLocalSyncSet:
+        //    - Missing fallback PNGs on console => Modified (true)
+        //    - Once console has the synced files (including fallback PNGs) => Installed (false, not stuck in Modified)
+        RemoteGameFiles remoteFiles;
+        const QString noArtPrefix = QStringLiteral("./000/%1/").arg(noArt.code);
+        for (const auto& e : syncSet) {
+            if (!e.relativePath.startsWith(noArtPrefix)) continue;
+            const QString relInside = e.relativePath.mid(noArtPrefix.size());
+            if (relInside.endsWith(QStringLiteral(".png"))) continue;
+            remoteFiles[noArt.code].insert(relInside, e);
+        }
+        QVERIFY(SyncTasks::isGameModifiedOnRemote(noArt, remoteFiles));
+
+        remoteFiles[noArt.code].insert(noArt.code + QStringLiteral(".png"), *noArtMain);
+        remoteFiles[noArt.code].insert(noArt.code + QStringLiteral("_small.png"), *noArtSmall);
+        QVERIFY(!SyncTasks::isGameModifiedOnRemote(noArt, remoteFiles));
     }
 };
 

@@ -53,6 +53,39 @@ QVector<SyncFileInfo> SyncTasks::parseRemoteStatOutput(const QString& output) {
 }
 
 namespace {
+constexpr int64_t kGeneratedAssetMtime = 1585912351; // Stable timestamp so generated folder/fallback entries don't re-upload unnecessarily
+
+struct FallbackCoverPngs {
+    QByteArray mainPng;
+    QByteArray smallPng;
+};
+
+const FallbackCoverPngs& defaultGameCoverPngs() {
+    static const FallbackCoverPngs cached = []() {
+        FallbackCoverPngs out;
+        QImage img(204, 204, QImage::Format_RGB32);
+        img.fill(QColor(0x2a, 0x2e, 0x36));
+        const QRgb border = qRgb(0x45, 0x4b, 0x58);
+        for (int y = 0; y < img.height(); ++y) {
+            for (int x = 0; x < img.width(); ++x) {
+                if (x < 4 || x >= img.width() - 4 || y < 4 || y >= img.height() - 4) {
+                    img.setPixel(x, y, border);
+                }
+            }
+        }
+        QBuffer b1(&out.mainPng);
+        b1.open(QIODevice::WriteOnly);
+        img.save(&b1, "PNG");
+
+        const QImage smallImg = img.scaled(40, 40, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        QBuffer b2(&out.smallPng);
+        b2.open(QIODevice::WriteOnly);
+        smallImg.save(&b2, "PNG");
+        return out;
+    }();
+    return cached;
+}
+
 QString findFolderImagesDir() {
     QStringList searchDirs = {
         QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/folder_images"),
@@ -176,12 +209,27 @@ void appendFolderEntry(QVector<SyncFileInfo>& set,
 
 void appendGameFiles(QVector<SyncFileInfo>& set, const QString& folder, const games::GameEntry& game) {
     if (game.isOriginal || game.directory.isEmpty()) return;
+
+    const QString mainPngRel = game.code + QStringLiteral(".png");
+    const QString smallPngRel = game.code + QStringLiteral("_small.png");
+    bool hasMainPng = false;
+    bool hasSmallPng = false;
+    QString mainPngLocalPath;
+    int64_t mainPngMtime = kGeneratedAssetMtime;
+
     QDir gameDir(game.directory);
     QDirIterator it(game.directory, QDir::Files, QDirIterator::Subdirectories);
     while (it.hasNext()) {
         it.next();
         QFileInfo fi = it.fileInfo();
         QString relInsideGame = gameDir.relativeFilePath(fi.absoluteFilePath());
+        if (relInsideGame == mainPngRel) {
+            hasMainPng = true;
+            mainPngLocalPath = fi.absoluteFilePath();
+            mainPngMtime = fi.lastModified().toSecsSinceEpoch();
+        } else if (relInsideGame == smallPngRel) {
+            hasSmallPng = true;
+        }
 
         SyncFileInfo info;
         info.relativePath = QStringLiteral("./%1/%2/%3").arg(folder, game.code, relInsideGame);
@@ -189,6 +237,49 @@ void appendGameFiles(QVector<SyncFileInfo>& set, const QString& folder, const ga
         info.mtimeUnixSec = fi.lastModified().toSecsSinceEpoch();
         info.localPath = fi.absoluteFilePath();
         set.push_back(std::move(info));
+    }
+
+    // clover-mcp stalls ~11s when a game's Icon=/var/games/<code>/<code>.png or _small.png is missing.
+    // Emit inline fallback PNGs without modifying the user's PC library directory.
+    if (!hasMainPng) {
+        const auto& fallback = defaultGameCoverPngs();
+        if (!fallback.mainPng.isEmpty()) {
+            SyncFileInfo info;
+            info.relativePath = QStringLiteral("./%1/%2/%3").arg(folder, game.code, mainPngRel);
+            info.inlineData = fallback.mainPng;
+            info.fileSize = info.inlineData.size();
+            info.mtimeUnixSec = kGeneratedAssetMtime;
+            set.push_back(std::move(info));
+        }
+    }
+
+    if (!hasSmallPng) {
+        QByteArray smallData;
+        int64_t smallMtime = kGeneratedAssetMtime;
+        if (hasMainPng && !mainPngLocalPath.isEmpty()) {
+            QImage mainImg(mainPngLocalPath);
+            if (!mainImg.isNull()) {
+                const QImage scaled = mainImg.scaled(40, 40, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                QBuffer buf(&smallData);
+                buf.open(QIODevice::WriteOnly);
+                scaled.save(&buf, "PNG");
+                if (!smallData.isEmpty()) {
+                    smallMtime = mainPngMtime;
+                }
+            }
+        }
+        if (smallData.isEmpty()) {
+            smallData = defaultGameCoverPngs().smallPng;
+            smallMtime = kGeneratedAssetMtime;
+        }
+        if (!smallData.isEmpty()) {
+            SyncFileInfo info;
+            info.relativePath = QStringLiteral("./%1/%2/%3").arg(folder, game.code, smallPngRel);
+            info.inlineData = std::move(smallData);
+            info.fileSize = info.inlineData.size();
+            info.mtimeUnixSec = smallMtime;
+            set.push_back(std::move(info));
+        }
     }
 }
 
@@ -256,7 +347,7 @@ QVector<SyncFileInfo> SyncTasks::buildLocalSyncSet(const games::GameLibrary& lib
     }
 
     QVector<SyncFileInfo> set;
-    const int64_t folderMtime = 1585912351; // Stable timestamp so folder entries don't re-upload unnecessarily
+    const int64_t folderMtime = kGeneratedAssetMtime;
 
     if (opts.customFolders.enabled) {
         QMap<QString, const games::GameEntry*> selectedByCode;
@@ -755,20 +846,20 @@ bool SyncTasks::isGameModifiedOnRemote(const games::GameEntry& game,
     if (remIt == remoteFiles.constEnd()) return false;
     const auto& remFiles = remIt.value();
 
-    int localCount = 0;
-    QDir root(game.directory);
-    QDirIterator it(game.directory, QDir::Files, QDirIterator::Subdirectories);
-    while (it.hasNext()) {
-        it.next();
-        const QFileInfo fi = it.fileInfo();
-        const QString relInside = root.relativeFilePath(fi.absoluteFilePath());
-        ++localCount;
+    QVector<SyncFileInfo> expected;
+    appendGameFiles(expected, QStringLiteral("000"), game);
+
+    const QString prefix = QStringLiteral("./000/%1/").arg(game.code);
+    for (const auto& ef : expected) {
+        const QString relInside = ef.relativePath.startsWith(prefix)
+            ? ef.relativePath.mid(prefix.size())
+            : ef.relativePath;
         const auto rfIt = remFiles.constFind(relInside);
         if (rfIt == remFiles.constEnd()) return true;
-        if (rfIt->fileSize != fi.size()) return true;
-        if (std::abs(rfIt->mtimeUnixSec - fi.lastModified().toSecsSinceEpoch()) >= 3) return true;
+        if (rfIt->fileSize != ef.fileSize) return true;
+        if (std::abs(rfIt->mtimeUnixSec - ef.mtimeUnixSec) >= 3) return true;
     }
-    return localCount != remFiles.size();
+    return expected.size() != remFiles.size();
 }
 
 bool SyncTasks::cacheOriginalBoxArt(core::HakchiManager* mgr,
