@@ -1388,6 +1388,7 @@ void GamesPage::onSfromHeaderClicked() {
         if (!games::SfromHeader::writeToFile(sfromPath, dlg.resultData(), &err)) {
             QMessageBox::warning(this, QStringLiteral("SFROM Header"), err);
         } else {
+            rebuildList();
             emit logMessage(QStringLiteral("Updated SFROM header for %1.").arg(gameName));
         }
     }
@@ -1476,6 +1477,7 @@ void GamesPage::onGameGenieClicked() {
     const QString gameName = entry->desktop.name;
     GameGenieDialog dlg(gameName, entry->code, entry->directory, this);
     if (dlg.exec() == QDialog::Accepted) {
+        rebuildList();
         emit logMessage(QStringLiteral("Updated Game Genie cheats for %1.").arg(gameName));
     }
 }
