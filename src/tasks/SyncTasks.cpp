@@ -319,16 +319,54 @@ QString SyncTasks::buildOriginalGamesLinkScript(const QString& uploadPath,
     if (uploadPath.isEmpty()) {
         return {};
     }
+    QString normalizedOrigBase = origBase.trimmed();
+    while (normalizedOrigBase.size() > 1 && normalizedOrigBase.endsWith(QLatin1Char('/'))) {
+        normalizedOrigBase.chop(1);
+    }
+
     const QString escapedUploadPath = core::escapeShellArg(uploadPath);
-    // Remove only CLV-P-* game symlinks (depth 1..2, no extension) under uploadPath so stale,
-    // broken/ELOOP, duplicate, unchecked, or misplaced original-game symlinks are cleaned without
-    // touching real directories (e.g. custom PS1 CLV-P-* folders) or following symlinks into squashfs.
+    const QString escapedOrigBase = core::escapeShellArg(normalizedOrigBase);
+
+    // 1. Remove stale/broken/ELOOP/misplaced top-level CLV-P-* symlinks (depth 1..2, no extension).
+    // 2. Remove stale Hakchi/CloverKit CLV-P-* stub directories (depth 1..2) ONLY when they contain
+    //    at least one symlink into origBase or /var/squashfs and ONLY symlinks or CLV-P-*.desktop
+    //    files — never touching real PS1 CLV-P-* game dirs or following symlinks into squashfs.
     QString script = QStringLiteral(
         "set -e\n"
-        "find %1 -mindepth 1 -maxdepth 2 -type l -name 'CLV-P-*' ! -name '*.*' -exec rm -f {} +\n")
-        .arg(escapedUploadPath);
+        "orig_base=%1\n"
+        "find %2 -mindepth 1 -maxdepth 2 -type l -name 'CLV-P-*' ! -name '*.*' -exec rm -f {} +\n"
+        "find %2 -mindepth 1 -maxdepth 2 -type d -name 'CLV-P-*' ! -name '*.*' | while IFS= read -r d; do\n"
+        "    has_squash_link=0\n"
+        "    safe=1\n"
+        "    for e in \"$d\"/* \"$d\"/.*; do\n"
+        "        base=\"${e##*/}\"\n"
+        "        case \"$base\" in .|..) continue ;; esac\n"
+        "        if [ ! -e \"$e\" ] && [ ! -L \"$e\" ]; then continue; fi\n"
+        "        if [ -L \"$e\" ]; then\n"
+        "            target=$(readlink \"$e\" 2>/dev/null) || target=\n"
+        "            if [ -n \"$orig_base\" ]; then\n"
+        "                case \"$target\" in \"$orig_base\"/*|/var/squashfs/*) has_squash_link=1 ;; esac\n"
+        "            else\n"
+        "                case \"$target\" in /var/squashfs/*) has_squash_link=1 ;; esac\n"
+        "            fi\n"
+        "        elif [ -f \"$e\" ] && [ ! -d \"$e\" ]; then\n"
+        "            case \"$base\" in\n"
+        "                CLV-P-*.desktop) ;;\n"
+        "                *) safe=0; break ;;\n"
+        "            esac\n"
+        "        else\n"
+        "            safe=0\n"
+        "            break\n"
+        "        fi\n"
+        "    done\n"
+        "    if [ \"$has_squash_link\" = 1 ] && [ \"$safe\" = 1 ]; then\n"
+        "        find \"$d\" -mindepth 1 -maxdepth 1 \\( -type l -o -type f -name 'CLV-P-*.desktop' \\) -exec rm -f {} +\n"
+        "        rmdir \"$d\"\n"
+        "    fi\n"
+        "done\n")
+        .arg(escapedOrigBase, escapedUploadPath);
 
-    if (origBase.isEmpty()) {
+    if (normalizedOrigBase.isEmpty()) {
         return script;
     }
 
@@ -344,6 +382,8 @@ QString SyncTasks::buildOriginalGamesLinkScript(const QString& uploadPath,
         mapCustomFolderMenusRecursive(opts.customFolders.root, QStringLiteral("000"),
                                       nextMenuNum, customMenuByCode);
     }
+
+    QString linkCalls;
     const int totalSelected = selectedGames.size();
     for (int idx = 0; idx < totalSelected; ++idx) {
         const auto& g = *selectedGames[idx];
@@ -352,10 +392,41 @@ QString SyncTasks::buildOriginalGamesLinkScript(const QString& uploadPath,
             ? customMenuByCode.value(g.code, QStringLiteral("000"))
             : folderNameForIndex(idx, totalSelected, opts.maxGamesPerFolder);
         const QString targetDir = uploadPath + QLatin1Char('/') + folder;
-        script += QStringLiteral("mkdir -p %1 && ln -sfn %2 %3\n")
-                      .arg(core::escapeShellArg(targetDir),
-                           core::escapeShellArg(origBase + QLatin1Char('/') + g.code),
-                           core::escapeShellArg(targetDir + QLatin1Char('/') + g.code));
+        linkCalls += QStringLiteral("link_orig %1 %2\n")
+                         .arg(core::escapeShellArg(normalizedOrigBase + QLatin1Char('/') + g.code),
+                              core::escapeShellArg(targetDir + QLatin1Char('/') + g.code));
+    }
+
+    if (!linkCalls.isEmpty()) {
+        // clover-mcp ignores top-level CLV-P-* symlinks (checks DT_DIR), so each original game
+        // must be a real directory containing symlinks to squashfs assets and a copied .desktop file.
+        script += QStringLiteral(
+            "link_orig() {\n"
+            "    src=\"$1\"\n"
+            "    dst=\"$2\"\n"
+            "    [ -d \"$src\" ] || return 0\n"
+            "    if [ -L \"$dst\" ]; then rm -f \"$dst\"; fi\n"
+            "    mkdir -p \"$dst\"\n"
+            "    for entry in \"$src\"/*; do\n"
+            "        if [ ! -e \"$entry\" ] && [ ! -L \"$entry\" ]; then continue; fi\n"
+            "        name=\"${entry##*/}\"\n"
+            "        case \"$name\" in\n"
+            "            *.desktop)\n"
+            "                if [ -f \"$entry\" ]; then\n"
+            "                    rm -f \"$dst/$name\"\n"
+            "                    cp -f \"$entry\" \"$dst/$name\"\n"
+            "                    chmod 644 \"$dst/$name\" 2>/dev/null || true\n"
+            "                else\n"
+            "                    ln -sfn \"$entry\" \"$dst/$name\"\n"
+            "                fi\n"
+            "                ;;\n"
+            "            *)\n"
+            "                ln -sfn \"$entry\" \"$dst/$name\"\n"
+            "                ;;\n"
+            "        esac\n"
+            "    done\n"
+            "}\n");
+        script += linkCalls;
     }
     return script;
 }
@@ -897,12 +968,12 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
                 [&ctx]() { return ctx.isCancelled(); });
         }
 
-        // 3. Clean stale/broken/misplaced CLV-P-* symlinks and link selected built-in original games
+        // 3. Clean stale/broken/misplaced CLV-P-* symlinks & stub dirs, then populate real dirs for originals
         const QString origBase = resolveOriginalGamesSquashFsPath(mgr->info());
         if (!origBase.isEmpty()) {
             ctx.setStatus(QStringLiteral("Linking original games..."));
             const QString linkScript = buildOriginalGamesLinkScript(uploadPath, origBase, library, opts);
-            mgr->shell()->execute(QStringLiteral("sh"), linkScript.toUtf8(), nullptr, nullptr, 10000, true);
+            mgr->shell()->execute(QStringLiteral("sh"), linkScript.toUtf8(), nullptr, nullptr, 20000, true);
         }
 
         // 4. Clean up empty game directories (BusyBox find lacks -empty / -delete)

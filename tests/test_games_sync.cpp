@@ -1953,22 +1953,41 @@ private slots:
             }
         }
 
-        // Populate mock read-only squashfs sources
+        // Populate mock read-only squashfs sources (with .desktop, .sfrom, .png, and autoplay/ dir)
         for (const QString& code : {keep1, keep2, uncheckedOrig}) {
             const QString srcGameDir = squashDir + QLatin1Char('/') + code;
-            QVERIFY(QDir().mkpath(srcGameDir));
-            QFile f(srcGameDir + QLatin1Char('/') + code + QStringLiteral(".desktop"));
-            QVERIFY(f.open(QIODevice::WriteOnly));
-            f.write("[Desktop Entry]\nName=Original\n");
+            QVERIFY(QDir().mkpath(srcGameDir + QStringLiteral("/autoplay")));
+            {
+                QFile f(srcGameDir + QLatin1Char('/') + code + QStringLiteral(".desktop"));
+                QVERIFY(f.open(QIODevice::WriteOnly));
+                f.write("[Desktop Entry]\nName=Original-" + code.toUtf8() + "\n");
+            }
+            {
+                QFile f(srcGameDir + QLatin1Char('/') + code + QStringLiteral(".sfrom"));
+                QVERIFY(f.open(QIODevice::WriteOnly));
+                f.write("SFROMDATA");
+            }
+            {
+                QFile f(srcGameDir + QLatin1Char('/') + code + QStringLiteral(".png"));
+                QVERIFY(f.open(QIODevice::WriteOnly));
+                f.write("PNGDATA");
+            }
+            {
+                QFile f(srcGameDir + QStringLiteral("/autoplay/demo.bin"));
+                QVERIFY(f.open(QIODevice::WriteOnly));
+                f.write("AUTOPLAY");
+            }
         }
 
         // Populate mock console uploadDir with:
-        // 1. Self-referencing ELOOP symlink in 000/ for keep1
-        // 2. Duplicate symlink in 001/ for keep1
-        // 3. Misplaced stray symlink in 003/ for keep2
-        // 4. Stray symlink in 019/ for uncheckedOrig
+        // 1. Self-referencing ELOOP top-level symlink in 000/ for keep1
+        // 2. Duplicate top-level symlink in 001/ for keep1
+        // 3. Stale Hakchi symlink-only stub directory in 003/ for keep2
+        // 4. Stale CloverKit stub directory (copied .desktop + symlinks) in 019/ for uncheckedOrig
         // 5. Real custom game directory CLV-U-KEEP1 (must survive)
-        // 6. Real non-symlink PS1 directory CLV-P-12345 + nested depth-3 symlink (must survive)
+        // 6. Real non-symlink PS1 directory CLV-P-12345 + nested symlink (must survive)
+        // 7. Linked-export PS1 directory CLV-P-67890 pointing to ../.storage (must survive)
+        // 8. Mixed CLV-P-99999 dir with squashfs symlink AND regular non-.desktop file (must survive)
         for (const QString& sub : {QStringLiteral("000"), QStringLiteral("001"),
                                    QStringLiteral("003"), QStringLiteral("019")}) {
             QVERIFY(QDir().mkpath(uploadDir + QLatin1Char('/') + sub));
@@ -1978,12 +1997,25 @@ private slots:
         const QString dupPath = uploadDir + QStringLiteral("/001/") + keep1;
         QCOMPARE(::symlink((squashDir + QLatin1Char('/') + keep1).toUtf8().constData(),
                            dupPath.toUtf8().constData()), 0);
-        const QString strayKeep2 = uploadDir + QStringLiteral("/003/") + keep2;
-        QCOMPARE(::symlink((squashDir + QLatin1Char('/') + keep2).toUtf8().constData(),
-                           strayKeep2.toUtf8().constData()), 0);
-        const QString strayUnchecked = uploadDir + QStringLiteral("/019/") + uncheckedOrig;
-        QCOMPARE(::symlink((squashDir + QLatin1Char('/') + uncheckedOrig).toUtf8().constData(),
-                           strayUnchecked.toUtf8().constData()), 0);
+
+        // Stale Hakchi symlink-only stub dir in 003/
+        const QString staleHakchiStub = uploadDir + QStringLiteral("/003/") + keep2;
+        QVERIFY(QDir().mkpath(staleHakchiStub));
+        QCOMPARE(::symlink((squashDir + QLatin1Char('/') + keep2 + QStringLiteral("/autoplay")).toUtf8().constData(),
+                           (staleHakchiStub + QStringLiteral("/autoplay")).toUtf8().constData()), 0);
+        QCOMPARE(::symlink((squashDir + QLatin1Char('/') + keep2 + QLatin1Char('/') + keep2 + QStringLiteral(".desktop")).toUtf8().constData(),
+                           (staleHakchiStub + QLatin1Char('/') + keep2 + QStringLiteral(".desktop")).toUtf8().constData()), 0);
+
+        // Stale CloverKit stub dir (regular .desktop + symlinks) in 019/ for uncheckedOrig
+        const QString staleCloverStub = uploadDir + QStringLiteral("/019/") + uncheckedOrig;
+        QVERIFY(QDir().mkpath(staleCloverStub));
+        {
+            QFile f(staleCloverStub + QLatin1Char('/') + uncheckedOrig + QStringLiteral(".desktop"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("[Desktop Entry]\nName=Stale\n");
+        }
+        QCOMPARE(::symlink((squashDir + QLatin1Char('/') + uncheckedOrig + QLatin1Char('/') + uncheckedOrig + QStringLiteral(".sfrom")).toUtf8().constData(),
+                           (staleCloverStub + QLatin1Char('/') + uncheckedOrig + QStringLiteral(".sfrom")).toUtf8().constData()), 0);
 
         const QString customDir = uploadDir + QStringLiteral("/000/CLV-U-KEEP1");
         QVERIFY(QDir().mkpath(customDir));
@@ -1995,6 +2027,11 @@ private slots:
         const QString ps1Dir = uploadDir + QStringLiteral("/000/CLV-P-12345");
         QVERIFY(QDir().mkpath(ps1Dir));
         {
+            QFile f(ps1Dir + QStringLiteral("/CLV-P-12345.desktop"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("[Desktop Entry]\nName=PS1\n");
+        }
+        {
             QFile f(ps1Dir + QStringLiteral("/CLV-P-12345.pbp"));
             QVERIFY(f.open(QIODevice::WriteOnly));
             f.write("PBP");
@@ -2002,11 +2039,31 @@ private slots:
         const QString nestedPs1Link = ps1Dir + QStringLiteral("/CLV-P-12345.link.pbp");
         QCOMPARE(::symlink("CLV-P-12345.pbp", nestedPs1Link.toUtf8().constData()), 0);
 
+        const QString linkedPs1Dir = uploadDir + QStringLiteral("/000/CLV-P-67890");
+        QVERIFY(QDir().mkpath(linkedPs1Dir));
+        {
+            QFile f(linkedPs1Dir + QStringLiteral("/CLV-P-67890.desktop"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("[Desktop Entry]\nName=LinkedPS1\n");
+        }
+        QCOMPARE(::symlink("../../.storage/CLV-P-67890/CLV-P-67890.pbp",
+                           (linkedPs1Dir + QStringLiteral("/CLV-P-67890.pbp")).toUtf8().constData()), 0);
+
+        const QString mixedDir = uploadDir + QStringLiteral("/000/CLV-P-99999");
+        QVERIFY(QDir().mkpath(mixedDir));
+        {
+            QFile f(mixedDir + QStringLiteral("/custom.sfrom"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("USERMOD");
+        }
+        QCOMPARE(::symlink((squashDir + QLatin1Char('/') + keep1 + QStringLiteral("/autoplay")).toUtf8().constData(),
+                           (mixedDir + QStringLiteral("/autoplay")).toUtf8().constData()), 0);
+
         const QString script = SyncTasks::buildOriginalGamesLinkScript(uploadDir, squashDir, lib, {});
         QVERIFY(!script.isEmpty());
-        QVERIFY(script.contains(squashDir + QLatin1Char('/') + keep1));
-        QVERIFY(script.contains(squashDir + QLatin1Char('/') + keep2));
-        QVERIFY(!script.contains(QStringLiteral("ln -sfn ") + escapeShellArg(squashDir + QLatin1Char('/') + uncheckedOrig)));
+        QVERIFY(script.contains(QStringLiteral("link_orig ") + escapeShellArg(squashDir + QLatin1Char('/') + keep1)));
+        QVERIFY(script.contains(QStringLiteral("link_orig ") + escapeShellArg(squashDir + QLatin1Char('/') + keep2)));
+        QVERIFY(!script.contains(QStringLiteral("link_orig ") + escapeShellArg(squashDir + QLatin1Char('/') + uncheckedOrig)));
 
         auto runSh = [](const QStringList& args, const QByteArray& input) -> int {
             QProcess proc;
@@ -2025,41 +2082,68 @@ private slots:
                   .arg(escapeShellArg(uploadDir));
         QCOMPARE(runSh({}, fullScript.toUtf8()), 0);
 
-        // Selected originals are valid symlinks pointing into squashDir (no ELOOP)
+        // Selected originals are REAL directories (NOT symlinks), with copied .desktop and symlinked assets
         for (const QString& code : {keep1, keep2}) {
-            const QString linkPath = uploadDir + QStringLiteral("/000/") + code;
-            QFileInfo fi(linkPath);
-            QVERIFY(fi.isSymLink());
-            QCOMPARE(fi.symLinkTarget(), squashDir + QLatin1Char('/') + code);
-            QVERIFY(QFile::exists(linkPath + QLatin1Char('/') + code + QStringLiteral(".desktop")));
+            const QString dstDir = uploadDir + QStringLiteral("/000/") + code;
+            const QString srcDir = squashDir + QLatin1Char('/') + code;
+            QFileInfo dirFi(dstDir);
+            QVERIFY(dirFi.exists());
+            QVERIFY(dirFi.isDir());
+            QVERIFY(!dirFi.isSymLink());
+
+            const QString desktopPath = dstDir + QLatin1Char('/') + code + QStringLiteral(".desktop");
+            QFileInfo desktopFi(desktopPath);
+            QVERIFY(desktopFi.exists());
+            QVERIFY(desktopFi.isFile());
+            QVERIFY(!desktopFi.isSymLink());
+            QFile df(desktopPath);
+            QVERIFY(df.open(QIODevice::ReadOnly));
+            QCOMPARE(df.readAll(), QByteArray("[Desktop Entry]\nName=Original-" + code.toUtf8() + "\n"));
+
+            for (const QString& asset : {code + QStringLiteral(".sfrom"),
+                                         code + QStringLiteral(".png"),
+                                         QStringLiteral("autoplay")}) {
+                QFileInfo assetFi(dstDir + QLatin1Char('/') + asset);
+                QVERIFY(assetFi.isSymLink());
+                QCOMPARE(assetFi.symLinkTarget(), srcDir + QLatin1Char('/') + asset);
+            }
+            QVERIFY(QFile::exists(dstDir + QStringLiteral("/autoplay/demo.bin")));
         }
 
-        // Unchecked original and all duplicate/stray symlinks + emptied folders are gone
+        // Unchecked original and all stale top-level symlinks + stale stub dirs + emptied folders are gone
+        QVERIFY(!QFileInfo(uploadDir + QStringLiteral("/000/") + uncheckedOrig).exists());
         QVERIFY(!QFileInfo(uploadDir + QStringLiteral("/000/") + uncheckedOrig).isSymLink());
-        QVERIFY(!QFileInfo::exists(uploadDir + QStringLiteral("/000/") + uncheckedOrig));
         QVERIFY(!QDir(uploadDir + QStringLiteral("/001")).exists());
         QVERIFY(!QDir(uploadDir + QStringLiteral("/003")).exists());
         QVERIFY(!QDir(uploadDir + QStringLiteral("/019")).exists());
 
-        // Mock squashfs sources and non-symlink custom directories/nested symlinks are untouched
+        // Mock squashfs sources and all non-stub custom/PS1/mixed directories are untouched
         for (const QString& code : {keep1, keep2, uncheckedOrig}) {
             QVERIFY(QFile::exists(squashDir + QLatin1Char('/') + code + QLatin1Char('/') + code + QStringLiteral(".desktop")));
+            QVERIFY(QFile::exists(squashDir + QLatin1Char('/') + code + QLatin1Char('/') + code + QStringLiteral(".sfrom")));
+            QVERIFY(QFile::exists(squashDir + QLatin1Char('/') + code + QStringLiteral("/autoplay/demo.bin")));
         }
         QVERIFY(QFile::exists(customDir + QStringLiteral("/CLV-U-KEEP1.desktop")));
         QVERIFY(QFile::exists(ps1Dir + QStringLiteral("/CLV-P-12345.pbp")));
         QVERIFY(QFileInfo(nestedPs1Link).isSymLink());
+        QVERIFY(QFile::exists(linkedPs1Dir + QStringLiteral("/CLV-P-67890.desktop")));
+        QVERIFY(QFileInfo(linkedPs1Dir + QStringLiteral("/CLV-P-67890.pbp")).isSymLink());
+        QVERIFY(QFile::exists(mixedDir + QStringLiteral("/custom.sfrom")));
 
-        // Unchecking all originals removes remaining CLV-P-* symlinks without touching custom games or squashfs
+        // Unchecking all originals removes CloverKit-generated stub dirs without touching custom/PS1 dirs or squashfs
         lib.setSelected(keep1, false);
         lib.setSelected(keep2, false);
         const QString clearScript = SyncTasks::buildOriginalGamesLinkScript(uploadDir, squashDir, lib, {});
         QCOMPARE(runSh({QStringLiteral("-n")}, clearScript.toUtf8()), 0);
         QCOMPARE(runSh({}, clearScript.toUtf8()), 0);
-        QVERIFY(!QFileInfo(uploadDir + QStringLiteral("/000/") + keep1).isSymLink());
-        QVERIFY(!QFileInfo(uploadDir + QStringLiteral("/000/") + keep2).isSymLink());
+        QVERIFY(!QDir(uploadDir + QStringLiteral("/000/") + keep1).exists());
+        QVERIFY(!QDir(uploadDir + QStringLiteral("/000/") + keep2).exists());
         QVERIFY(QFile::exists(customDir + QStringLiteral("/CLV-U-KEEP1.desktop")));
         QVERIFY(QFile::exists(ps1Dir + QStringLiteral("/CLV-P-12345.pbp")));
+        QVERIFY(QFile::exists(linkedPs1Dir + QStringLiteral("/CLV-P-67890.desktop")));
+        QVERIFY(QFile::exists(mixedDir + QStringLiteral("/custom.sfrom")));
         QVERIFY(QFile::exists(squashDir + QLatin1Char('/') + keep1 + QLatin1Char('/') + keep1 + QStringLiteral(".desktop")));
+        QVERIFY(QFile::exists(squashDir + QLatin1Char('/') + keep1 + QStringLiteral("/autoplay/demo.bin")));
     }
 };
 
