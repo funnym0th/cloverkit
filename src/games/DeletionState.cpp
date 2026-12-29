@@ -11,19 +11,28 @@
 #include <QLockFile>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <atomic>
 #include <algorithm>
 
 namespace hakchi::games {
 
 namespace {
 
-constexpr int kLockTimeoutMs = 5000;
+std::atomic<int> gLockTimeoutMs{5000};
 constexpr int kStaleLockMs = 30000;
 
 bool acquireStateLock(QLockFile& lock, const QString& libraryDir) {
     QDir().mkpath(libraryDir);
     lock.setStaleLockTime(kStaleLockMs);
-    return lock.tryLock(kLockTimeoutMs);
+    return lock.tryLock(gLockTimeoutMs.load());
+}
+
+void setBusyStatus(StateFileStatus* outStatus) {
+    if (outStatus) {
+        outStatus->damaged = false;
+        outStatus->busy = true;
+        outStatus->error = QStringLiteral("Library state is busy (locked by another process).");
+    }
 }
 
 bool writeAtomically(const QString& path, const QByteArray& data) {
@@ -351,8 +360,8 @@ QSet<QString> computeAutoImportSkipCodes(const QSet<QString>& tombstones,
     return skip;
 }
 
-bool canRunAutomaticImport(bool tombstonesDamaged) {
-    return !tombstonesDamaged;
+bool canRunAutomaticImport(bool tombstonesDamaged, bool tombstonesBusy) {
+    return !tombstonesDamaged && !tombstonesBusy;
 }
 
 QSet<QString> filterSeenCodes(const QSet<QString>& remoteCodes,
@@ -437,15 +446,20 @@ QString DeletionStateStore::selectionFilePath(const QString& libraryDir) {
     return QDir(libraryDir).filePath(QStringLiteral(".selection.json"));
 }
 
+int DeletionStateStore::lockTimeoutMs() {
+    return gLockTimeoutMs.load();
+}
+
+void DeletionStateStore::setLockTimeoutMs(int timeoutMs) {
+    gLockTimeoutMs.store(timeoutMs >= 0 ? timeoutMs : 5000);
+}
+
 bool DeletionStateStore::readTombstones(const QString& libraryDir,
                                         QSet<QString>* outCodes,
                                         StateFileStatus* outStatus) {
     QLockFile lock(lockFilePath(libraryDir));
     if (!acquireStateLock(lock, libraryDir)) {
-        if (outStatus) {
-            outStatus->damaged = true;
-            outStatus->error = QStringLiteral("Timed out acquiring library state lock.");
-        }
+        setBusyStatus(outStatus);
         return false;
     }
     return parseCodeSetFile(tombstonesFilePath(libraryDir), QStringLiteral("deleted"), outCodes, outStatus);
@@ -458,10 +472,7 @@ bool DeletionStateStore::mutateTombstones(const QString& libraryDir,
                                           StateFileStatus* outStatus) {
     QLockFile lock(lockFilePath(libraryDir));
     if (!acquireStateLock(lock, libraryDir)) {
-        if (outStatus) {
-            outStatus->damaged = true;
-            outStatus->error = QStringLiteral("Timed out acquiring library state lock.");
-        }
+        setBusyStatus(outStatus);
         return false;
     }
 
@@ -527,10 +538,7 @@ bool DeletionStateStore::restoreTombstonesBackup(const QString& libraryDir,
 
     QLockFile lock(lockFilePath(libraryDir));
     if (!acquireStateLock(lock, libraryDir)) {
-        if (outStatus) {
-            outStatus->damaged = true;
-            outStatus->error = QStringLiteral("Timed out acquiring library state lock.");
-        }
+        setBusyStatus(outStatus);
         return false;
     }
 
@@ -560,10 +568,7 @@ bool DeletionStateStore::resetTombstones(const QString& libraryDir,
                                          StateFileStatus* outStatus) {
     QLockFile lock(lockFilePath(libraryDir));
     if (!acquireStateLock(lock, libraryDir)) {
-        if (outStatus) {
-            outStatus->damaged = true;
-            outStatus->error = QStringLiteral("Timed out acquiring library state lock.");
-        }
+        setBusyStatus(outStatus);
         return false;
     }
 
@@ -587,10 +592,7 @@ bool DeletionStateStore::readSeenCodes(const QString& libraryDir,
                                        StateFileStatus* outStatus) {
     QLockFile lock(lockFilePath(libraryDir));
     if (!acquireStateLock(lock, libraryDir)) {
-        if (outStatus) {
-            outStatus->damaged = true;
-            outStatus->error = QStringLiteral("Timed out acquiring library state lock.");
-        }
+        setBusyStatus(outStatus);
         return false;
     }
     return parseCodeSetFile(seenCodesFilePath(libraryDir), QStringLiteral("seen"), outCodes, outStatus);
@@ -602,10 +604,7 @@ bool DeletionStateStore::mutateSeenCodes(const QString& libraryDir,
                                          StateFileStatus* outStatus) {
     QLockFile lock(lockFilePath(libraryDir));
     if (!acquireStateLock(lock, libraryDir)) {
-        if (outStatus) {
-            outStatus->damaged = true;
-            outStatus->error = QStringLiteral("Timed out acquiring library state lock.");
-        }
+        setBusyStatus(outStatus);
         return false;
     }
 
@@ -666,10 +665,7 @@ bool DeletionStateStore::restoreSeenCodesBackup(const QString& libraryDir,
 
     QLockFile lock(lockFilePath(libraryDir));
     if (!acquireStateLock(lock, libraryDir)) {
-        if (outStatus) {
-            outStatus->damaged = true;
-            outStatus->error = QStringLiteral("Timed out acquiring library state lock.");
-        }
+        setBusyStatus(outStatus);
         return false;
     }
 
@@ -699,10 +695,7 @@ bool DeletionStateStore::resetSeenCodes(const QString& libraryDir,
                                         StateFileStatus* outStatus) {
     QLockFile lock(lockFilePath(libraryDir));
     if (!acquireStateLock(lock, libraryDir)) {
-        if (outStatus) {
-            outStatus->damaged = true;
-            outStatus->error = QStringLiteral("Timed out acquiring library state lock.");
-        }
+        setBusyStatus(outStatus);
         return false;
     }
 
@@ -726,10 +719,7 @@ bool DeletionStateStore::readPendingDeletes(const QString& libraryDir,
                                             StateFileStatus* outStatus) {
     QLockFile lock(lockFilePath(libraryDir));
     if (!acquireStateLock(lock, libraryDir)) {
-        if (outStatus) {
-            outStatus->damaged = true;
-            outStatus->error = QStringLiteral("Timed out acquiring library state lock.");
-        }
+        setBusyStatus(outStatus);
         return false;
     }
     return parsePendingDeletesFile(pendingDeletesFilePath(libraryDir), outMap, outStatus);
@@ -742,10 +732,7 @@ bool DeletionStateStore::mutatePendingDeletes(const QString& libraryDir,
                                               StateFileStatus* outStatus) {
     QLockFile lock(lockFilePath(libraryDir));
     if (!acquireStateLock(lock, libraryDir)) {
-        if (outStatus) {
-            outStatus->damaged = true;
-            outStatus->error = QStringLiteral("Timed out acquiring library state lock.");
-        }
+        setBusyStatus(outStatus);
         return false;
     }
 
@@ -818,10 +805,7 @@ bool DeletionStateStore::restorePendingDeletesBackup(const QString& libraryDir,
 
     QLockFile lock(lockFilePath(libraryDir));
     if (!acquireStateLock(lock, libraryDir)) {
-        if (outStatus) {
-            outStatus->damaged = true;
-            outStatus->error = QStringLiteral("Timed out acquiring library state lock.");
-        }
+        setBusyStatus(outStatus);
         return false;
     }
 
@@ -851,10 +835,7 @@ bool DeletionStateStore::resetPendingDeletes(const QString& libraryDir,
                                              StateFileStatus* outStatus) {
     QLockFile lock(lockFilePath(libraryDir));
     if (!acquireStateLock(lock, libraryDir)) {
-        if (outStatus) {
-            outStatus->damaged = true;
-            outStatus->error = QStringLiteral("Timed out acquiring library state lock.");
-        }
+        setBusyStatus(outStatus);
         return false;
     }
 

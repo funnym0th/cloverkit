@@ -1538,6 +1538,23 @@ void GamesPage::onRemoveClicked() {
     }
     if (customCodes.isEmpty()) return;
 
+    while (library_->isDeletionStateBusy()) {
+        QMessageBox busyBox(this);
+        busyBox.setWindowTitle(QStringLiteral("Library Busy"));
+        busyBox.setIcon(QMessageBox::Warning);
+        busyBox.setText(QStringLiteral("Library state is currently locked by another process."));
+        busyBox.setInformativeText(QStringLiteral(
+            "Close any other CloverKit instance or wait for it to finish, then retry."));
+        auto* retryBtn = busyBox.addButton(QStringLiteral("Retry"), QMessageBox::AcceptRole);
+        auto* cancelBtn = busyBox.addButton(QMessageBox::Cancel);
+        busyBox.setDefaultButton(cancelBtn);
+        busyBox.exec();
+        if (busyBox.clickedButton() != retryBtn) {
+            return;
+        }
+        library_->reload();
+    }
+
     const QSet<QString> currentlyOnConsole = consoleOnline_ ? remoteSyncedCodes_ : QSet<QString>{};
     const games::DeletePlan plan = games::planDeletions(
         library_->games(),
@@ -1602,7 +1619,45 @@ void GamesPage::onRemoveClicked() {
     if (box.clickedButton() != deleteBtn) return;
 
     const games::DeleteGamesResult res = library_->deleteGames(customCodes, currentlyOnConsole);
-    if (res.tombstoneStateDamaged) {
+    if (res.stateBusy) {
+        QMessageBox busyBox(this);
+        busyBox.setWindowTitle(QStringLiteral("Library Busy"));
+        busyBox.setIcon(QMessageBox::Warning);
+        busyBox.setText(QStringLiteral("Library state is currently locked by another process. No games were deleted."));
+        auto* retryBtn = busyBox.addButton(QStringLiteral("Retry"), QMessageBox::AcceptRole);
+        auto* cancelBtn = busyBox.addButton(QMessageBox::Cancel);
+        busyBox.setDefaultButton(cancelBtn);
+        busyBox.exec();
+        if (busyBox.clickedButton() == retryBtn) {
+            library_->reload();
+            if (!library_->isDeletionStateBusy()) {
+                const games::DeleteGamesResult retryRes = library_->deleteGames(customCodes, currentlyOnConsole);
+                if (retryRes.stateBusy) {
+                    QMessageBox::warning(
+                        this,
+                        QStringLiteral("Library Busy"),
+                        QStringLiteral("Library state is still locked by another process. No games were deleted."));
+                } else if (retryRes.tombstoneStateDamaged) {
+                    QMessageBox::warning(
+                        this,
+                        QStringLiteral("Unreadable Deletion History"),
+                        QStringLiteral("The deletion history file (.deleted.json) could not be read. No files were deleted."));
+                } else if (!retryRes.failed.isEmpty()) {
+                    QMessageBox::warning(
+                        this,
+                        QStringLiteral("Delete Failed"),
+                        QStringLiteral("Could not delete %1 game(s): %2")
+                            .arg(retryRes.failed.size())
+                            .arg(retryRes.failed.join(QStringLiteral(", "))));
+                }
+            } else {
+                QMessageBox::warning(
+                    this,
+                    QStringLiteral("Library Busy"),
+                    QStringLiteral("Library state is still locked by another process. No games were deleted."));
+            }
+        }
+    } else if (res.tombstoneStateDamaged) {
         QMessageBox::warning(
             this,
             QStringLiteral("Unreadable Deletion History"),

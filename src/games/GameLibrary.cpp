@@ -1125,11 +1125,11 @@ GameEntry GameLibrary::importRom(const QString& romFilePath,
     if (findByCode(code)) {
         if (role_ == LibraryRole::PcLibrary) {
             bool stateCleared = false;
-            if (isPendingDelete(code)) {
+            if (isPendingDelete(code) && !pendingDeletesStatus_.isUnavailable()) {
                 clearPendingDeletes({code});
                 stateCleared = true;
             }
-            if (isTombstoned(code) && !tombstonesStatus_.damaged) {
+            if (isTombstoned(code) && !tombstonesStatus_.isUnavailable()) {
                 clearTombstones({code});
                 stateCleared = true;
             }
@@ -1246,6 +1246,13 @@ DeleteGamesResult GameLibrary::deleteGames(const QStringList& codes,
     loadTombstones();
     loadPendingDeletes();
 
+    // Fail closed when any deletion state file is locked/busy: no deletion, no file modification
+    if (isDeletionStateBusy()) {
+        result.stateBusy = true;
+        result.failed = codes;
+        return result;
+    }
+
     const DeletePlan plan = planDeletions(
         games_, codes, seenCodes_, seenCodesStatus_.damaged, currentlyOnConsole);
 
@@ -1259,6 +1266,7 @@ DeleteGamesResult GameLibrary::deleteGames(const QStringList& codes,
             if (!DeletionStateStore::mutateTombstones(
                     libraryDir_, toTombstone, {}, &tombstones_, &tombstonesStatus_)) {
                 result.tombstoneStateDamaged = tombstonesStatus_.damaged;
+                result.stateBusy = result.stateBusy || tombstonesStatus_.busy;
                 result.failed.append(plan.deleteNowCodes);
             } else {
                 QSet<QString> removedSet;
@@ -1275,7 +1283,7 @@ DeleteGamesResult GameLibrary::deleteGames(const QStringList& codes,
                     }
                 }
                 if (!removedSet.isEmpty()) {
-                    if (!pendingDeletesStatus_.damaged) {
+                    if (!pendingDeletesStatus_.isUnavailable()) {
                         DeletionStateStore::mutatePendingDeletes(
                             libraryDir_, {}, removedSet, &pendingDeletes_, &pendingDeletesStatus_);
                     }
@@ -1287,7 +1295,8 @@ DeleteGamesResult GameLibrary::deleteGames(const QStringList& codes,
 
     // 2. Previously seen (or unknown-history) games: keep files, mark pending deletion, unselect
     if (!plan.markPendingCodes.isEmpty()) {
-        if (pendingDeletesStatus_.damaged) {
+        if (pendingDeletesStatus_.isUnavailable()) {
+            result.stateBusy = result.stateBusy || pendingDeletesStatus_.busy;
             result.failed.append(plan.markPendingCodes);
         } else {
             QMap<QString, bool> toMark;
@@ -1308,6 +1317,7 @@ DeleteGamesResult GameLibrary::deleteGames(const QStringList& codes,
                         }
                     }
                 } else {
+                    result.stateBusy = result.stateBusy || pendingDeletesStatus_.busy;
                     result.failed.append(plan.markPendingCodes);
                 }
             }
@@ -1325,7 +1335,7 @@ int GameLibrary::finalizePendingDeletes(const QStringList& codes) {
 
     loadTombstones();
     loadPendingDeletes();
-    if (tombstonesStatus_.damaged || pendingDeletesStatus_.damaged) {
+    if (tombstonesStatus_.isUnavailable() || pendingDeletesStatus_.isUnavailable()) {
         return 0;
     }
 
@@ -1391,7 +1401,7 @@ int GameLibrary::removeGames(const QStringList& codes) {
     }
     if (removed > 0) {
         if (role_ == LibraryRole::PcLibrary) {
-            if (!pendingDeletesStatus_.damaged) {
+            if (!pendingDeletesStatus_.isUnavailable()) {
                 DeletionStateStore::mutatePendingDeletes(
                     libraryDir_, {}, removedSet, &pendingDeletes_, &pendingDeletesStatus_);
             }
@@ -1705,11 +1715,15 @@ void GameLibrary::clearPendingDeletes(const QStringList& codes) {
 }
 
 bool GameLibrary::hasPendingDeleteBackup() const {
-    return role_ == LibraryRole::PcLibrary && DeletionStateStore::hasValidPendingDeletesBackup(libraryDir_);
+    return role_ == LibraryRole::PcLibrary
+           && !pendingDeletesStatus_.busy
+           && DeletionStateStore::hasValidPendingDeletesBackup(libraryDir_);
 }
 
 bool GameLibrary::restorePendingDeleteBackup() {
-    if (role_ != LibraryRole::PcLibrary) return false;
+    if (role_ != LibraryRole::PcLibrary || (pendingDeletesStatus_.busy && !pendingDeletesStatus_.damaged)) {
+        return false;
+    }
     const bool ok = DeletionStateStore::restorePendingDeletesBackup(
         libraryDir_, &pendingDeletes_, &pendingDeletesStatus_);
     if (ok) reload();
@@ -1717,7 +1731,9 @@ bool GameLibrary::restorePendingDeleteBackup() {
 }
 
 bool GameLibrary::resetPendingDeleteState() {
-    if (role_ != LibraryRole::PcLibrary) return false;
+    if (role_ != LibraryRole::PcLibrary || (pendingDeletesStatus_.busy && !pendingDeletesStatus_.damaged)) {
+        return false;
+    }
     const bool ok = DeletionStateStore::resetPendingDeletes(
         libraryDir_, &pendingDeletes_, &pendingDeletesStatus_);
     if (ok) reload();
@@ -1735,11 +1751,15 @@ bool GameLibrary::clearTombstones(const QSet<QString>& codes) {
 }
 
 bool GameLibrary::hasTombstoneBackup() const {
-    return role_ == LibraryRole::PcLibrary && DeletionStateStore::hasValidTombstonesBackup(libraryDir_);
+    return role_ == LibraryRole::PcLibrary
+           && !tombstonesStatus_.busy
+           && DeletionStateStore::hasValidTombstonesBackup(libraryDir_);
 }
 
 bool GameLibrary::restoreTombstoneBackup() {
-    if (role_ != LibraryRole::PcLibrary) return false;
+    if (role_ != LibraryRole::PcLibrary || (tombstonesStatus_.busy && !tombstonesStatus_.damaged)) {
+        return false;
+    }
     const bool ok = DeletionStateStore::restoreTombstonesBackup(
         libraryDir_, &tombstones_, &tombstonesStatus_);
     if (ok) reload();
@@ -1747,7 +1767,9 @@ bool GameLibrary::restoreTombstoneBackup() {
 }
 
 bool GameLibrary::resetTombstoneState() {
-    if (role_ != LibraryRole::PcLibrary) return false;
+    if (role_ != LibraryRole::PcLibrary || (tombstonesStatus_.busy && !tombstonesStatus_.damaged)) {
+        return false;
+    }
     const bool ok = DeletionStateStore::resetTombstones(
         libraryDir_, &tombstones_, &tombstonesStatus_);
     if (ok) reload();
@@ -1768,18 +1790,22 @@ bool GameLibrary::recordSeenCodes(const QSet<QString>& remoteCodes) {
     }
     const QSet<QString> filtered = filterSeenCodes(remoteCodes, originalCodes);
     if (filtered.isEmpty()) {
-        return !seenCodesStatus_.damaged;
+        return !seenCodesStatus_.isUnavailable();
     }
     return DeletionStateStore::mutateSeenCodes(
         libraryDir_, filtered, &seenCodes_, &seenCodesStatus_);
 }
 
 bool GameLibrary::hasSeenCodesBackup() const {
-    return role_ == LibraryRole::PcLibrary && DeletionStateStore::hasValidSeenCodesBackup(libraryDir_);
+    return role_ == LibraryRole::PcLibrary
+           && !seenCodesStatus_.busy
+           && DeletionStateStore::hasValidSeenCodesBackup(libraryDir_);
 }
 
 bool GameLibrary::restoreSeenCodesBackup() {
-    if (role_ != LibraryRole::PcLibrary) return false;
+    if (role_ != LibraryRole::PcLibrary || (seenCodesStatus_.busy && !seenCodesStatus_.damaged)) {
+        return false;
+    }
     const bool ok = DeletionStateStore::restoreSeenCodesBackup(
         libraryDir_, &seenCodes_, &seenCodesStatus_);
     if (ok) reload();
@@ -1787,7 +1813,9 @@ bool GameLibrary::restoreSeenCodesBackup() {
 }
 
 bool GameLibrary::resetSeenCodesState() {
-    if (role_ != LibraryRole::PcLibrary) return false;
+    if (role_ != LibraryRole::PcLibrary || (seenCodesStatus_.busy && !seenCodesStatus_.damaged)) {
+        return false;
+    }
     const bool ok = DeletionStateStore::resetSeenCodes(
         libraryDir_, &seenCodes_, &seenCodesStatus_);
     if (ok) reload();
@@ -1843,7 +1871,10 @@ void GameLibrary::loadSeenCodes() {
 }
 
 void GameLibrary::reconcileTombstoneInvariant() {
-    if (role_ != LibraryRole::PcLibrary || tombstonesStatus_.damaged || tombstones_.isEmpty()) {
+    if (role_ != LibraryRole::PcLibrary
+        || tombstonesStatus_.isUnavailable()
+        || pendingDeletesStatus_.isUnavailable()
+        || tombstones_.isEmpty()) {
         return;
     }
     const QSet<QString> toClear = computeTombstonesToClearForInvariant(

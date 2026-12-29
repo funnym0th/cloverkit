@@ -122,9 +122,7 @@ MainWindow::MainWindow(QWidget* parent)
     onConsoleInfoUpdated(manager_->info());
     manager_->startMonitoring();
 
-    if (library_->isTombstoneStateDamaged()
-        || library_->isSeenCodesStateDamaged()
-        || library_->isPendingDeleteStateDamaged()) {
+    if (library_->isDeletionStateBusy() || library_->isDeletionStateDamaged()) {
         QTimer::singleShot(0, this, [this]() { promptDamagedDeletionState(false); });
     }
 }
@@ -1230,8 +1228,43 @@ QSet<QString> queryRemoteBinaries(core::HakchiManager* manager) {
 }
 } // namespace
 
+bool MainWindow::promptBusyDeletionState() {
+    if (!library_) return true;
+    while (library_->isDeletionStateBusy()) {
+        QMessageBox box(this);
+        box.setWindowTitle(QStringLiteral("Library Busy"));
+        box.setIcon(QMessageBox::Warning);
+        box.setText(QStringLiteral("Library state is currently locked by another process."));
+        box.setInformativeText(QStringLiteral(
+            "Close any other CloverKit instance or wait for it to finish, then retry."));
+        auto* retryBtn = box.addButton(QStringLiteral("Retry"), QMessageBox::AcceptRole);
+        auto* cancelBtn = box.addButton(QMessageBox::Cancel);
+        box.setDefaultButton(cancelBtn);
+        box.exec();
+        if (box.clickedButton() != retryBtn) {
+            return false;
+        }
+        library_->reload();
+    }
+    busyStatePrompted_ = false;
+    updateSyncActionBadge();
+    return true;
+}
+
 bool MainWindow::promptDamagedDeletionState(bool forcePrompt) {
     if (!library_) return true;
+    if (library_->isDeletionStateBusy()) {
+        if (!forcePrompt && busyStatePrompted_) {
+            return false;
+        }
+        busyStatePrompted_ = true;
+        if (!promptBusyDeletionState()) {
+            return false;
+        }
+    } else {
+        busyStatePrompted_ = false;
+    }
+
     const bool tombstonesDamaged = library_->isTombstoneStateDamaged();
     const bool seenDamaged = library_->isSeenCodesStateDamaged();
     const bool pendingDamaged = library_->isPendingDeleteStateDamaged();
@@ -1367,7 +1400,8 @@ void MainWindow::startInitialConsoleLoad() {
     QSettings qs;
     const QStringList importedModels = qs.value(QStringLiteral("sync/initialImportedModels")).toStringList();
     const bool modelAlreadyImported = modelKey.isEmpty() || importedModels.contains(modelKey);
-    const bool canAutoImport = games::canRunAutomaticImport(library_->isTombstoneStateDamaged());
+    const bool canAutoImport = games::canRunAutomaticImport(
+        library_->isTombstoneStateDamaged(), library_->isTombstoneStateBusy());
     const bool shouldCheckInitialImport = !modelAlreadyImported && canAutoImport;
     const QSet<QString> skipCodes = games::computeAutoImportSkipCodes(
         library_->tombstonedCodes(), library_->pendingDeleteCodeSet());
@@ -1880,6 +1914,9 @@ void MainWindow::onAddCustomAppClicked() {
 }
 
 void MainWindow::onSyncGamesClicked() {
+    if (library_->isDeletionStateBusy() && !promptBusyDeletionState()) {
+        return;
+    }
     if ((library_->isTombstoneStateDamaged() || library_->isPendingDeleteStateDamaged())
         && !promptDamagedDeletionState(true)) {
         return;
@@ -1950,7 +1987,8 @@ void MainWindow::onSyncGamesClicked() {
     const QString libDir = library_->libraryDir();
     const auto consoleType = library_->consoleType();
     const QStringList pendingDeletes = library_->pendingDeleteCodes();
-    const bool canAutoImport = games::canRunAutomaticImport(library_->isTombstoneStateDamaged());
+    const bool canAutoImport = games::canRunAutomaticImport(
+        library_->isTombstoneStateDamaged(), library_->isTombstoneStateBusy());
     const QSet<QString> skipCodes = games::computeAutoImportSkipCodes(
         library_->tombstonedCodes(), library_->pendingDeleteCodeSet());
 
@@ -1982,6 +2020,14 @@ void MainWindow::onSyncGamesClicked() {
             syncLib.setConsoleType(consoleType);
         } else {
             syncLib.reload();
+        }
+        if (syncLib.isDeletionStateBusy()
+            || syncLib.isTombstoneStateDamaged()
+            || syncLib.isPendingDeleteStateDamaged()) {
+            ctx.log(syncLib.isDeletionStateBusy()
+                        ? QStringLiteral("Library state is busy (locked by another process); aborting sync.")
+                        : QStringLiteral("Library deletion state is unreadable; aborting sync."));
+            return false;
         }
         for (const QString& code : pendingDeletes) {
             syncLib.setSelected(code, false, false);
@@ -2056,6 +2102,13 @@ void MainWindow::promptConsoleImportAndContinue(const QString& libDir,
                                                 const QSet<QString>& remoteCodes,
                                                 bool listedOk) {
     if (!listedOk) {
+        return;
+    }
+    if (library_->isDeletionStateBusy() && !promptBusyDeletionState()) {
+        return;
+    }
+    if ((library_->isTombstoneStateDamaged() || library_->isPendingDeleteStateDamaged())
+        && !promptDamagedDeletionState(true)) {
         return;
     }
     library_->recordSeenCodes(remoteCodes);
@@ -2141,6 +2194,9 @@ void MainWindow::promptConsoleImportAndContinue(const QString& libDir,
 
 void MainWindow::onImportFromConsoleClicked() {
     if (!WaitingConsoleDialog::waitForConsole(manager_, WaitingConsoleDialog::Mode::SshOnline, this)) {
+        return;
+    }
+    if (library_->isDeletionStateBusy() && !promptBusyDeletionState()) {
         return;
     }
     if ((library_->isTombstoneStateDamaged() || library_->isPendingDeleteStateDamaged())

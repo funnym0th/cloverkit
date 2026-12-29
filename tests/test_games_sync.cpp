@@ -12,6 +12,7 @@
 #include "tasks/SaveTasks.h"
 #include "tasks/SyncTasks.h"
 
+#include <QLockFile>
 #include <QThread>
 #include <QtTest/QtTest>
 #include <zlib.h>
@@ -2630,6 +2631,119 @@ private slots:
         damagedLib.reload();
         QVERIFY(!damagedLib.isTombstoned(g2.code));
         QVERIFY(damagedLib.isTombstoned(g1.code));
+    }
+
+    void testHeldStateLockReportsBusyNotDamagedAndFailsClosed() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString libDir = tmp.filePath(QStringLiteral("lib"));
+        GameLibrary lib(LibraryRole::PcLibrary, libDir);
+        lib.setIncludeOriginalGames(false);
+
+        const QString rom1 = tmp.filePath(QStringLiteral("Locked1.sfc"));
+        const QString rom2 = tmp.filePath(QStringLiteral("Locked2.sfc"));
+        const QString rom3 = tmp.filePath(QStringLiteral("Locked3.sfc"));
+        {
+            QFile f1(rom1);
+            QVERIFY(f1.open(QIODevice::WriteOnly));
+            f1.write(QByteArray(65536, '\xE1'));
+            QFile f2(rom2);
+            QVERIFY(f2.open(QIODevice::WriteOnly));
+            f2.write(QByteArray(65536, '\xE2'));
+            QFile f3(rom3);
+            QVERIFY(f3.open(QIODevice::WriteOnly));
+            f3.write(QByteArray(65536, '\xE3'));
+        }
+        const GameEntry g1 = lib.importRom(rom1, false);
+        const GameEntry g2 = lib.importRom(rom2, false);
+        const GameEntry g3 = lib.importRom(rom3, false);
+
+        // Seed valid .deleted.json (g1), .seen_codes.json (g2), and .pending_delete.json (g2)
+        lib.deleteGames({g1.code}, {});
+        QVERIFY(lib.isTombstoned(g1.code));
+        QVERIFY(lib.recordSeenCodes({g2.code}));
+        lib.deleteGames({g2.code}, {});
+        QVERIFY(lib.isPendingDelete(g2.code));
+
+        auto readBytes = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        const QString deletedPath = DeletionStateStore::tombstonesFilePath(libDir);
+        const QString seenPath = DeletionStateStore::seenCodesFilePath(libDir);
+        const QString pendingPath = DeletionStateStore::pendingDeletesFilePath(libDir);
+        const QByteArray deletedBefore = readBytes(deletedPath);
+        const QByteArray seenBefore = readBytes(seenPath);
+        const QByteArray pendingBefore = readBytes(pendingPath);
+        QVERIFY(!deletedBefore.isEmpty());
+        QVERIFY(!seenBefore.isEmpty());
+        QVERIFY(!pendingBefore.isEmpty());
+
+        // Use a short lock timeout for the test and restore on scope exit
+        const int prevTimeout = DeletionStateStore::lockTimeoutMs();
+        struct TimeoutReset {
+            int prev;
+            ~TimeoutReset() { DeletionStateStore::setLockTimeoutMs(prev); }
+        } resetGuard{prevTimeout};
+        DeletionStateStore::setLockTimeoutMs(40);
+
+        // Hold .state.lock in the library directory to simulate another CloverKit instance
+        QLockFile externalLock(DeletionStateStore::lockFilePath(libDir));
+        externalLock.setStaleLockTime(30000);
+        QVERIFY(externalLock.tryLock(1000));
+
+        // 1. Fresh reload under held lock reports BUSY, never DAMAGED
+        GameLibrary busyLib(LibraryRole::PcLibrary, libDir);
+        busyLib.setIncludeOriginalGames(false);
+        busyLib.reload();
+        QVERIFY(busyLib.isDeletionStateBusy());
+        QVERIFY(busyLib.isTombstoneStateBusy());
+        QVERIFY(busyLib.isSeenCodesStateBusy());
+        QVERIFY(busyLib.isPendingDeleteStateBusy());
+        QVERIFY(!busyLib.isDeletionStateDamaged());
+        QVERIFY(!busyLib.isTombstoneStateDamaged());
+        QVERIFY(!busyLib.isSeenCodesStateDamaged());
+        QVERIFY(!busyLib.isPendingDeleteStateDamaged());
+
+        // 2. Restore/reset are not offered or triggered on busy
+        QVERIFY(!busyLib.hasTombstoneBackup());
+        QVERIFY(!busyLib.hasSeenCodesBackup());
+        QVERIFY(!busyLib.hasPendingDeleteBackup());
+        QVERIFY(!busyLib.restoreTombstoneBackup());
+        QVERIFY(!busyLib.resetTombstoneState());
+        QVERIFY(!busyLib.restoreSeenCodesBackup());
+        QVERIFY(!busyLib.resetSeenCodesState());
+        QVERIFY(!busyLib.restorePendingDeleteBackup());
+        QVERIFY(!busyLib.resetPendingDeleteState());
+
+        // 3. Automatic import is blocked while busy
+        QVERIFY(!canRunAutomaticImport(busyLib.isTombstoneStateDamaged(), busyLib.isTombstoneStateBusy()));
+
+        // 4. Deletions & finalizations fail closed (no files deleted, no state modified)
+        const DeleteGamesResult delRes = busyLib.deleteGames({g3.code}, {});
+        QVERIFY(delRes.stateBusy);
+        QVERIFY(!delRes.tombstoneStateDamaged);
+        QVERIFY(delRes.deletedNow.isEmpty());
+        QVERIFY(delRes.markedPending.isEmpty());
+        QVERIFY(QDir(g3.directory).exists());
+        QCOMPARE(busyLib.finalizePendingDeletes({g2.code}), 0);
+        QVERIFY(QDir(g2.directory).exists());
+
+        // 5. All existing state files on disk remain byte-identical
+        QCOMPARE(readBytes(deletedPath), deletedBefore);
+        QCOMPARE(readBytes(seenPath), seenBefore);
+        QCOMPARE(readBytes(pendingPath), pendingBefore);
+
+        // 6. Once the external lock is released, reload recovers cleanly
+        externalLock.unlock();
+        busyLib.reload();
+        QVERIFY(!busyLib.isDeletionStateBusy());
+        QVERIFY(!busyLib.isDeletionStateDamaged());
+        QVERIFY(busyLib.isTombstoned(g1.code));
+        QVERIFY(busyLib.isPendingDelete(g2.code));
+        QVERIFY(busyLib.isSeenCode(g2.code));
+        QVERIFY(canRunAutomaticImport(busyLib.isTombstoneStateDamaged(), busyLib.isTombstoneStateBusy()));
     }
 };
 

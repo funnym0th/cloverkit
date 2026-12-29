@@ -114,6 +114,7 @@ private:
     void updateStatusDot();
     void updateConsoleMetricsUi(const core::ConsoleInfo& info);
     void startInitialConsoleLoad();
+    bool promptBusyDeletionState();
     bool promptDamagedDeletionState(bool forcePrompt = false);
     void promptConsoleImportAndContinue(const QString& libDir,
                                         const QSet<QString>& remoteCodes,
@@ -236,6 +237,7 @@ private:
     core::ConnectionState lastConsoleState_ = core::ConnectionState::Disconnected;
     bool needsInitialSyncRefresh_ = false;
     bool damagedStatePrompted_ = false;
+    bool busyStatePrompted_ = false;
 
     // Collapsible log dock
     QDockWidget* logDock_ = nullptr;

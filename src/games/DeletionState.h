@@ -23,7 +23,10 @@ enum class DeleteAction {
 
 struct StateFileStatus {
     bool damaged = false;
+    bool busy = false;
     QString error;
+
+    bool isUnavailable() const { return damaged || busy; }
 };
 
 struct DeletePlan {
@@ -57,8 +60,8 @@ QStringList computeConsoleRemovalCodes(const QVector<GameEntry>& games,
 QSet<QString> computeAutoImportSkipCodes(const QSet<QString>& tombstones,
                                          const QSet<QString>& pendingDeletes);
 
-// Damaged tombstones fail closed: skip automatic imports so deleted games cannot return.
-bool canRunAutomaticImport(bool tombstonesDamaged);
+// Damaged or busy tombstones fail closed: skip automatic imports so deleted games cannot return.
+bool canRunAutomaticImport(bool tombstonesDamaged, bool tombstonesBusy = false);
 
 // Filter a remote code listing to trackable custom games (excludes CLV-S-*, CLV-P-*, originals).
 QSet<QString> filterSeenCodes(const QSet<QString>& remoteCodes,
@@ -91,6 +94,10 @@ public:
     static QString pendingDeletesFilePath(const QString& libraryDir);
     static QString pendingDeletesBackupPath(const QString& libraryDir);
     static QString selectionFilePath(const QString& libraryDir);
+
+    // Override QLockFile acquisition timeout (defaults to 5000 ms; useful for deterministic tests).
+    static int lockTimeoutMs();
+    static void setLockTimeoutMs(int timeoutMs);
 
     static bool readTombstones(const QString& libraryDir,
                                QSet<QString>* outCodes,

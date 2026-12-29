@@ -36,6 +36,7 @@ struct DeleteGamesResult {
     QStringList markedPending;
     QStringList failed;
     bool tombstoneStateDamaged = false;
+    bool stateBusy = false;
 };
 
 class GameLibrary : public QObject {
@@ -116,6 +117,7 @@ public:
     bool cancelPendingDelete(const QString& code);
     void clearPendingDeletes(const QStringList& codes);
     bool isPendingDeleteStateDamaged() const { return pendingDeletesStatus_.damaged; }
+    bool isPendingDeleteStateBusy() const { return pendingDeletesStatus_.busy; }
     bool hasPendingDeleteBackup() const;
     bool restorePendingDeleteBackup();
     bool resetPendingDeleteState();
@@ -125,6 +127,7 @@ public:
     const QSet<QString>& tombstonedCodes() const { return tombstones_; }
     bool clearTombstones(const QSet<QString>& codes);
     bool isTombstoneStateDamaged() const { return tombstonesStatus_.damaged; }
+    bool isTombstoneStateBusy() const { return tombstonesStatus_.busy; }
     QString tombstoneStateError() const { return tombstonesStatus_.error; }
     bool hasTombstoneBackup() const;
     bool restoreTombstoneBackup();
@@ -135,10 +138,18 @@ public:
     const QSet<QString>& seenCodes() const { return seenCodes_; }
     bool recordSeenCodes(const QSet<QString>& remoteCodes);
     bool isSeenCodesStateDamaged() const { return seenCodesStatus_.damaged; }
+    bool isSeenCodesStateBusy() const { return seenCodesStatus_.busy; }
     QString seenCodesStateError() const { return seenCodesStatus_.error; }
     bool hasSeenCodesBackup() const;
     bool restoreSeenCodesBackup();
     bool resetSeenCodesState();
+
+    bool isDeletionStateBusy() const {
+        return tombstonesStatus_.busy || pendingDeletesStatus_.busy || seenCodesStatus_.busy;
+    }
+    bool isDeletionStateDamaged() const {
+        return tombstonesStatus_.damaged || pendingDeletesStatus_.damaged || seenCodesStatus_.damaged;
+    }
 
     // 1:1 with Hakchi2-CE SnesGame.MakeSfrom
     static QByteArray convertSnesRomToSfrom(const QByteArray& rawRomNoHeader, uint8_t* outSaveCount = nullptr);
