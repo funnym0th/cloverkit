@@ -520,7 +520,8 @@ StagedImportResult SyncTasks::importStagedGamesDirectoryDetailed(const QString& 
             ++result.skippedCount;
             continue;
         }
-        if (!QFile::exists(QDir(dirPath).filePath(dirName + QStringLiteral(".desktop")))) {
+        const QFileInfo desktopFi(QDir(dirPath).filePath(dirName + QStringLiteral(".desktop")));
+        if (!desktopFi.exists() || desktopFi.isSymLink() || !desktopFi.isFile()) {
             continue;
         }
 
@@ -567,6 +568,15 @@ StagedImportResult SyncTasks::importStagedGamesDirectoryDetailed(const QString& 
             }
         }
 
+        const QFileInfo stagedDesktopFi(QDir(siblingStageDir).filePath(dirName + QStringLiteral(".desktop")));
+        if (!stagedDesktopFi.exists() || stagedDesktopFi.isSymLink() || !stagedDesktopFi.isFile()) {
+            QDir(siblingStageDir).removeRecursively();
+            result.failedCodes.append(dirName);
+            ++result.failedCount;
+            result.error = QStringLiteral("Staged directory for %1 is missing a valid .desktop file.").arg(dirName);
+            continue;
+        }
+
         // Optional deterministic test barrier (runs outside lock, right before acquiring .state.lock).
         if (opts.beforePublishHook) {
             opts.beforePublishHook(dirName);
@@ -589,6 +599,7 @@ StagedImportResult SyncTasks::importStagedGamesDirectoryDetailed(const QString& 
                     return false;
                 }
                 if (opts.recheckPcDeletionState
+                    && !opts.allowedRestoreCodes.contains(dirName)
                     && (snap.tombstones.contains(dirName) || snap.pendingDeletes.contains(dirName))) {
                     skippedUnderLock = true;
                     return false;
@@ -665,9 +676,9 @@ bool SyncTasks::importGamesFromConsole(core::HakchiManager* mgr,
                                        core::TaskContext& ctx,
                                        bool onlyMissing,
                                        const QSet<QString>& skipCodes,
-                                       bool recheckPcDeletionState) {
+                                       const QSet<QString>& allowedRestoreCodes) {
     if (!library) return false;
-    return importGamesFromConsole(mgr, library->libraryDir(), ctx, onlyMissing, skipCodes, recheckPcDeletionState);
+    return importGamesFromConsole(mgr, library->libraryDir(), ctx, onlyMissing, skipCodes, allowedRestoreCodes);
 }
 
 bool SyncTasks::importGamesFromConsole(core::HakchiManager* mgr,
@@ -675,7 +686,7 @@ bool SyncTasks::importGamesFromConsole(core::HakchiManager* mgr,
                                        core::TaskContext& ctx,
                                        bool onlyMissing,
                                        const QSet<QString>& skipCodes,
-                                       bool recheckPcDeletionState) {
+                                       const QSet<QString>& allowedRestoreCodes) {
     if (!mgr->shell()->isOnline()) {
         ctx.log(QStringLiteral("Console is not connected."));
         return false;
@@ -753,7 +764,8 @@ bool SyncTasks::importGamesFromConsole(core::HakchiManager* mgr,
     StagedImportOptions stageOpts;
     stageOpts.onlyMissing = onlyMissing;
     stageOpts.skipCodes = skipCodes;
-    stageOpts.recheckPcDeletionState = recheckPcDeletionState;
+    stageOpts.recheckPcDeletionState = true;
+    stageOpts.allowedRestoreCodes = allowedRestoreCodes;
     const StagedImportResult importRes = importStagedGamesDirectoryDetailed(stagingDir, libraryDir, stageOpts);
 
     QDir(stagingDir).removeRecursively();

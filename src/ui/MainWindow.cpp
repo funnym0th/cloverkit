@@ -2200,11 +2200,12 @@ void MainWindow::promptConsoleImportAndContinue(const QString& libDir,
             library_->tombstonedCodes(), library_->pendingDeleteCodeSet());
     }
 
+    const QSet<QString> allowedRestoreCodes = restoreDeleted ? deletedOnConsole : QSet<QString>{};
     runAsyncTask(
         QStringLiteral("Importing games from console..."),
-        [this, libDir, skipCodes, restoreDeleted, deletedOnConsole](core::TaskContext& importCtx) {
+        [this, libDir, skipCodes, allowedRestoreCodes, restoreDeleted, deletedOnConsole](core::TaskContext& importCtx) {
             bool ok = tasks::SyncTasks::importGamesFromConsole(
-                manager_, libDir, importCtx, false, skipCodes, /*recheckPcDeletionState=*/!restoreDeleted);
+                manager_, libDir, importCtx, false, skipCodes, allowedRestoreCodes);
             if (ok) {
                 QMetaObject::invokeMethod(
                     this,
@@ -2215,12 +2216,17 @@ void MainWindow::promptConsoleImportAndContinue(const QString& libDir,
                             return;
                         }
                         if (restoreDeleted && !deletedOnConsole.isEmpty()) {
-                            QStringList restoredCodes;
                             QStringList restoredPending;
                             QSet<QString> restoredTombstones;
+                            bool selectionFailed = false;
+                            // Persist selection BEFORE clearing pending/tombstone so a selection write failure
+                            // leaves deletion state intact and retrying the import re-enters restoration.
                             for (const QString& code : deletedOnConsole) {
                                 if (!library_->findByCode(code)) continue;
-                                restoredCodes.append(code);
+                                if (!library_->setSelected(code, true, true)) {
+                                    selectionFailed = true;
+                                    continue;
+                                }
                                 if (library_->isPendingDelete(code)) {
                                     restoredPending.append(code);
                                 }
@@ -2229,20 +2235,14 @@ void MainWindow::promptConsoleImportAndContinue(const QString& libDir,
                                 }
                             }
                             QStringList stateErrors;
+                            if (selectionFailed) {
+                                stateErrors << QStringLiteral("selection state (.selection.json)");
+                            }
                             if (!restoredPending.isEmpty() && !library_->clearPendingDeletes(restoredPending)) {
                                 stateErrors << QStringLiteral("pending deletions (.pending_delete.json)");
                             }
                             if (!restoredTombstones.isEmpty() && !library_->clearTombstones(restoredTombstones)) {
                                 stateErrors << QStringLiteral("deletion history (.deleted.json)");
-                            }
-                            bool selectionFailed = false;
-                            for (const QString& code : restoredCodes) {
-                                if (!library_->setSelected(code, true, true)) {
-                                    selectionFailed = true;
-                                }
-                            }
-                            if (selectionFailed) {
-                                stateErrors << QStringLiteral("selection state (.selection.json)");
                             }
                             library_->reload();
                             if (!stateErrors.isEmpty()) {

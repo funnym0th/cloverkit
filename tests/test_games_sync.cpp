@@ -3066,6 +3066,41 @@ private slots:
         const QStringList leftoverStages = QDir(libDir).entryList(
             {QStringLiteral(".import-stage-*")}, QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot);
         QVERIFY(leftoverStages.isEmpty());
+
+        // Scoped allowedRestoreCodes restores ONLY explicitly approved codes while still skipping
+        // other tombstoned codes under the single .state.lock.
+        const QString romApproved = tmp.filePath(QStringLiteral("ApprovedRestore.sfc"));
+        {
+            QFile f(romApproved);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(QByteArray(65536, '\x35'));
+        }
+        const GameEntry gApproved = finalLib.importRom(romApproved, false);
+        const QString approvedCode = gApproved.code;
+        finalLib.deleteGames({approvedCode}, {});
+        QVERIFY(finalLib.isTombstoned(approvedCode));
+
+        const QString stagingScoped = tmp.filePath(QStringLiteral("staging_scoped"));
+        for (const QString& c : {code, approvedCode}) {
+            const QString d = QDir(stagingScoped).filePath(QStringLiteral("000/") + c);
+            QVERIFY(QDir().mkpath(d));
+            DesktopFile df;
+            df.code = c;
+            df.name = c;
+            df.exec = QStringLiteral("/bin/snes9x2010 /var/games/%1/%1.sfc").arg(c);
+            QVERIFY(df.saveToFile(QDir(d).filePath(c + QStringLiteral(".desktop")), true, false));
+        }
+        StagedImportOptions scopedOpts;
+        scopedOpts.onlyMissing = false;
+        scopedOpts.recheckPcDeletionState = true;
+        scopedOpts.allowedRestoreCodes = {approvedCode};
+        const StagedImportResult scopedRes =
+            SyncTasks::importStagedGamesDirectoryDetailed(stagingScoped, libDir, scopedOpts);
+        QVERIFY(scopedRes.ok());
+        QCOMPARE(scopedRes.importedCodes, QStringList{approvedCode});
+        QVERIFY(scopedRes.skippedCodes.contains(code));
+        QVERIFY(!QDir(QDir(libDir).filePath(code)).exists());
+        QVERIFY(QDir(QDir(libDir).filePath(approvedCode)).exists());
     }
 
     void testPhase11_4_ConfirmedRemoteRemovalAndEmptyVsMissingUploadPath() {
@@ -3255,6 +3290,32 @@ private slots:
             QVERIFY(r.open(QIODevice::ReadOnly));
             QCOMPARE(r.readAll(), newExistingRom);
         }
+
+        // Symlink-only staged directory (e.g. Linked Sync 000/CLV-... pointing to .storage) must NOT
+        // wipe out an existing valid local game when copy fallback skips symlinks.
+        const QString symStaging = tmp.filePath(QStringLiteral("staging_sym"));
+        const QString symTarget = tmp.filePath(QStringLiteral("sym_target.desktop"));
+        {
+            QFile tf(symTarget);
+            QVERIFY(tf.open(QIODevice::WriteOnly));
+            tf.write(origDesktop);
+        }
+        const QString symGameDir = QDir(symStaging).filePath(QStringLiteral("000/") + existingCode);
+        QVERIFY(QDir().mkpath(symGameDir));
+        QVERIFY(QFile::link(symTarget, QDir(symGameDir).filePath(existingCode + QStringLiteral(".desktop"))));
+
+        StagedImportOptions symOpts;
+        symOpts.onlyMissing = false;
+        symOpts.recheckPcDeletionState = true;
+        symOpts.renameDirHook = [](const QString&, const QString&) { return false; };
+        const StagedImportResult symRes =
+            SyncTasks::importStagedGamesDirectoryDetailed(symStaging, libDir, symOpts);
+        QCOMPARE(symRes.importedCount, 0);
+        {
+            QFile r(QDir(existingDir).filePath(existingCode + QStringLiteral(".sfc")));
+            QVERIFY(r.open(QIODevice::ReadOnly));
+            QCOMPARE(r.readAll(), newExistingRom);
+        }
     }
 
     void testPhase11_6_StateWriteFailureAfterPreflightSurfacesErrorAndAllowsRetry() {
@@ -3337,7 +3398,11 @@ private slots:
         QVERIFY(lib.findByCode(gTomb.code) && lib.findByCode(gTomb.code)->selected);
         QVERIFY(!computeConsoleRemovalCodes(lib.games(), lib.pendingDeleteCodeSet(), lib.tombstonedCodes()).contains(gTomb.code));
 
-        // 3. Write failure on .selection.json after preflight -> throws; retry persists selection
+        // 3. Write failure on .selection.json after preflight for a pending game -> throws AND
+        // keeps pending record intact so retrying restoration re-enters and persists selected == true.
+        QVERIFY(lib.recordSeenCodes({gSel.code}));
+        lib.deleteGames({gSel.code}, {});
+        QVERIFY(lib.isPendingDelete(gSel.code));
         const QString selectionPath = DeletionStateStore::selectionFilePath(libDir);
         DeletionStateStore::setWriteHookForTesting([&](const QString& path) {
             return path != selectionPath;
@@ -3345,13 +3410,22 @@ private slots:
         bool selThrew = false;
         try { lib.importRom(romSel, false); } catch (const std::exception&) { selThrew = true; }
         QVERIFY(selThrew);
+        {
+            GameLibrary check(LibraryRole::PcLibrary, libDir);
+            check.setIncludeOriginalGames(false);
+            check.reload();
+            QVERIFY(check.isPendingDelete(gSel.code));
+            QVERIFY(check.findByCode(gSel.code) && !check.findByCode(gSel.code)->selected);
+        }
         DeletionStateStore::setWriteHookForTesting({});
         lib.importRom(romSel, false);
         {
             GameLibrary check(LibraryRole::PcLibrary, libDir);
             check.setIncludeOriginalGames(false);
             check.reload();
+            QVERIFY(!check.isPendingDelete(gSel.code));
             QVERIFY(check.findByCode(gSel.code) && check.findByCode(gSel.code)->selected);
+            QVERIFY(!computeConsoleRemovalCodes(check.games(), check.pendingDeleteCodeSet(), check.tombstonedCodes()).contains(gSel.code));
         }
     }
 

@@ -1149,6 +1149,12 @@ GameEntry GameLibrary::importRom(const QString& romFilePath,
                 throw std::runtime_error(
                     "Imported ROM files, but deletion history (.deleted.json) became unavailable. Retry import to finalize restoration.");
             }
+            // Persist selection BEFORE clearing pending/tombstone so a selection write failure
+            // keeps deletion state intact and retry re-enters restoration cleanly.
+            if (!setSelected(code, true, true)) {
+                throw std::runtime_error(
+                    "Imported ROM files, but failed to save selection state (.selection.json). Retry import after resolving the write error.");
+            }
             bool stateCleared = false;
             if (isPendingDelete(code)) {
                 if (!clearPendingDeletes({code})) {
@@ -1163,10 +1169,6 @@ GameEntry GameLibrary::importRom(const QString& romFilePath,
                         "Imported ROM files, but failed to update deletion history (.deleted.json). Retry import after resolving the write error.");
                 }
                 stateCleared = true;
-            }
-            if (!setSelected(code, true, true)) {
-                throw std::runtime_error(
-                    "Imported ROM files, but failed to save selection state (.selection.json). Retry import after resolving the write error.");
             }
             if (stateCleared) {
                 emit libraryChanged();

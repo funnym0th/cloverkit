@@ -52,8 +52,10 @@ struct StagedImportOptions {
     bool onlyMissing = false;
     QSet<QString> skipCodes;
     // When true, re-reads .deleted.json and .pending_delete.json under a single .state.lock
-    // immediately before publishing each staged directory and skips any tombstoned/pending code.
+    // immediately before publishing each staged directory and skips any tombstoned/pending code
+    // not explicitly listed in allowedRestoreCodes.
     bool recheckPcDeletionState = true;
+    QSet<QString> allowedRestoreCodes;
 
     // Optional deterministic hooks for unit testing (empty in production).
     std::function<void(const QString& code)> beforePublishHook;
@@ -124,13 +126,13 @@ public:
                                        core::TaskContext& ctx,
                                        bool onlyMissing = false,
                                        const QSet<QString>& skipCodes = {},
-                                       bool recheckPcDeletionState = true);
+                                       const QSet<QString>& allowedRestoreCodes = {});
     static bool importGamesFromConsole(core::HakchiManager* mgr,
                                        const QString& libraryDir,
                                        core::TaskContext& ctx,
                                        bool onlyMissing = false,
                                        const QSet<QString>& skipCodes = {},
-                                       bool recheckPcDeletionState = true);
+                                       const QSet<QString>& allowedRestoreCodes = {});
 
     // Non-destructive sync: uploads checked custom games & links checked originals (never deletes existing console games)
     static bool syncToConsole(core::HakchiManager* mgr,
