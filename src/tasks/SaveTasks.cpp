@@ -7,6 +7,7 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
 #include <QTemporaryDir>
 #include <algorithm>
 
@@ -295,8 +296,13 @@ bool SaveTasks::exportSaveItem(core::HakchiManager* mgr,
     }
 
     const QString cmd = (slot == 0)
-        ? QStringLiteral("cat /var/lib/clover/profiles/0/%1/cartridge.sram").arg(code)
-        : QStringLiteral("cd /var/lib/clover/profiles/0 && tar -cz \"%1/suspendpoint%2\"").arg(code).arg(slot);
+        ? QStringLiteral(
+              R"sh(d="/var/lib/clover/profiles/0/%1"; if [ -f "$d/cartridge.sram" ] && [ "$(wc -c < "$d/cartridge.sram")" -gt 20 ]; then cat "$d/cartridge.sram"; elif [ -f "$d/save.sram" ]; then cat "$d/save.sram"; elif [ -f "$d/cartridge.sram" ]; then cat "$d/cartridge.sram"; else exit 1; fi)sh")
+              .arg(code)
+        : QStringLiteral(
+              R"sh(cd /var/lib/clover/profiles/0 && if [ -d "%1/suspendpoint%2" ]; then tar -cz "%1/suspendpoint%2"; else files=""; for f in "%1/%2.state" "%1/%2.png" "%1/%2.state.png"; do [ -e "$f" ] && files="$files $f"; done; [ -n "$files" ] && tar -cz $files; fi)sh")
+              .arg(code)
+              .arg(slot);
 
     int64_t totalBytes = 0;
     int rc = -1;
@@ -352,8 +358,13 @@ bool SaveTasks::deleteSaveItem(core::HakchiManager* mgr,
                                       : QStringLiteral("Slot %1").arg(slot);
     ctx.setStatus(QStringLiteral("Deleting %1 for %2...").arg(label, code));
     const QString cmd = (slot == 0)
-        ? QStringLiteral("rm -f /var/lib/clover/profiles/0/%1/cartridge.sram && rmdir /var/lib/clover/profiles/0/%1 2>/dev/null || true").arg(code)
-        : QStringLiteral("rm -rf /var/lib/clover/profiles/0/%1/suspendpoint%2 && rmdir /var/lib/clover/profiles/0/%1 2>/dev/null || true").arg(code).arg(slot);
+        ? QStringLiteral(
+              R"sh(rm -f "/var/lib/clover/profiles/0/%1/cartridge.sram" "/var/lib/clover/profiles/0/%1/save.sram" && { rmdir "/var/lib/clover/profiles/0/%1" 2>/dev/null || true; })sh")
+              .arg(code)
+        : QStringLiteral(
+              R"sh(rm -rf "/var/lib/clover/profiles/0/%1/suspendpoint%2" "/var/lib/clover/profiles/0/%1/%2.state" "/var/lib/clover/profiles/0/%1/%2.png" "/var/lib/clover/profiles/0/%1/%2.state.png" && { rmdir "/var/lib/clover/profiles/0/%1" 2>/dev/null || true; })sh")
+              .arg(code)
+              .arg(slot);
 
     const int rc = mgr->shell()->execute(cmd, {}, nullptr, nullptr, 5000, false);
     if (rc != 0) {
@@ -411,19 +422,28 @@ QVector<SaveSlotThumb> SaveTasks::fetchSaveSlotThumbnails(core::HakchiManager* m
         return result;
     }
 
-    static const QRegularExpression kSlotRe(QStringLiteral("suspendpoint([1-4])"));
+    static const QRegularExpression kSnesSlotRe(QStringLiteral("suspendpoint([1-4])"));
+    static const QRegularExpression kNesSlotRe(QStringLiteral("^([1-4])(?:\\.state)?\\.png$"));
+    const QDir rootDir(tmpDir.path());
     QStringList pngPaths;
     QDirIterator it(tmpDir.path(), {QStringLiteral("*.png")}, QDir::Files, QDirIterator::Subdirectories);
     while (it.hasNext()) {
         pngPaths.append(it.next());
     }
     pngPaths.sort();
+    QSet<int> seenSlots;
     for (const QString& p : pngPaths) {
         QImage img(p);
         if (img.isNull()) continue;
-        const auto m = kSlotRe.match(p);
-        const int slot = m.hasMatch() ? m.captured(1).toInt() : 0;
-        if (slot >= 1 && slot <= 4) {
+        int slot = 0;
+        const QString relPath = rootDir.relativeFilePath(p);
+        if (const auto m = kSnesSlotRe.match(relPath); m.hasMatch()) {
+            slot = m.captured(1).toInt();
+        } else if (const auto nm = kNesSlotRe.match(QFileInfo(p).fileName()); nm.hasMatch()) {
+            slot = nm.captured(1).toInt();
+        }
+        if (slot >= 1 && slot <= 4 && !seenSlots.contains(slot)) {
+            seenSlots.insert(slot);
             result.push_back({slot, std::move(img)});
         }
     }
