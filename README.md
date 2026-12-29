@@ -58,7 +58,7 @@ Prebuilt packages are attached to [GitHub Releases](https://github.com/funnym0th
 
 - **`.rpm`** — Fedora 44+ (x86_64)
 - **`.deb`** — Debian 12+ / Ubuntu 22.04+ (amd64)
-- **`.AppImage`** — portable x86_64 build (Ubuntu 22.04+ glibc; click **Install Rule** once in Tools → Connection Troubleshooting). `.rpm`/`.deb` are recommended for native system theming.
+- **`.AppImage`** — portable build for most x86_64 Linux distros (`glibc 2.35+`; click **Install Rule** once in Tools → Connection Troubleshooting). `.rpm`/`.deb` are recommended for native system theming.
 
 ## Requirements
 
