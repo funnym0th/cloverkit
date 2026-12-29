@@ -1915,9 +1915,15 @@ bool GameLibrary::finalizeRestoredConsoleGames(const QSet<QString>& approvedRest
     // Restore ONLY codes in (approvedRestoreCodes ∩ publishedCodes); never touch skipped games.
     for (const QString& code : approvedRestoreCodes) {
         if (!publishedCodes.contains(code)) continue;
-        if (!findByCode(code)) continue;
+        const auto* entry = findByCode(code);
+        if (!entry) continue;
         if (!setSelected(code, true, true)) {
             selectionFailed = true;
+            // Roll back a newly-published tombstone-only directory so a fresh GameLibrary::reload()
+            // cannot reconcile away its surviving tombstone before a successful retry.
+            if (isTombstoned(code) && !isPendingDelete(code) && !entry->directory.isEmpty()) {
+                QDir(entry->directory).removeRecursively();
+            }
             continue;
         }
         if (isPendingDelete(code)) {

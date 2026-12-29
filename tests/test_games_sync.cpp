@@ -3626,15 +3626,38 @@ private slots:
             QVERIFY(fresh.isTombstoned(g2.code));
         }
 
-        // Clear fault -> retry BOTH paths succeeds cleanly, selects games, and clears tombstones
+        // Clear fault -> stage publishes g2, then inject .selection.json failure specifically
+        // inside finalizeRestoredConsoleGames() -> must roll back newly-published dir so fresh reload()
+        // preserves g2's tombstone!
         DeletionStateStore::setWriteHookForTesting({});
         lib.importRom(rom1, false);
         const StagedImportResult okStageRes =
             SyncTasks::importStagedGamesDirectoryDetailed(stagingDir, libDir, restoreOpts);
         QVERIFY(okStageRes.ok());
         QCOMPARE(okStageRes.publishedCodes, QSet<QString>{g2.code});
+
+        DeletionStateStore::setWriteHookForTesting([&](const QString& path) {
+            return path != selectionPath;
+        });
+        QString finalizeFailErr;
+        QVERIFY(!lib.finalizeRestoredConsoleGames({g2.code}, okStageRes.publishedCodes, &finalizeFailErr));
+        QVERIFY(!finalizeFailErr.isEmpty());
+        {
+            GameLibrary fresh(LibraryRole::PcLibrary, libDir);
+            fresh.setIncludeOriginalGames(false);
+            fresh.reload();
+            QVERIFY(fresh.findByCode(g2.code) == nullptr);
+            QVERIFY(fresh.isTombstoned(g2.code));
+        }
+
+        // Clear fault -> retry console restore succeeds cleanly, selects g2, and clears tombstone
+        DeletionStateStore::setWriteHookForTesting({});
+        const StagedImportResult retryStageRes =
+            SyncTasks::importStagedGamesDirectoryDetailed(stagingDir, libDir, restoreOpts);
+        QVERIFY(retryStageRes.ok());
+        QCOMPARE(retryStageRes.publishedCodes, QSet<QString>{g2.code});
         QString restoreErr;
-        QVERIFY(lib.finalizeRestoredConsoleGames({g2.code}, okStageRes.publishedCodes, &restoreErr));
+        QVERIFY(lib.finalizeRestoredConsoleGames({g2.code}, retryStageRes.publishedCodes, &restoreErr));
 
         GameLibrary afterRetry(LibraryRole::PcLibrary, libDir);
         afterRetry.setIncludeOriginalGames(false);
@@ -3824,6 +3847,27 @@ private slots:
             SyncTasks::importStagedGamesDirectoryDetailed(launcherStaging, libDir, opts);
         QVERIFY(launcherRes.ok());
         QCOMPARE(launcherRes.publishedCodes, QSet<QString>{launcherCode});
+
+        // Valid Canoe game whose Exec= references /var/saves/<code>/cartridge.sram and rollback dirs
+        // (alongside /var/games/<code>/<code>.sfrom) MUST pass completeness validation.
+        const QString canoeCode = QStringLiteral("CLV-U-CANOE");
+        const QString canoeDir = tmp.filePath(QStringLiteral("canoe_valid/") + canoeCode);
+        QVERIFY(QDir().mkpath(canoeDir));
+        {
+            DesktopFile df;
+            df.code = canoeCode;
+            df.name = QStringLiteral("Canoe With Saves");
+            df.exec = QStringLiteral(
+                "/bin/clover-canoe-shvc-wr -rom /var/games/%1/%1.sfrom "
+                "-sram-file /var/saves/%1/cartridge.sram "
+                "-rollback-output-dir /var/saves/%1/rollback/").arg(canoeCode);
+            QVERIFY(df.saveToFile(QDir(canoeDir).filePath(canoeCode + QStringLiteral(".desktop")), true, false));
+            QFile sf(QDir(canoeDir).filePath(canoeCode + QStringLiteral(".sfrom")));
+            QVERIFY(sf.open(QIODevice::WriteOnly));
+            sf.write("SFROM-DATA");
+        }
+        QString canoeErr;
+        QVERIFY2(validateStagedGameDirectory(canoeDir, canoeCode, &canoeErr), qPrintable(canoeErr));
     }
 
     void testPhase11_Codex4_PinnedUploadPathAndPreRemountVerificationScript() {

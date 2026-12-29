@@ -401,6 +401,7 @@ bool validateStagedGameDirectory(const QString& dirPath,
 
     const QString varGamesPrefix = QStringLiteral("/var/games/") + code + QLatin1Char('/');
     const QString relCodePrefix = code + QLatin1Char('/');
+    const QString dotRelCodePrefix = QStringLiteral("./") + relCodePrefix;
     const QString slashCodePrefix = QLatin1Char('/') + relCodePrefix;
 
     const QStringList tokens = tokenizeExecCommand(df.exec);
@@ -410,8 +411,15 @@ bool validateStagedGameDirectory(const QString& dirPath,
             relPayload = tok.mid(varGamesPrefix.size());
         } else if (tok.startsWith(relCodePrefix)) {
             relPayload = tok.mid(relCodePrefix.size());
+        } else if (tok.startsWith(dotRelCodePrefix)) {
+            relPayload = tok.mid(dotRelCodePrefix.size());
         } else if (const int idx = tok.indexOf(slashCodePrefix); idx >= 0) {
-            relPayload = tok.mid(idx + slashCodePrefix.size());
+            // Only validate game-storage payload paths (containing "/games/" before "/<code>/"),
+            // never save/profile paths such as /var/saves/<code>/... or /var/lib/clover/profiles/0/<code>/...
+            const QString beforeCode = tok.left(idx + 1);
+            if (beforeCode.contains(QStringLiteral("/games/"))) {
+                relPayload = tok.mid(idx + slashCodePrefix.size());
+            }
         }
         if (relPayload.isEmpty()) {
             continue;
