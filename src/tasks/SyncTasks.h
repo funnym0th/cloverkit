@@ -48,6 +48,10 @@ public:
                                                 const games::GameLibrary& library,
                                                 const SyncOptions& opts = {});
 
+    // Build shell script that removes stale CLV-S-* navigation folders under uploadPath not present in localSet.
+    static QString buildStaleFolderCleanupScript(const QString& uploadPath,
+                                                 const QVector<SyncFileInfo>& localSet);
+
     // Build canonical "./000/..." (or "./001/...", "./002/..." when split) file list from selected games
     static QVector<SyncFileInfo> buildLocalSyncSet(const games::GameLibrary& library,
                                                    const SyncOptions& opts = {});

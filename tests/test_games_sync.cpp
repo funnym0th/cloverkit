@@ -138,21 +138,196 @@ private slots:
     }
 
     void testFolderSplittingLayout() {
-        QTemporaryDir tmpLib;
-        GameLibrary lib(tmpLib.path());
-        lib.setConsoleType(ConsoleType::SNES_USA);
-        lib.reload(); // 21 built-in games
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
 
-        SyncOptions opts;
-        opts.maxGamesPerFolder = 10; // Forces 3 pages (10 + 10 + 1)
-        auto syncSet = SyncTasks::buildLocalSyncSet(lib, opts);
+        auto createCustomGame = [&](GameLibrary& lib, const QString& name, char fill) -> QString {
+            const QString romPath = tmp.filePath(name + QStringLiteral(".sfc"));
+            QFile f(romPath);
+            if (!f.open(QIODevice::WriteOnly)) return {};
+            f.write(QByteArray(65536, fill));
+            f.close();
+            return lib.importRom(romPath, false).code;
+        };
 
-        // Expect 3 root page entries (000/CLV-S-00001..3) + 3 back entries (001..003/CLV-S-00000) = 6 folder desktop files
-        QCOMPARE(syncSet.size(), 6);
-        QVERIFY(syncSet[0].relativePath.contains(QStringLiteral("./000/CLV-S-00001/")));
-        QVERIFY(syncSet[0].inlineData.contains("Exec=/bin/chmenu 001"));
-        QVERIFY(syncSet[1].relativePath.contains(QStringLiteral("./001/CLV-S-00000/")));
-        QVERIFY(syncSet[1].inlineData.contains("Exec=/bin/chmenu 000"));
+        auto desktopEntriesOf = [](const QVector<SyncFileInfo>& set) {
+            QMap<QString, QByteArray> out;
+            for (const auto& entry : set) {
+                if (entry.relativePath.endsWith(QStringLiteral(".desktop")) && !entry.inlineData.isEmpty()) {
+                    out.insert(entry.relativePath, entry.inlineData);
+                }
+            }
+            return out;
+        };
+
+        auto hasRelativePath = [](const QVector<SyncFileInfo>& set, const QString& rel) {
+            for (const auto& entry : set) {
+                if (entry.relativePath == rel) return true;
+            }
+            return false;
+        };
+
+        auto customGameFolder = [](const QVector<SyncFileInfo>& set, const QString& code) -> QString {
+            const QString needle = QLatin1Char('/') + code + QLatin1Char('/');
+            for (const auto& entry : set) {
+                if (entry.relativePath.contains(needle)) {
+                    const QStringList parts = entry.relativePath.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+                    if (parts.size() >= 3) return parts[1];
+                }
+            }
+            return {};
+        };
+
+        // 1. Originals only (21 built-in SNES games, 0 custom): all originals stay in 000/, 0 CLV-S-* folders
+        {
+            GameLibrary lib(tmp.filePath(QStringLiteral("lib_orig_only")));
+            lib.setConsoleType(ConsoleType::SNES_USA);
+            lib.reload();
+            QCOMPARE(lib.games().size(), 21);
+
+            SyncOptions opts;
+            opts.maxGamesPerFolder = 10;
+            const auto syncSet = SyncTasks::buildLocalSyncSet(lib, opts);
+            QVERIFY(syncSet.isEmpty());
+
+            const QString linkScript = SyncTasks::buildOriginalGamesLinkScript(
+                QStringLiteral("/var/lib/hakchi/games/snes-usa"),
+                QStringLiteral("/var/squashfs/usr/share/games"), lib, opts);
+            QVERIFY(linkScript.contains(QStringLiteral("/000/CLV-P-")));
+            QVERIFY(!linkScript.contains(QStringLiteral("/001/CLV-P-")));
+        }
+
+        // 2. Originals + custom games (<= maxGamesPerFolder): originals stay in 000/, custom in 001/ ("More games...") with Back -> 000/
+        {
+            GameLibrary lib(tmp.filePath(QStringLiteral("lib_orig_plus_custom")));
+            lib.setConsoleType(ConsoleType::SNES_USA);
+            lib.reload();
+            const QString c1 = createCustomGame(lib, QStringLiteral("CustomA"), '\x11');
+            const QString c2 = createCustomGame(lib, QStringLiteral("CustomB"), '\x22');
+            const QString c3 = createCustomGame(lib, QStringLiteral("CustomC"), '\x33');
+            QVERIFY(!c1.isEmpty() && !c2.isEmpty() && !c3.isEmpty());
+
+            SyncOptions opts;
+            opts.maxGamesPerFolder = 30;
+            const auto syncSet = SyncTasks::buildLocalSyncSet(lib, opts);
+            const auto desktops = desktopEntriesOf(syncSet);
+            QCOMPARE(desktops.size(), 2);
+
+            QVERIFY(desktops.contains(QStringLiteral("./000/CLV-S-00001/CLV-S-00001.desktop")));
+            QVERIFY(desktops.value(QStringLiteral("./000/CLV-S-00001/CLV-S-00001.desktop")).contains("Name=More games..."));
+            QVERIFY(desktops.value(QStringLiteral("./000/CLV-S-00001/CLV-S-00001.desktop")).contains("Exec=/bin/chmenu 001"));
+            QVERIFY(desktops.value(QStringLiteral("./000/CLV-S-00001/CLV-S-00001.desktop")).contains("Icon=/var/games/CLV-S-00001/CLV-S-00001.png"));
+            QVERIFY(hasRelativePath(syncSet, QStringLiteral("./000/CLV-S-00001/CLV-S-00001.png")));
+            QVERIFY(hasRelativePath(syncSet, QStringLiteral("./000/CLV-S-00001/CLV-S-00001_small.png")));
+
+            QVERIFY(desktops.contains(QStringLiteral("./001/CLV-S-00000/CLV-S-00000.desktop")));
+            QVERIFY(desktops.value(QStringLiteral("./001/CLV-S-00000/CLV-S-00000.desktop")).contains("Name=Back"));
+            QVERIFY(desktops.value(QStringLiteral("./001/CLV-S-00000/CLV-S-00000.desktop")).contains("Exec=/bin/chmenu 000"));
+            QVERIFY(desktops.value(QStringLiteral("./001/CLV-S-00000/CLV-S-00000.desktop")).contains("Icon=/var/games/CLV-S-00000/CLV-S-00000.png"));
+            QVERIFY(hasRelativePath(syncSet, QStringLiteral("./001/CLV-S-00000/CLV-S-00000.png")));
+            QVERIFY(hasRelativePath(syncSet, QStringLiteral("./001/CLV-S-00000/CLV-S-00000_small.png")));
+
+            for (const auto& desktopBytes : desktops) {
+                QVERIFY(!desktopBytes.contains("/usr/share/games/nes/kachikachi/folder.png"));
+            }
+
+            // Custom games all live in 001/ (never mixed into 000/)
+            QCOMPARE(customGameFolder(syncSet, c1), QStringLiteral("001"));
+            QCOMPARE(customGameFolder(syncSet, c2), QStringLiteral("001"));
+            QCOMPARE(customGameFolder(syncSet, c3), QStringLiteral("001"));
+
+            // All originals stay in 000/
+            const QString linkScript = SyncTasks::buildOriginalGamesLinkScript(
+                QStringLiteral("/var/lib/hakchi/games/snes-usa"),
+                QStringLiteral("/var/squashfs/usr/share/games"), lib, opts);
+            QVERIFY(linkScript.contains(QStringLiteral("/000/CLV-P-")));
+            QVERIFY(!linkScript.contains(QStringLiteral("/001/CLV-P-")));
+        }
+
+        // 3. Originals + custom games (> maxGamesPerFolder): More games... (001/) splits equally into Page 1..N (002..004/) with Back -> 001/
+        {
+            GameLibrary lib(tmp.filePath(QStringLiteral("lib_orig_plus_many_custom")));
+            lib.setConsoleType(ConsoleType::SNES_USA);
+            lib.reload();
+            QStringList codes;
+            for (int i = 0; i < 5; ++i) {
+                codes << createCustomGame(lib, QStringLiteral("SplitGame_%1").arg(i), static_cast<char>(0x40 + i));
+            }
+
+            SyncOptions opts;
+            opts.maxGamesPerFolder = 2; // 5 custom -> partsCount=3, perPart=2 -> pages 002 (2), 003 (2), 004 (1)
+            const auto syncSet = SyncTasks::buildLocalSyncSet(lib, opts);
+            const auto desktops = desktopEntriesOf(syncSet);
+            // 000/More games..., 001/Back, 001/Page 1..3, 002..004/Back = 8 folder desktop files
+            QCOMPARE(desktops.size(), 8);
+            QVERIFY(desktops.value(QStringLiteral("./000/CLV-S-00001/CLV-S-00001.desktop")).contains("Name=More games..."));
+            QVERIFY(desktops.value(QStringLiteral("./000/CLV-S-00001/CLV-S-00001.desktop")).contains("Exec=/bin/chmenu 001"));
+            QVERIFY(desktops.value(QStringLiteral("./001/CLV-S-00000/CLV-S-00000.desktop")).contains("Exec=/bin/chmenu 000"));
+            QVERIFY(desktops.value(QStringLiteral("./001/CLV-S-00002/CLV-S-00002.desktop")).contains("Name=Page 1"));
+            QVERIFY(desktops.value(QStringLiteral("./001/CLV-S-00002/CLV-S-00002.desktop")).contains("Exec=/bin/chmenu 002"));
+            QVERIFY(desktops.value(QStringLiteral("./001/CLV-S-00003/CLV-S-00003.desktop")).contains("Name=Page 2"));
+            QVERIFY(desktops.value(QStringLiteral("./001/CLV-S-00003/CLV-S-00003.desktop")).contains("Exec=/bin/chmenu 003"));
+            QVERIFY(desktops.value(QStringLiteral("./001/CLV-S-00004/CLV-S-00004.desktop")).contains("Name=Page 3"));
+            QVERIFY(desktops.value(QStringLiteral("./001/CLV-S-00004/CLV-S-00004.desktop")).contains("Exec=/bin/chmenu 004"));
+            QVERIFY(desktops.value(QStringLiteral("./002/CLV-S-00000/CLV-S-00000.desktop")).contains("Exec=/bin/chmenu 001"));
+            QVERIFY(desktops.value(QStringLiteral("./003/CLV-S-00000/CLV-S-00000.desktop")).contains("Exec=/bin/chmenu 001"));
+            QVERIFY(desktops.value(QStringLiteral("./004/CLV-S-00000/CLV-S-00000.desktop")).contains("Exec=/bin/chmenu 001"));
+
+            QMap<QString, int> countPerPage;
+            for (const QString& code : codes) {
+                const QString folder = customGameFolder(syncSet, code);
+                QVERIFY(folder == QStringLiteral("002") || folder == QStringLiteral("003") || folder == QStringLiteral("004"));
+                countPerPage[folder]++;
+            }
+            QCOMPARE(countPerPage.value(QStringLiteral("002")), 2);
+            QCOMPARE(countPerPage.value(QStringLiteral("003")), 2);
+            QCOMPARE(countPerPage.value(QStringLiteral("004")), 1);
+            for (const auto& desktopBytes : desktops) {
+                QVERIFY(!desktopBytes.contains("/usr/share/games/nes/kachikachi/folder.png"));
+            }
+        }
+
+        // 4. No originals selected: custom games stay directly in 000/ (and split into 001..00N only when > maxGamesPerFolder)
+        {
+            GameLibrary lib(tmp.filePath(QStringLiteral("lib_custom_only")));
+            lib.setConsoleType(ConsoleType::SNES_USA);
+            lib.setIncludeOriginalGames(false);
+            lib.reload();
+            QStringList codes;
+            for (int i = 0; i < 4; ++i) {
+                codes << createCustomGame(lib, QStringLiteral("OnlyCustom_%1").arg(i), static_cast<char>(0x60 + i));
+            }
+
+            SyncOptions unsplitOpts;
+            unsplitOpts.maxGamesPerFolder = 30;
+            const auto unsplitSet = SyncTasks::buildLocalSyncSet(lib, unsplitOpts);
+            QVERIFY(desktopEntriesOf(unsplitSet).isEmpty());
+            for (const QString& code : codes) {
+                QCOMPARE(customGameFolder(unsplitSet, code), QStringLiteral("000"));
+            }
+
+            SyncOptions splitOpts;
+            splitOpts.maxGamesPerFolder = 3; // 4 custom -> partsCount=2, perPart=2 -> 001 (2), 002 (2)
+            const auto splitSet = SyncTasks::buildLocalSyncSet(lib, splitOpts);
+            const auto desktops = desktopEntriesOf(splitSet);
+            QCOMPARE(desktops.size(), 4);
+            QVERIFY(desktops.value(QStringLiteral("./000/CLV-S-00001/CLV-S-00001.desktop")).contains("Name=Page 1"));
+            QVERIFY(desktops.value(QStringLiteral("./000/CLV-S-00001/CLV-S-00001.desktop")).contains("Exec=/bin/chmenu 001"));
+            QVERIFY(desktops.value(QStringLiteral("./000/CLV-S-00002/CLV-S-00002.desktop")).contains("Name=Page 2"));
+            QVERIFY(desktops.value(QStringLiteral("./000/CLV-S-00002/CLV-S-00002.desktop")).contains("Exec=/bin/chmenu 002"));
+            QVERIFY(desktops.value(QStringLiteral("./001/CLV-S-00000/CLV-S-00000.desktop")).contains("Exec=/bin/chmenu 000"));
+            QVERIFY(desktops.value(QStringLiteral("./002/CLV-S-00000/CLV-S-00000.desktop")).contains("Exec=/bin/chmenu 000"));
+
+            QMap<QString, int> countPerPage;
+            for (const QString& code : codes) {
+                countPerPage[customGameFolder(splitSet, code)]++;
+            }
+            QCOMPARE(countPerPage.value(QStringLiteral("001")), 2);
+            QCOMPARE(countPerPage.value(QStringLiteral("002")), 2);
+            for (const auto& desktopBytes : desktops) {
+                QVERIFY(!desktopBytes.contains("/usr/share/games/nes/kachikachi/folder.png"));
+            }
+        }
     }
 
     void testCoreRegistryAndExecRewrite() {
@@ -242,16 +417,24 @@ private slots:
 
         // Expect: 000/CLV-S-00001 (RPGs -> 001), 001/CLV-S-00000 (Back -> 000),
         //         001/CLV-S-00002 (Action RPGs -> 002), 002/CLV-S-00000 (Back -> 001)
-        QCOMPARE(syncSet.size(), 4);
-        QVERIFY(syncSet[0].relativePath.contains(QStringLiteral("./000/CLV-S-00001/")));
-        QVERIFY(syncSet[0].inlineData.contains("Exec=/bin/chmenu 001"));
-        QVERIFY(syncSet[0].inlineData.contains("Name=RPGs"));
-        QVERIFY(syncSet[1].relativePath.contains(QStringLiteral("./001/CLV-S-00000/")));
-        QVERIFY(syncSet[1].inlineData.contains("Exec=/bin/chmenu 000"));
-        QVERIFY(syncSet[2].relativePath.contains(QStringLiteral("./001/CLV-S-00002/")));
-        QVERIFY(syncSet[2].inlineData.contains("Exec=/bin/chmenu 002"));
-        QVERIFY(syncSet[3].relativePath.contains(QStringLiteral("./002/CLV-S-00000/")));
-        QVERIFY(syncSet[3].inlineData.contains("Exec=/bin/chmenu 001"));
+        // plus stock folder/back PNG + _small.png icons for each folder.
+        QVector<SyncFileInfo> desktops;
+        for (const auto& entry : syncSet) {
+            if (entry.relativePath.endsWith(QStringLiteral(".desktop"))) {
+                desktops.push_back(entry);
+                QVERIFY(!entry.inlineData.contains("/usr/share/games/nes/kachikachi/folder.png"));
+            }
+        }
+        QCOMPARE(desktops.size(), 4);
+        QVERIFY(desktops[0].relativePath.contains(QStringLiteral("./000/CLV-S-00001/")));
+        QVERIFY(desktops[0].inlineData.contains("Exec=/bin/chmenu 001"));
+        QVERIFY(desktops[0].inlineData.contains("Name=RPGs"));
+        QVERIFY(desktops[1].relativePath.contains(QStringLiteral("./001/CLV-S-00000/")));
+        QVERIFY(desktops[1].inlineData.contains("Exec=/bin/chmenu 000"));
+        QVERIFY(desktops[2].relativePath.contains(QStringLiteral("./001/CLV-S-00002/")));
+        QVERIFY(desktops[2].inlineData.contains("Exec=/bin/chmenu 002"));
+        QVERIFY(desktops[3].relativePath.contains(QStringLiteral("./002/CLV-S-00000/")));
+        QVERIFY(desktops[3].inlineData.contains("Exec=/bin/chmenu 001"));
     }
 
     void testFramebufferDecodeAndBootSplash() {
@@ -2144,6 +2327,73 @@ private slots:
         QVERIFY(QFile::exists(mixedDir + QStringLiteral("/custom.sfrom")));
         QVERIFY(QFile::exists(squashDir + QLatin1Char('/') + keep1 + QLatin1Char('/') + keep1 + QStringLiteral(".desktop")));
         QVERIFY(QFile::exists(squashDir + QLatin1Char('/') + keep1 + QStringLiteral("/autoplay/demo.bin")));
+    }
+
+    void testStaleFolderCleanupScriptRemovesOnlyObsoleteClvSFolders() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString uploadDir = tmp.filePath(QStringLiteral("upload"));
+
+        // Seed existing console folders: desired 000/CLV-S-00001 & 001/CLV-S-00000,
+        // obsolete 000/CLV-S-00002 ("Page 2") & 002/CLV-S-00000 ("Back") & 003/CLV-S-00000,
+        // plus real games 000/CLV-P-SAAAE & 001/CLV-U-KEEP1 (must survive).
+        const QStringList dirs = {
+            QStringLiteral("000/CLV-S-00001"),
+            QStringLiteral("000/CLV-S-00002"),
+            QStringLiteral("000/CLV-P-SAAAE"),
+            QStringLiteral("001/CLV-S-00000"),
+            QStringLiteral("001/CLV-U-KEEP1"),
+            QStringLiteral("002/CLV-S-00000"),
+            QStringLiteral("003/CLV-S-00000"),
+        };
+        for (const QString& rel : dirs) {
+            QVERIFY(QDir().mkpath(uploadDir + QLatin1Char('/') + rel));
+            QFile f(uploadDir + QLatin1Char('/') + rel + QStringLiteral("/marker.desktop"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("x");
+        }
+
+        QVector<SyncFileInfo> desired;
+        SyncFileInfo f1;
+        f1.relativePath = QStringLiteral("./000/CLV-S-00001/CLV-S-00001.desktop");
+        desired.push_back(f1);
+        SyncFileInfo f2;
+        f2.relativePath = QStringLiteral("./001/CLV-S-00000/CLV-S-00000.desktop");
+        desired.push_back(f2);
+
+        auto runSh = [](const QStringList& args, const QByteArray& input) -> int {
+            QProcess proc;
+            proc.start(QStringLiteral("sh"), args);
+            if (!proc.waitForStarted(5000)) return -1;
+            proc.write(input);
+            proc.closeWriteChannel();
+            if (!proc.waitForFinished(10000)) return -2;
+            return proc.exitStatus() == QProcess::NormalExit ? proc.exitCode() : -3;
+        };
+
+        const QString script = SyncTasks::buildStaleFolderCleanupScript(uploadDir, desired);
+        QCOMPARE(runSh({QStringLiteral("-n")}, script.toUtf8()), 0);
+        const QString fullScript = script
+            + QStringLiteral("find %1 -mindepth 1 -depth -type d -exec rmdir {} + 2>/dev/null || true\n")
+                  .arg(escapeShellArg(uploadDir));
+        QCOMPARE(runSh({}, fullScript.toUtf8()), 0);
+
+        QVERIFY(QDir(uploadDir + QStringLiteral("/000/CLV-S-00001")).exists());
+        QVERIFY(QDir(uploadDir + QStringLiteral("/001/CLV-S-00000")).exists());
+        QVERIFY(QDir(uploadDir + QStringLiteral("/000/CLV-P-SAAAE")).exists());
+        QVERIFY(QDir(uploadDir + QStringLiteral("/001/CLV-U-KEEP1")).exists());
+        QVERIFY(!QDir(uploadDir + QStringLiteral("/000/CLV-S-00002")).exists());
+        QVERIFY(!QDir(uploadDir + QStringLiteral("/002")).exists());
+        QVERIFY(!QDir(uploadDir + QStringLiteral("/003")).exists());
+
+        // Empty desired set removes all remaining CLV-S-* folders while leaving games untouched
+        const QString clearAll = SyncTasks::buildStaleFolderCleanupScript(uploadDir, {});
+        QCOMPARE(runSh({QStringLiteral("-n")}, clearAll.toUtf8()), 0);
+        QCOMPARE(runSh({}, clearAll.toUtf8()), 0);
+        QVERIFY(!QDir(uploadDir + QStringLiteral("/000/CLV-S-00001")).exists());
+        QVERIFY(!QDir(uploadDir + QStringLiteral("/001/CLV-S-00000")).exists());
+        QVERIFY(QDir(uploadDir + QStringLiteral("/000/CLV-P-SAAAE")).exists());
+        QVERIFY(QDir(uploadDir + QStringLiteral("/001/CLV-U-KEEP1")).exists());
     }
 };
 
