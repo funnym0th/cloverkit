@@ -280,11 +280,16 @@ QVector<SyncFileInfo> SyncTasks::buildLocalSyncSet(const games::GameLibrary& lib
 }
 
 QString SyncTasks::resolveUploadPath(const core::ConsoleInfo& info, const SyncOptions& opts) {
-    QString uploadPath = info.remoteGameSyncPath;
-    if (opts.separateGameStorage && !info.systemCode.isEmpty()) {
-        uploadPath += QLatin1Char('/') + info.systemCode;
+    if (info.remoteGameSyncPath.isEmpty()) {
+        return {};
     }
-    return uploadPath;
+    if (opts.separateGameStorage) {
+        if (info.systemCode.isEmpty()) {
+            return {};
+        }
+        return info.remoteGameSyncPath + QLatin1Char('/') + info.systemCode;
+    }
+    return info.remoteGameSyncPath;
 }
 
 bool SyncTasks::shouldProceedWithSyncAfterPreImport(bool hasMissingGames,
@@ -293,6 +298,48 @@ bool SyncTasks::shouldProceedWithSyncAfterPreImport(bool hasMissingGames,
     if (cancelled) return false;
     if (hasMissingGames && !preImportSucceeded) return false;
     return true;
+}
+
+bool SyncTasks::shouldMarkInitialImportComplete(bool hasMissingGames,
+                                                bool importOk,
+                                                bool cancelled,
+                                                const StagedImportResult& res) {
+    if (cancelled || !importOk || !res.ok()) {
+        return false;
+    }
+    if (!hasMissingGames) {
+        return true;
+    }
+    const QSet<QString> unresolvedInvalid =
+        res.skippedInvalidCodes - res.publishedCodes - res.skippedExistingCodes - res.skippedPolicyCodes;
+    if (!unresolvedInvalid.isEmpty()) {
+        return false;
+    }
+    if (res.publishedCodes.isEmpty()
+        && res.skippedExistingCodes.isEmpty()
+        && res.skippedPolicyCodes.isEmpty()) {
+        return false;
+    }
+    return true;
+}
+
+QString SyncTasks::buildPostRemovalVerificationScript(const QString& escapedUploadPath,
+                                                      const QStringList& pendingCodes) {
+    QString script = QStringLiteral("set -e\nif [ ! -d %1 ]; then exit 2; fi\n").arg(escapedUploadPath);
+    constexpr int kMaxCodesPerFind = 100;
+    for (int i = 0; i < pendingCodes.size(); i += kMaxCodesPerFind) {
+        const int end = std::min(i + kMaxCodesPerFind, static_cast<int>(pendingCodes.size()));
+        QStringList namePreds;
+        namePreds.reserve(end - i);
+        for (int j = i; j < end; ++j) {
+            namePreds << QStringLiteral("-name %1").arg(core::escapeShellArg(pendingCodes[j]));
+        }
+        // Full recursive depth (-mindepth 1, no -maxdepth) matching any remaining directory/symlink/file name
+        script += QStringLiteral(R"sh(find %1 -mindepth 1 \( %2 \) -exec basename {} \;)sh")
+                      .arg(escapedUploadPath, namePreds.join(QStringLiteral(" -o ")))
+                  + QLatin1Char('\n');
+    }
+    return script;
 }
 
 QSet<QString> SyncTasks::parseRemoteGameCodesListing(int exitCode,
@@ -508,26 +555,34 @@ StagedImportResult SyncTasks::importStagedGamesDirectoryDetailed(const QString& 
     while (it.hasNext()) {
         const QString dirPath = it.next();
         const QFileInfo dirInfo(dirPath);
-        if (dirInfo.isSymLink()) continue;
-
         const QString dirName = dirInfo.fileName();
+        if (dirInfo.isSymLink()) {
+            if (games::isDeletionTrackableCode(dirName)) {
+                result.skippedInvalidCodes.insert(dirName);
+            }
+            continue;
+        }
+
         // Skip folder entries (CLV-S-*), stock built-in games (CLV-P-*), and explicitly skipped codes
         if (!games::isDeletionTrackableCode(dirName)) {
             continue;
         }
         if (opts.skipCodes.contains(dirName)) {
             result.skippedCodes.append(dirName);
+            result.skippedPolicyCodes.insert(dirName);
             ++result.skippedCount;
             continue;
         }
         const QFileInfo desktopFi(QDir(dirPath).filePath(dirName + QStringLiteral(".desktop")));
         if (!desktopFi.exists() || desktopFi.isSymLink() || !desktopFi.isFile()) {
+            result.skippedInvalidCodes.insert(dirName);
             continue;
         }
 
         const QString destDir = QDir(libraryDir).filePath(dirName);
         if (opts.onlyMissing && QDir(destDir).exists()) {
             result.skippedCodes.append(dirName);
+            result.skippedExistingCodes.insert(dirName);
             ++result.skippedCount;
             continue;
         }
@@ -568,12 +623,14 @@ StagedImportResult SyncTasks::importStagedGamesDirectoryDetailed(const QString& 
             }
         }
 
-        const QFileInfo stagedDesktopFi(QDir(siblingStageDir).filePath(dirName + QStringLiteral(".desktop")));
-        if (!stagedDesktopFi.exists() || stagedDesktopFi.isSymLink() || !stagedDesktopFi.isFile()) {
+        // Validate staged completeness: regular .desktop + any Exec=-referenced local ROM payload
+        QString validationErr;
+        if (!games::validateStagedGameDirectory(siblingStageDir, dirName, &validationErr)) {
             QDir(siblingStageDir).removeRecursively();
             result.failedCodes.append(dirName);
+            result.skippedInvalidCodes.insert(dirName);
             ++result.failedCount;
-            result.error = QStringLiteral("Staged directory for %1 is missing a valid .desktop file.").arg(dirName);
+            result.error = validationErr;
             continue;
         }
 
@@ -583,12 +640,16 @@ StagedImportResult SyncTasks::importStagedGamesDirectoryDetailed(const QString& 
         }
 
         // Step 2 (single non-recursive .state.lock transaction): re-read fresh tombstones/pending
-        // state, fail closed on unavailable state, skip newly tombstoned/pending codes, then swap in.
+        // state, fail closed on unavailable state, skip newly tombstoned/pending codes, persist
+        // selection for approved restores before publishing, then swap in with a durable QSaveFile journal.
         bool lockBusy = false;
         bool published = false;
-        bool skippedUnderLock = false;
+        bool skippedExistingUnderLock = false;
+        bool skippedPolicyUnderLock = false;
         bool stateFailed = false;
         QString publishError;
+        QString committedBackupDir;
+        QString committedTxPath;
 
         games::DeletionStateStore::withStateLockAndFreshDeletionState(
             libraryDir,
@@ -598,32 +659,61 @@ StagedImportResult SyncTasks::importStagedGamesDirectoryDetailed(const QString& 
                     publishError = QStringLiteral("Deletion state is unreadable; refusing to import %1.").arg(dirName);
                     return false;
                 }
+                const bool isDeletedOrPending =
+                    snap.tombstones.contains(dirName) || snap.pendingDeletes.contains(dirName);
                 if (opts.recheckPcDeletionState
                     && !opts.allowedRestoreCodes.contains(dirName)
-                    && (snap.tombstones.contains(dirName) || snap.pendingDeletes.contains(dirName))) {
-                    skippedUnderLock = true;
+                    && isDeletedOrPending) {
+                    skippedPolicyUnderLock = true;
                     return false;
                 }
                 if (opts.onlyMissing && QDir(destDir).exists()) {
-                    skippedUnderLock = true;
+                    skippedExistingUnderLock = true;
                     return false;
                 }
 
-                // Atomic sibling swap preserving existing destDir until replacement succeeds.
+                // For explicit restores of tombstoned/pending games, persist selection BEFORE publishing
+                // so a .selection.json failure leaves tombstoned games unpublished and retryable.
+                if (opts.allowedRestoreCodes.contains(dirName) && isDeletedOrPending) {
+                    if (!games::DeletionStateStore::mutateUnselectedCodesAlreadyLocked(libraryDir, {}, {dirName})) {
+                        publishError = QStringLiteral(
+                            "Failed to update selection state (.selection.json) before restoring %1.").arg(dirName);
+                        return false;
+                    }
+                }
+
+                // Atomic sibling swap with durable QSaveFile journal preserving existing destDir until swap succeeds.
                 if (QDir(destDir).exists()) {
-                    const QString backupDir = QDir(libraryDir).filePath(
-                        QStringLiteral(".%1.bak-%2").arg(dirName, QUuid::createUuid().toString(QUuid::Id128)));
+                    const QString txId = QUuid::createUuid().toString(QUuid::Id128);
+                    const QString backupName = QStringLiteral(".%1.bak-%2").arg(dirName, txId);
+                    const QString backupDir = QDir(libraryDir).filePath(backupName);
+                    const QString txPath = QDir(libraryDir).filePath(
+                        QStringLiteral(".import-tx-%1.json").arg(txId));
+
+                    if (!games::DeletionStateStore::writeImportSwapJournal(txPath, dirName, backupName, dirName)) {
+                        publishError = QStringLiteral("Failed to write import journal for %1.").arg(dirName);
+                        return false;
+                    }
                     if (!QDir().rename(destDir, backupDir)) {
+                        QFile::remove(txPath);
                         publishError = QStringLiteral("Failed to back up existing directory for %1.").arg(dirName);
                         return false;
                     }
                     if (!QDir().rename(siblingStageDir, destDir)) {
-                        // Restore backup so existing game is never lost
-                        QDir().rename(backupDir, destDir);
-                        publishError = QStringLiteral("Failed to publish replacement directory for %1.").arg(dirName);
+                        const bool rolledBack = QDir().rename(backupDir, destDir);
+                        if (rolledBack) {
+                            QFile::remove(txPath);
+                            publishError = QStringLiteral("Failed to publish replacement directory for %1.").arg(dirName);
+                        } else {
+                            // Keep txPath + backupDir so recoverInterruptedImports() restores on next reload
+                            publishError = QStringLiteral(
+                                "Failed to publish replacement directory for %1 and rollback failed; recovery journal preserved.")
+                                               .arg(dirName);
+                        }
                         return false;
                     }
-                    QDir(backupDir).removeRecursively();
+                    committedBackupDir = backupDir;
+                    committedTxPath = txPath;
                 } else {
                     if (!QDir().rename(siblingStageDir, destDir)) {
                         publishError = QStringLiteral("Failed to publish directory for %1.").arg(dirName);
@@ -635,8 +725,16 @@ StagedImportResult SyncTasks::importStagedGamesDirectoryDetailed(const QString& 
             },
             &lockBusy);
 
+        // Retire obsolete backup OUTSIDE .state.lock
+        if (published && !committedBackupDir.isEmpty()) {
+            if (QDir(committedBackupDir).removeRecursively()) {
+                QFile::remove(committedTxPath);
+            }
+        }
+
         if (published) {
             result.importedCodes.append(dirName);
+            result.publishedCodes.insert(dirName);
             ++result.importedCount;
         } else {
             QDir(siblingStageDir).removeRecursively();
@@ -647,8 +745,10 @@ StagedImportResult SyncTasks::importStagedGamesDirectoryDetailed(const QString& 
                 result.error = lockBusy
                     ? QStringLiteral("Library state is busy (locked by another process).")
                     : publishError;
-            } else if (skippedUnderLock) {
+            } else if (skippedExistingUnderLock || skippedPolicyUnderLock) {
                 result.skippedCodes.append(dirName);
+                if (skippedExistingUnderLock) result.skippedExistingCodes.insert(dirName);
+                if (skippedPolicyUnderLock) result.skippedPolicyCodes.insert(dirName);
                 ++result.skippedCount;
             } else {
                 result.failedCodes.append(dirName);
@@ -676,9 +776,10 @@ bool SyncTasks::importGamesFromConsole(core::HakchiManager* mgr,
                                        core::TaskContext& ctx,
                                        bool onlyMissing,
                                        const QSet<QString>& skipCodes,
-                                       const QSet<QString>& allowedRestoreCodes) {
+                                       const QSet<QString>& allowedRestoreCodes,
+                                       StagedImportResult* resultOut) {
     if (!library) return false;
-    return importGamesFromConsole(mgr, library->libraryDir(), ctx, onlyMissing, skipCodes, allowedRestoreCodes);
+    return importGamesFromConsole(mgr, library->libraryDir(), ctx, onlyMissing, skipCodes, allowedRestoreCodes, resultOut);
 }
 
 bool SyncTasks::importGamesFromConsole(core::HakchiManager* mgr,
@@ -686,7 +787,9 @@ bool SyncTasks::importGamesFromConsole(core::HakchiManager* mgr,
                                        core::TaskContext& ctx,
                                        bool onlyMissing,
                                        const QSet<QString>& skipCodes,
-                                       const QSet<QString>& allowedRestoreCodes) {
+                                       const QSet<QString>& allowedRestoreCodes,
+                                       StagedImportResult* resultOut) {
+    if (resultOut) *resultOut = {};
     if (!mgr->shell()->isOnline()) {
         ctx.log(QStringLiteral("Console is not connected."));
         return false;
@@ -767,6 +870,7 @@ bool SyncTasks::importGamesFromConsole(core::HakchiManager* mgr,
     stageOpts.recheckPcDeletionState = true;
     stageOpts.allowedRestoreCodes = allowedRestoreCodes;
     const StagedImportResult importRes = importStagedGamesDirectoryDetailed(stagingDir, libraryDir, stageOpts);
+    if (resultOut) *resultOut = importRes;
 
     QDir(stagingDir).removeRecursively();
     if (!importRes.ok()) {
@@ -783,7 +887,9 @@ bool SyncTasks::importGamesFromConsole(core::HakchiManager* mgr,
 bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
                               const games::GameLibrary& library,
                               core::TaskContext& ctx,
-                              const SyncOptions& opts) {
+                              const SyncOptions& opts,
+                              SyncConsoleResult* resultOut) {
+    if (resultOut) *resultOut = {};
     if (!mgr->shell()->isOnline()) {
         ctx.log(QStringLiteral("Console is not connected."));
         return false;
@@ -796,6 +902,13 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
     }
 
     const QString uploadPath = resolveUploadPath(mgr->info(), opts);
+    if (uploadPath.isEmpty()) {
+        ctx.log(QStringLiteral("Cannot resolve console upload path (missing system code for separate game storage); aborting sync."));
+        return false;
+    }
+    if (resultOut) {
+        resultOut->uploadPath = uploadPath;
+    }
     ctx.setStatus(QStringLiteral("Checking free space..."));
     mgr->refreshMemoryStats();
     const int64_t avail =
@@ -1080,7 +1193,32 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
             QStringLiteral(R"sh(find %1 -mindepth 1 -depth -type d -exec rmdir {} + 2>/dev/null || true)sh").arg(escapedUploadPath),
             5000, false);
 
+        // 5. Pre-remount pinned-path absence verification for pending deletions (BEFORE overmount_games; uistart)
+        const QStringList pendingCodes = library.pendingDeleteCodes();
+        if (!pendingCodes.isEmpty()) {
+            ctx.setStatus(QStringLiteral("Verifying removed games..."));
+            const QString verifyScript = buildPostRemovalVerificationScript(escapedUploadPath, pendingCodes);
+            QByteArray verifyOut;
+            const int verifyRc = mgr->shell()->execute(
+                QStringLiteral("sh"), verifyScript.toUtf8(), &verifyOut, nullptr, 15000, false);
+            bool verifyOk = false;
+            const QSet<QString> remainingCodes = parseRemoteGameCodesListing(
+                verifyRc, mgr->shell()->isOnline(), QString::fromUtf8(verifyOut), &verifyOk);
+            const games::PendingFinalizationPlan finPlan =
+                games::computeConfirmedPendingFinalizations(pendingCodes, true, verifyOk, remainingCodes);
+            if (resultOut) {
+                resultOut->removalVerified = verifyOk;
+                resultOut->confirmedAbsentPendingCodes = finPlan.confirmedAbsentCodes;
+                resultOut->unconfirmedPendingCodes = finPlan.unconfirmedCodes;
+            }
+        } else if (resultOut) {
+            resultOut->removalVerified = true;
+        }
+
         finishTransfer();
+        if (resultOut) {
+            resultOut->syncSucceeded = true;
+        }
         ctx.log(QStringLiteral("Synchronization complete."));
         return true;
     } catch (...) {

@@ -1,4 +1,5 @@
 #include "games/DeletionState.h"
+#include "games/DesktopFile.h"
 #include "games/GameLibrary.h"
 
 #include <QDir>
@@ -276,7 +277,268 @@ QByteArray serializePendingDeletes(const QMap<QString, bool>& map) {
     return QJsonDocument(obj).toJson(QJsonDocument::Compact);
 }
 
+QStringList tokenizeExecCommand(const QString& exec) {
+    QStringList tokens;
+    QString cur;
+    bool inSingle = false;
+    bool inDouble = false;
+    bool escaped = false;
+    for (int i = 0; i < exec.size(); ++i) {
+        const QChar ch = exec.at(i);
+        if (escaped) {
+            cur.append(ch);
+            escaped = false;
+            continue;
+        }
+        if (ch == QLatin1Char('\\') && !inSingle) {
+            escaped = true;
+            continue;
+        }
+        if (ch == QLatin1Char('\'') && !inDouble) {
+            inSingle = !inSingle;
+            continue;
+        }
+        if (ch == QLatin1Char('"') && !inSingle) {
+            inDouble = !inDouble;
+            continue;
+        }
+        if (ch.isSpace() && !inSingle && !inDouble) {
+            if (!cur.isEmpty()) {
+                tokens.append(cur);
+                cur.clear();
+            }
+            continue;
+        }
+        cur.append(ch);
+    }
+    if (!cur.isEmpty()) {
+        tokens.append(cur);
+    }
+    return tokens;
+}
+
+bool isSafeRelativeChildDirName(const QString& name) {
+    if (name.isEmpty() || name == QStringLiteral(".") || name == QStringLiteral("..")) {
+        return false;
+    }
+    return !name.contains(QLatin1Char('/')) && !name.contains(QLatin1Char('\\'));
+}
+
+bool mutateUnselectedCodesUnlocked(const QString& libraryDir,
+                                   const QSet<QString>& addUnselected,
+                                   const QSet<QString>& removeUnselected) {
+    QSet<QString> current;
+    const QString path = DeletionStateStore::selectionFilePath(libraryDir);
+    if (QFileInfo::exists(path)) {
+        QFile f(path);
+        if (f.open(QIODevice::ReadOnly)) {
+            const auto doc = QJsonDocument::fromJson(f.readAll());
+            if (doc.isObject()) {
+                for (const auto& v : doc.object().value(QStringLiteral("unselected")).toArray()) {
+                    if (v.isString()) {
+                        current.insert(v.toString());
+                    }
+                }
+            }
+        }
+    }
+
+    for (const QString& code : addUnselected) {
+        current.insert(code);
+    }
+    for (const QString& code : removeUnselected) {
+        current.remove(code);
+    }
+
+    QStringList sorted(current.begin(), current.end());
+    sorted.sort();
+    QJsonArray unselectedArr;
+    for (const QString& code : sorted) {
+        unselectedArr.append(code);
+    }
+    QJsonObject obj;
+    obj.insert(QStringLiteral("unselected"), unselectedArr);
+    return writeAtomically(path, QJsonDocument(obj).toJson(QJsonDocument::Compact));
+}
+
 } // namespace
+
+bool validateStagedGameDirectory(const QString& dirPath,
+                                 const QString& code,
+                                 QString* errorOut) {
+    if (!isDeletionTrackableCode(code)) {
+        if (errorOut) *errorOut = QStringLiteral("Invalid game code %1.").arg(code);
+        return false;
+    }
+    const QFileInfo dirFi(dirPath);
+    if (!dirFi.exists() || !dirFi.isDir() || dirFi.isSymLink()) {
+        if (errorOut) *errorOut = QStringLiteral("Staged directory for %1 is missing or a symlink.").arg(code);
+        return false;
+    }
+    const QString desktopPath = QDir(dirPath).filePath(code + QStringLiteral(".desktop"));
+    const QFileInfo desktopFi(desktopPath);
+    if (!desktopFi.exists() || desktopFi.isSymLink() || !desktopFi.isFile()) {
+        if (errorOut) *errorOut = QStringLiteral("Staged directory for %1 is missing a regular .desktop file.").arg(code);
+        return false;
+    }
+
+    DesktopFile df;
+    try {
+        df = DesktopFile::loadFromFile(desktopPath);
+    } catch (const std::exception& ex) {
+        if (errorOut) *errorOut = QStringLiteral("Invalid .desktop file for %1: %2").arg(code, QString::fromUtf8(ex.what()));
+        return false;
+    }
+
+    const QString canonicalRoot = QFileInfo(dirPath).canonicalFilePath();
+    if (canonicalRoot.isEmpty()) {
+        if (errorOut) *errorOut = QStringLiteral("Cannot resolve canonical path for %1.").arg(code);
+        return false;
+    }
+    const QString canonicalPrefix = canonicalRoot.endsWith(QLatin1Char('/'))
+        ? canonicalRoot
+        : (canonicalRoot + QLatin1Char('/'));
+
+    const QString varGamesPrefix = QStringLiteral("/var/games/") + code + QLatin1Char('/');
+    const QString relCodePrefix = code + QLatin1Char('/');
+    const QString slashCodePrefix = QLatin1Char('/') + relCodePrefix;
+
+    const QStringList tokens = tokenizeExecCommand(df.exec);
+    for (const QString& tok : tokens) {
+        QString relPayload;
+        if (tok.startsWith(varGamesPrefix)) {
+            relPayload = tok.mid(varGamesPrefix.size());
+        } else if (tok.startsWith(relCodePrefix)) {
+            relPayload = tok.mid(relCodePrefix.size());
+        } else if (const int idx = tok.indexOf(slashCodePrefix); idx >= 0) {
+            relPayload = tok.mid(idx + slashCodePrefix.size());
+        }
+        if (relPayload.isEmpty()) {
+            continue;
+        }
+        if (QDir::isAbsolutePath(relPayload) || relPayload.contains(QStringLiteral(".."))) {
+            if (errorOut) *errorOut = QStringLiteral("Invalid payload path '%1' in %2.desktop.").arg(relPayload, code);
+            return false;
+        }
+        const QString payloadPath = QDir(dirPath).filePath(relPayload);
+        const QFileInfo payloadFi(payloadPath);
+        if (!payloadFi.exists() || payloadFi.isSymLink() || !payloadFi.isFile()) {
+            if (errorOut) {
+                *errorOut = QStringLiteral("Referenced payload '%1' is missing or a symlink for %2.")
+                                .arg(relPayload, code);
+            }
+            return false;
+        }
+        const QString canonicalPayload = payloadFi.canonicalFilePath();
+        if (!canonicalPayload.startsWith(canonicalPrefix)) {
+            if (errorOut) {
+                *errorOut = QStringLiteral("Referenced payload '%1' resolves outside %2.").arg(relPayload, code);
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+int recoverInterruptedImports(const QString& libraryDir, QStringList* warningsOut) {
+    QDir root(libraryDir);
+    if (!root.exists()) return 0;
+
+    const QStringList journalNames = root.entryList(
+        {QStringLiteral(".import-tx-*.json")}, QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot, QDir::Name);
+    if (journalNames.isEmpty()) {
+        return 0;
+    }
+
+    int resolved = 0;
+    QVector<QPair<QString, QString>> backupsToRetire; // (backupDir, journalPath)
+
+    {
+        QLockFile lock(DeletionStateStore::lockFilePath(libraryDir));
+        if (!acquireStateLock(lock, libraryDir)) {
+            if (warningsOut) {
+                warningsOut->append(QStringLiteral("Library state is busy; skipped interrupted import recovery."));
+            }
+            return 0;
+        }
+
+        for (const QString& jName : journalNames) {
+            const QString jPath = root.filePath(jName);
+            QFile jf(jPath);
+            if (!jf.open(QIODevice::ReadOnly)) {
+                if (warningsOut) warningsOut->append(QStringLiteral("Could not open import journal %1.").arg(jName));
+                continue;
+            }
+            QJsonParseError err{};
+            const QJsonDocument doc = QJsonDocument::fromJson(jf.readAll(), &err);
+            jf.close();
+            if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+                if (warningsOut) warningsOut->append(QStringLiteral("Invalid import journal %1; preserved.").arg(jName));
+                continue;
+            }
+            const QJsonObject obj = doc.object();
+            const QString code = obj.value(QStringLiteral("code")).toString();
+            const QString backupName = obj.value(QStringLiteral("backupDir")).toString();
+            const QString destName = obj.value(QStringLiteral("destDir")).toString();
+            if (!isDeletionTrackableCode(code)
+                || destName != code
+                || !backupName.startsWith(QLatin1Char('.'))
+                || !isSafeRelativeChildDirName(backupName)
+                || !isSafeRelativeChildDirName(destName)) {
+                if (warningsOut) warningsOut->append(QStringLiteral("Malformed import journal %1; preserved.").arg(jName));
+                continue;
+            }
+
+            const QString fullDest = root.filePath(destName);
+            const QString fullBackup = root.filePath(backupName);
+            const bool destExists = QDir(fullDest).exists();
+            const bool backupExists = QDir(fullBackup).exists();
+
+            if (!destExists && backupExists) {
+                if (validateStagedGameDirectory(fullBackup, code)) {
+                    if (QDir().rename(fullBackup, fullDest)) {
+                        QFile::remove(jPath);
+                        ++resolved;
+                    } else if (warningsOut) {
+                        warningsOut->append(QStringLiteral("Failed to restore interrupted import backup for %1.").arg(code));
+                    }
+                } else if (warningsOut) {
+                    warningsOut->append(QStringLiteral("Interrupted import backup for %1 is incomplete; preserved.").arg(code));
+                }
+            } else if (destExists && backupExists) {
+                if (validateStagedGameDirectory(fullDest, code)) {
+                    backupsToRetire.push_back({fullBackup, jPath});
+                } else if (warningsOut) {
+                    warningsOut->append(
+                        QStringLiteral("Ambiguous interrupted import for %1 (destination incomplete while backup exists); preserved both.")
+                            .arg(code));
+                }
+            } else if (destExists && !backupExists) {
+                if (validateStagedGameDirectory(fullDest, code)) {
+                    QFile::remove(jPath);
+                    ++resolved;
+                } else if (warningsOut) {
+                    warningsOut->append(QStringLiteral("Incomplete destination for %1 in journal %2; preserved.").arg(code, jName));
+                }
+            } else {
+                // Neither exists; retire stale journal
+                QFile::remove(jPath);
+                ++resolved;
+            }
+        }
+    }
+
+    // Retire obsolete backups OUTSIDE .state.lock
+    for (const auto& pair : backupsToRetire) {
+        if (QDir(pair.first).removeRecursively()) {
+            QFile::remove(pair.second);
+            ++resolved;
+        } else if (warningsOut) {
+            warningsOut->append(QStringLiteral("Failed to remove obsolete import backup %1.").arg(pair.first));
+        }
+    }
+    return resolved;
+}
 
 bool isDeletionTrackableCode(const QString& code, bool isOriginal) {
     if (isOriginal || code.isEmpty()) return false;
@@ -516,6 +778,89 @@ bool DeletionStateStore::withStateLockAndFreshDeletionState(
                             &snap.pendingDeletes,
                             &snap.pendingDeletesStatus);
     return action ? action(snap) : !snap.isUnavailable();
+}
+
+bool DeletionStateStore::mutateUnselectedCodesAlreadyLocked(const QString& libraryDir,
+                                                            const QSet<QString>& addUnselected,
+                                                            const QSet<QString>& removeUnselected) {
+    return mutateUnselectedCodesUnlocked(libraryDir, addUnselected, removeUnselected);
+}
+
+bool DeletionStateStore::writeImportSwapJournal(const QString& journalPath,
+                                                const QString& code,
+                                                const QString& backupDirName,
+                                                const QString& destDirName) {
+    QJsonObject obj;
+    obj.insert(QStringLiteral("version"), 1);
+    obj.insert(QStringLiteral("code"), code);
+    obj.insert(QStringLiteral("backupDir"), backupDirName);
+    obj.insert(QStringLiteral("destDir"), destDirName);
+    return writeAtomically(journalPath, QJsonDocument(obj).toJson(QJsonDocument::Compact));
+}
+
+bool DeletionStateStore::prunePendingDeletesIfDesktopMissing(const QString& libraryDir,
+                                                             const QSet<QString>& candidateOrphans,
+                                                             QMap<QString, bool>* outMap,
+                                                             StateFileStatus* outStatus) {
+    QLockFile lock(lockFilePath(libraryDir));
+    if (!acquireStateLock(lock, libraryDir)) {
+        setBusyStatus(outStatus);
+        return false;
+    }
+
+    QMap<QString, bool> current;
+    StateFileStatus status;
+    if (!parsePendingDeletesFile(pendingDeletesFilePath(libraryDir), &current, &status)) {
+        if (outStatus) *outStatus = status;
+        return false;
+    }
+
+    bool changed = false;
+    const QDir root(libraryDir);
+    for (const QString& code : candidateOrphans) {
+        if (!current.contains(code)) continue;
+        // Recheck desktop existence while holding .state.lock so a game added by another instance
+        // between scan and lock acquisition is never pruned.
+        const QString desktopPath = root.filePath(code + QLatin1Char('/') + code + QStringLiteral(".desktop"));
+        if (!QFileInfo::exists(desktopPath)) {
+            current.remove(code);
+            changed = true;
+        }
+    }
+
+    const QString path = pendingDeletesFilePath(libraryDir);
+    const QString backupPath = pendingDeletesBackupPath(libraryDir);
+    if (changed) {
+        if (current.isEmpty()) {
+            if (QFileInfo::exists(path)) {
+                if (!allowWriteForPath(path) || !QFile::remove(path)) {
+                    if (outStatus) {
+                        outStatus->damaged = false;
+                        outStatus->busy = false;
+                        outStatus->error = QStringLiteral("Failed to remove .pending_delete.json.");
+                    }
+                    return false;
+                }
+            }
+            if (QFileInfo::exists(backupPath)) {
+                QFile::remove(backupPath);
+            }
+        } else {
+            const QByteArray payload = serializePendingDeletes(current);
+            if (!writeWithBackup(path, backupPath, payload)) {
+                if (outStatus) {
+                    outStatus->damaged = false;
+                    outStatus->busy = false;
+                    outStatus->error = QStringLiteral("Failed to write .pending_delete.json.");
+                }
+                return false;
+            }
+        }
+    }
+
+    if (outMap) *outMap = std::move(current);
+    if (outStatus) *outStatus = {};
+    return true;
 }
 
 bool DeletionStateStore::readTombstones(const QString& libraryDir,
@@ -949,39 +1294,7 @@ bool DeletionStateStore::mutateUnselectedCodes(const QString& libraryDir,
                                                const QSet<QString>& removeUnselected) {
     QLockFile lock(lockFilePath(libraryDir));
     if (!acquireStateLock(lock, libraryDir)) return false;
-
-    QSet<QString> current;
-    const QString path = selectionFilePath(libraryDir);
-    if (QFileInfo::exists(path)) {
-        QFile f(path);
-        if (f.open(QIODevice::ReadOnly)) {
-            const auto doc = QJsonDocument::fromJson(f.readAll());
-            if (doc.isObject()) {
-                for (const auto& v : doc.object().value(QStringLiteral("unselected")).toArray()) {
-                    if (v.isString()) {
-                        current.insert(v.toString());
-                    }
-                }
-            }
-        }
-    }
-
-    for (const QString& code : addUnselected) {
-        current.insert(code);
-    }
-    for (const QString& code : removeUnselected) {
-        current.remove(code);
-    }
-
-    QStringList sorted(current.begin(), current.end());
-    sorted.sort();
-    QJsonArray unselectedArr;
-    for (const QString& code : sorted) {
-        unselectedArr.append(code);
-    }
-    QJsonObject obj;
-    obj.insert(QStringLiteral("unselected"), unselectedArr);
-    return writeAtomically(path, QJsonDocument(obj).toJson(QJsonDocument::Compact));
+    return mutateUnselectedCodesUnlocked(libraryDir, addUnselected, removeUnselected);
 }
 
 } // namespace hakchi::games

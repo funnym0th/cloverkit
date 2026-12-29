@@ -51,6 +51,19 @@ struct FreshDeletionSnapshot {
     }
 };
 
+// Validate that a staged or recovered game directory contains a regular non-symlink
+// <code>.desktop file and that any local payload referenced by Exec= under /var/games/<code>/
+// or <code>/ exists inside dirPath as a regular non-symlink file.
+// Legitimate launcher-only entries (no local payload referenced) pass.
+bool validateStagedGameDirectory(const QString& dirPath,
+                                 const QString& code,
+                                 QString* errorOut = nullptr);
+
+// Recover or retire any interrupted atomic import swap journals (.import-tx-*.json) in libraryDir.
+// Call only for PcLibrary before scanning games or pruning pending deletes.
+// Returns the number of journals resolved (restored or retired); ambiguous journals are preserved and logged in warningsOut.
+int recoverInterruptedImports(const QString& libraryDir, QStringList* warningsOut = nullptr);
+
 // Pure decision helpers (no I/O, no console dependency)
 
 bool isDeletionTrackableCode(const QString& code, bool isOriginal = false);
@@ -138,6 +151,24 @@ public:
         const QString& libraryDir,
         const std::function<bool(const FreshDeletionSnapshot&)>& action,
         bool* outBusy = nullptr);
+
+    // Non-locking selection mutation for use ONLY inside a withStateLockAndFreshDeletionState() callback
+    // (where .state.lock is already held by the caller).
+    static bool mutateUnselectedCodesAlreadyLocked(const QString& libraryDir,
+                                                   const QSet<QString>& addUnselected,
+                                                   const QSet<QString>& removeUnselected);
+
+    // Write a durable QSaveFile swap journal (.import-tx-<id>.json) before moving destDir -> backupDir.
+    static bool writeImportSwapJournal(const QString& journalPath,
+                                       const QString& code,
+                                       const QString& backupDirName,
+                                       const QString& destDirName);
+
+    // Acquire .state.lock and prune only candidateOrphans whose <code>/<code>.desktop is STILL absent on disk.
+    static bool prunePendingDeletesIfDesktopMissing(const QString& libraryDir,
+                                                    const QSet<QString>& candidateOrphans,
+                                                    QMap<QString, bool>* outMap,
+                                                    StateFileStatus* outStatus);
 
     static bool readTombstones(const QString& libraryDir,
                                QSet<QString>* outCodes,

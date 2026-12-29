@@ -41,11 +41,23 @@ struct StagedImportResult {
     int failedCount = 0;
     bool stateUnavailable = false;
     QStringList importedCodes;
+    QSet<QString> publishedCodes;
     QStringList skippedCodes;
+    QSet<QString> skippedExistingCodes;
+    QSet<QString> skippedPolicyCodes;
+    QSet<QString> skippedInvalidCodes;
     QStringList failedCodes;
     QString error;
 
     bool ok() const { return failedCount == 0 && !stateUnavailable; }
+};
+
+struct SyncConsoleResult {
+    bool syncSucceeded = false;
+    bool removalVerified = false;
+    QString uploadPath;
+    QStringList confirmedAbsentPendingCodes;
+    QStringList unconfirmedPendingCodes;
 };
 
 struct StagedImportOptions {
@@ -75,6 +87,17 @@ public:
     static bool shouldProceedWithSyncAfterPreImport(bool hasMissingGames,
                                                     bool preImportSucceeded,
                                                     bool cancelled);
+
+    // Pure decision helper: mark initial import complete for a console model only when no missing
+    // games were skipped due to unreadable/incomplete entries or all-skipped archives.
+    static bool shouldMarkInitialImportComplete(bool hasMissingGames,
+                                                bool importOk,
+                                                bool cancelled,
+                                                const StagedImportResult& res);
+
+    // Build pre-remount full-recursive verification script for pending-delete names under uploadPath.
+    static QString buildPostRemovalVerificationScript(const QString& escapedUploadPath,
+                                                      const QStringList& pendingCodes);
 
     // Parse output/exit status from a remote directory listing (distinguishes empty existing dir from missing/error).
     static QSet<QString> parseRemoteGameCodesListing(int exitCode,
@@ -126,19 +149,22 @@ public:
                                        core::TaskContext& ctx,
                                        bool onlyMissing = false,
                                        const QSet<QString>& skipCodes = {},
-                                       const QSet<QString>& allowedRestoreCodes = {});
+                                       const QSet<QString>& allowedRestoreCodes = {},
+                                       StagedImportResult* resultOut = nullptr);
     static bool importGamesFromConsole(core::HakchiManager* mgr,
                                        const QString& libraryDir,
                                        core::TaskContext& ctx,
                                        bool onlyMissing = false,
                                        const QSet<QString>& skipCodes = {},
-                                       const QSet<QString>& allowedRestoreCodes = {});
+                                       const QSet<QString>& allowedRestoreCodes = {},
+                                       StagedImportResult* resultOut = nullptr);
 
     // Non-destructive sync: uploads checked custom games & links checked originals (never deletes existing console games)
     static bool syncToConsole(core::HakchiManager* mgr,
                               const games::GameLibrary& library,
                               core::TaskContext& ctx,
-                              const SyncOptions& opts = {});
+                              const SyncOptions& opts = {},
+                              SyncConsoleResult* resultOut = nullptr);
 
     // Explicitly removes a single game code from the console when requested by the user
     static bool removeGameFromConsole(core::HakchiManager* mgr,

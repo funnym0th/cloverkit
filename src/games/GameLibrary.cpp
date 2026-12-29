@@ -461,6 +461,14 @@ QString GameLibrary::cleanGameTitleFromFilename(const QString& filePath) {
 }
 
 void GameLibrary::reload() {
+    reloadInternal(true);
+}
+
+void GameLibrary::reloadWithoutTombstoneReconcile() {
+    reloadInternal(false);
+}
+
+void GameLibrary::reloadInternal(bool reconcileTombstones) {
     games_.clear();
     QDir root(libraryDir_);
     if (!root.exists()) {
@@ -472,6 +480,11 @@ void GameLibrary::reload() {
         seenCodesStatus_ = {};
         emit libraryChanged();
         return;
+    }
+
+    // Recover any interrupted atomic import swap journals before scanning games or pruning pending deletes
+    if (role_ == LibraryRole::PcLibrary) {
+        recoverInterruptedImports(libraryDir_);
     }
 
     const QStringList subdirs = root.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
@@ -519,7 +532,9 @@ void GameLibrary::reload() {
         pruneOrphanedPendingDeletes();
         loadTombstones();
         loadSeenCodes();
-        reconcileTombstoneInvariant();
+        if (reconcileTombstones) {
+            reconcileTombstoneInvariant();
+        }
     } else {
         pendingDeletes_.clear();
         pendingDeletesStatus_ = {};
@@ -1039,13 +1054,14 @@ GameEntry GameLibrary::importRom(const QString& romFilePath,
 
     QDir root(libraryDir_);
     QString gameDir = root.filePath(code);
+    const bool existedBefore = QDir(gameDir).exists();
     const QString desktopPath = QDir(gameDir).filePath(code + QStringLiteral(".desktop"));
     const QString outFilePath = QDir(gameDir).filePath(outFileName);
 
     bool hasExistingDesktop = false;
     DesktopFile existingDf;
     QStringList oldRomFiles;
-    if (QDir(gameDir).exists()) {
+    if (existedBefore) {
         if (QFile::exists(desktopPath)) {
             try {
                 existingDf = DesktopFile::loadFromFile(desktopPath);
@@ -1138,7 +1154,8 @@ GameEntry GameLibrary::importRom(const QString& romFilePath,
         throw std::runtime_error("Failed to save .desktop file");
     }
 
-    reload();
+    // Reload WITHOUT clearing tombstones first so a selection write failure cannot lose tombstones.
+    reloadWithoutTombstoneReconcile();
     if (findByCode(code)) {
         if (role_ == LibraryRole::PcLibrary) {
             if (pendingDeletesStatus_.isUnavailable()) {
@@ -1150,8 +1167,12 @@ GameEntry GameLibrary::importRom(const QString& romFilePath,
                     "Imported ROM files, but deletion history (.deleted.json) became unavailable. Retry import to finalize restoration.");
             }
             // Persist selection BEFORE clearing pending/tombstone so a selection write failure
-            // keeps deletion state intact and retry re-enters restoration cleanly.
+            // keeps deletion state intact (and rolls back a brand-new tombstone-only dir) for clean retry.
             if (!setSelected(code, true, true)) {
+                if (!existedBefore) {
+                    QDir(gameDir).removeRecursively();
+                    reloadWithoutTombstoneReconcile();
+                }
                 throw std::runtime_error(
                     "Imported ROM files, but failed to save selection state (.selection.json). Retry import after resolving the write error.");
             }
@@ -1875,6 +1896,63 @@ void GameLibrary::loadPendingDeletes() {
     pendingDeletes_ = std::move(loaded);
 }
 
+bool GameLibrary::finalizeRestoredConsoleGames(const QSet<QString>& approvedRestoreCodes,
+                                               const QSet<QString>& publishedCodes,
+                                               QString* errorOut) {
+    if (errorOut) errorOut->clear();
+    if (role_ != LibraryRole::PcLibrary) return false;
+
+    reloadWithoutTombstoneReconcile();
+    if (isDeletionStateBusy()) {
+        if (errorOut) *errorOut = QStringLiteral("Library state is busy (locked by another process).");
+        return false;
+    }
+
+    QStringList restoredPending;
+    QSet<QString> restoredTombstones;
+    bool selectionFailed = false;
+
+    // Restore ONLY codes in (approvedRestoreCodes ∩ publishedCodes); never touch skipped games.
+    for (const QString& code : approvedRestoreCodes) {
+        if (!publishedCodes.contains(code)) continue;
+        if (!findByCode(code)) continue;
+        if (!setSelected(code, true, true)) {
+            selectionFailed = true;
+            continue;
+        }
+        if (isPendingDelete(code)) {
+            restoredPending.append(code);
+        }
+        if (isTombstoned(code)) {
+            restoredTombstones.insert(code);
+        }
+    }
+
+    QStringList stateErrors;
+    if (selectionFailed) {
+        stateErrors << QStringLiteral("selection state (.selection.json)");
+    }
+    if (!restoredPending.isEmpty() && !clearPendingDeletes(restoredPending)) {
+        stateErrors << QStringLiteral("pending deletions (.pending_delete.json)");
+    }
+    if (!restoredTombstones.isEmpty() && !clearTombstones(restoredTombstones)) {
+        stateErrors << QStringLiteral("deletion history (.deleted.json)");
+    }
+
+    if (stateErrors.isEmpty()) {
+        reload();
+        return true;
+    }
+
+    reloadWithoutTombstoneReconcile();
+    if (errorOut) {
+        *errorOut = QStringLiteral(
+            "Imported game files, but failed to update %1. Retry the import after resolving the state file error.")
+                        .arg(stateErrors.join(QStringLiteral(", ")));
+    }
+    return false;
+}
+
 void GameLibrary::pruneOrphanedPendingDeletes() {
     if (role_ != LibraryRole::PcLibrary
         || pendingDeletesStatus_.isUnavailable()
@@ -1891,8 +1969,8 @@ void GameLibrary::pruneOrphanedPendingDeletes() {
     }
 
     if (!orphaned.isEmpty()) {
-        DeletionStateStore::mutatePendingDeletes(
-            libraryDir_, {}, orphaned, &pendingDeletes_, &pendingDeletesStatus_);
+        DeletionStateStore::prunePendingDeletesIfDesktopMissing(
+            libraryDir_, orphaned, &pendingDeletes_, &pendingDeletesStatus_);
     }
 }
 

@@ -68,6 +68,7 @@ public:
     static QStringList findPatchesForCrc32(uint32_t crc32, const QStringList& extraDirs = {});
 
     void reload();
+    void reloadWithoutTombstoneReconcile();
     const QVector<GameEntry>& games() const { return games_; }
     GameEntry* findByCode(const QString& code);
     const GameEntry* findByCode(const QString& code) const;
@@ -151,6 +152,12 @@ public:
         return tombstonesStatus_.damaged || pendingDeletesStatus_.damaged || seenCodesStatus_.damaged;
     }
 
+    // Finalize explicit manual console restoration ONLY for codes in (approvedRestoreCodes ∩ publishedCodes).
+    // Persists selection before clearing pending/tombstone state and never reconciles tombstones prematurely.
+    bool finalizeRestoredConsoleGames(const QSet<QString>& approvedRestoreCodes,
+                                      const QSet<QString>& publishedCodes,
+                                      QString* errorOut = nullptr);
+
     // 1:1 with Hakchi2-CE SnesGame.MakeSfrom
     static QByteArray convertSnesRomToSfrom(const QByteArray& rawRomNoHeader, uint8_t* outSaveCount = nullptr);
 
@@ -165,6 +172,7 @@ private:
     static int64_t directorySize(const QString& dirPath);
     static QString cleanGameTitleFromFilename(const QString& filePath);
     QString resolveDesktopEntriesDir() const;
+    void reloadInternal(bool reconcileTombstones);
     void loadOriginalGames();
     void loadSelectionState();
     void loadPendingDeletes();
