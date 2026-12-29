@@ -71,10 +71,10 @@ bool isMd(ConsoleType type) {
 
 QString gamesSquashFsPath(ConsoleType type) {
     if (type == ConsoleType::NES || type == ConsoleType::Famicom) {
-        return QStringLiteral("/usr/share/games/nes/kachikachi");
+        return QStringLiteral("/var/squashfs/usr/share/games/nes/kachikachi");
     }
     if (isSnes(type) || type == ConsoleType::ShonenJump) {
-        return QStringLiteral("/usr/share/games");
+        return QStringLiteral("/var/squashfs/usr/share/games");
     }
     return {};
 }

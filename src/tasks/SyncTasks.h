@@ -83,6 +83,16 @@ public:
     // Resolve the exact remote uploadPath used by syncToConsole() (including separateGameStorage).
     static QString resolveUploadPath(const core::ConsoleInfo& info, const SyncOptions& opts = {});
 
+    // Resolve the read-only squashfs directory holding stock CLV-P-* original games (e.g. /var/squashfs/usr/share/games).
+    static QString resolveOriginalGamesSquashFsPath(const core::ConsoleInfo& info);
+
+    // Build shell script that cleans stale/broken/misplaced CLV-P-* symlinks under uploadPath and
+    // links selected built-in original games from origBase (read-only squashfs).
+    static QString buildOriginalGamesLinkScript(const QString& uploadPath,
+                                                const QString& origBase,
+                                                const games::GameLibrary& library,
+                                                const SyncOptions& opts = {});
+
     // Pure decision helper: abort sync if pre-sync import failed or was cancelled.
     static bool shouldProceedWithSyncAfterPreImport(bool hasMissingGames,
                                                     bool preImportSucceeded,
