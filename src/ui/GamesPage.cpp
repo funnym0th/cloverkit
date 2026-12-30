@@ -472,9 +472,12 @@ void GamesPage::dragEnterEvent(QDragEnterEvent* event) {
         return;
     }
     for (const QUrl& url : event->mimeData()->urls()) {
-        if (url.isLocalFile() && !url.toLocalFile().isEmpty()) {
-            event->acceptProposedAction();
-            return;
+        if (url.isLocalFile()) {
+            const QString local = url.toLocalFile();
+            if (!local.isEmpty() && !QFileInfo(local).isDir()) {
+                event->acceptProposedAction();
+                return;
+            }
         }
     }
     event->ignore();
@@ -490,7 +493,7 @@ void GamesPage::dropEvent(QDropEvent* event) {
     for (const QUrl& url : event->mimeData()->urls()) {
         if (url.isLocalFile()) {
             const QString local = url.toLocalFile();
-            if (!local.isEmpty() && !paths.contains(local)) {
+            if (!local.isEmpty() && !QFileInfo(local).isDir() && !paths.contains(local)) {
                 paths.append(local);
             }
         }

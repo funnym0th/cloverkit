@@ -641,7 +641,9 @@ QWidget* MainWindow::createGamesPage() {
         gamesPage_->setAlwaysShowCommandLine(settings_.alwaysShowCommandLine);
     }
     connect(gamesPage_, &GamesPage::addGamesRequested, this, &MainWindow::onAddGamesClicked);
-    connect(gamesPage_, &GamesPage::filesDropped, this, &MainWindow::importRomFiles);
+    connect(gamesPage_, &GamesPage::filesDropped, this, [this](const QStringList& paths) {
+        importRomFiles(paths);
+    });
     connect(gamesPage_, &GamesPage::fetchMissingArtRequested, this, &MainWindow::fetchMissingArtForCodes);
     connect(gamesPage_, &GamesPage::compressGamesRequested, this, &MainWindow::onCompressGamesRequested);
     connect(gamesPage_, &GamesPage::syncStateChanged, this, &MainWindow::updateSyncActionBadge);
@@ -1108,7 +1110,8 @@ void MainWindow::onTaskFinished(bool success, const QString& summary) {
     }
 
     if (needsInitialSyncRefresh_ && !taskRunner_->isRunning()
-        && manager_->info().state == core::ConnectionState::Online) {
+        && manager_->info().state == core::ConnectionState::Online
+        && core::isTargetConsole(manager_->info().detectedConsole)) {
         needsInitialSyncRefresh_ = false;
         QTimer::singleShot(0, this, &MainWindow::startInitialConsoleLoad);
     }
@@ -1606,10 +1609,21 @@ void MainWindow::onConsoleInfoUpdated(const core::ConsoleInfo& info) {
             break;
         case core::ConnectionState::Online:
             if (info.detectedConsole != core::ConsoleType::Unknown && !core::isTargetConsole(info.detectedConsole)) {
+                needsInitialSyncRefresh_ = false;
+                lastDetectedConsole_ = core::ConsoleType::Unknown;
+                pendingConsoleImportPrompt_.reset();
+                pendingRemoteConfigSync_.reset();
                 connectionStatusText_ = QStringLiteral("Unsupported console");
                 statusHeading_->setText(connectionStatusText_);
                 statusSubheading_->hide();
-                if (gamesPage_) gamesPage_->setConsoleOnline(false);
+                modsList_->clear();
+                modsHintLabel_->setText(QStringLiteral("Connect a supported console to view and manage modules."));
+                library_->setRemoteBinaries({});
+                if (gamesPage_) {
+                    gamesPage_->setConsoleType(settings_.targetConsole);
+                    gamesPage_->setRemoteSyncedCodes({}, false);
+                    gamesPage_->setRemoteCoreEnvironment(false, {}, {});
+                }
                 break;
             }
             statusIcon_->setPixmap(QIcon::fromTheme(QStringLiteral("network-connect-symbolic")).pixmap(32, 32));
@@ -1849,22 +1863,24 @@ void MainWindow::onAddGamesClicked() {
         this, QStringLiteral("Add Games"), QDir::homePath(), games::CoreRegistry::fileDialogFilter());
     if (files.isEmpty()) return;
 
-    importRomFiles(files);
+    importRomFiles(files, true);
 }
 
-void MainWindow::importRomFiles(const QStringList& files) {
+void MainWindow::importRomFiles(const QStringList& files, bool prevalidated) {
     if (files.isEmpty() || taskRunner_->isRunning()) {
         return;
     }
-    if (library_->isDeletionStateBusy() && !promptBusyDeletionState()) {
-        return;
-    }
-    if ((library_->isTombstoneStateDamaged() || library_->isPendingDeleteStateDamaged())
-        && !promptDamagedDeletionState(true)) {
-        return;
-    }
-    if (!ensureTargetConsoleSelected(QStringLiteral("importing games"))) {
-        return;
+    if (!prevalidated) {
+        if (library_->isDeletionStateBusy() && !promptBusyDeletionState()) {
+            return;
+        }
+        if ((library_->isTombstoneStateDamaged() || library_->isPendingDeleteStateDamaged())
+            && !promptDamagedDeletionState(true)) {
+            return;
+        }
+        if (!ensureTargetConsoleSelected(QStringLiteral("importing games"))) {
+            return;
+        }
     }
 
     library_->saveSelectionState();

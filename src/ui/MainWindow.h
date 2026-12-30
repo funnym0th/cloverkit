@@ -126,7 +126,7 @@ private:
     void checkKernelPackageUpdatesManually(QWidget* dialogParent = nullptr);
     void finishManualKernelUpdateCheck(const QPointer<QWidget>& parentGuard, const core::HmodUpdateCheck& upd);
     void onCompressGamesRequested(const QStringList& codes, bool compress);
-    void importRomFiles(const QStringList& files);
+    void importRomFiles(const QStringList& files, bool prevalidated = false);
     void fetchMissingArtForCodes(const QStringList& filterCodes);
     void runAsyncTask(const QString& title,
                       core::TaskRunner::WorkFunc work,
