@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/ConsoleTypes.h"
+
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
@@ -14,6 +16,7 @@
 namespace hakchi::ui {
 
 struct AppSettings {
+    core::ConsoleType targetConsole = core::ConsoleType::Unknown;
     int maxGamesPerFolder = 30;
     bool autoPatchOnImport = true;
     bool compressRomsOnImport = true;
@@ -35,10 +38,12 @@ class SettingsDialog : public QDialog {
 public:
     explicit SettingsDialog(const AppSettings& current,
                             bool consoleOnline,
+                            core::ConsoleType detectedConsole,
                             const QMap<QString, QString>& consoleConfig,
                             QWidget* parent = nullptr);
 
     AppSettings settings() const;
+    void updateDetectedTarget(core::ConsoleType detected);
     bool consoleConfigModified() const { return consoleOnline_; }
     QMap<QString, QString> consoleConfig() const;
 
@@ -61,6 +66,7 @@ private:
     QMap<QString, QString> initialConsoleConfig_;
 
     // Library tab
+    QComboBox* targetConsoleCombo_ = nullptr;
     QSpinBox* maxGamesSpin_ = nullptr;
     QCheckBox* autoPatchCheck_ = nullptr;
     QCheckBox* compressRomsCheck_ = nullptr;

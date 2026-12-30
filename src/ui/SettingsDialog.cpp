@@ -1,4 +1,5 @@
 #include "ui/SettingsDialog.h"
+#include "core/TargetConsole.h"
 
 #include <QDialogButtonBox>
 #include <QFormLayout>
@@ -17,6 +18,7 @@ namespace hakchi::ui {
 AppSettings AppSettings::load() {
     QSettings qs;
     AppSettings s;
+    s.targetConsole = core::loadTargetConsole(qs);
     s.maxGamesPerFolder = qs.value(QStringLiteral("sync/maxGamesPerFolder"), 30).toInt();
     s.autoPatchOnImport = qs.value(QStringLiteral("import/autoPatch"), true).toBool();
     s.compressRomsOnImport = qs.value(QStringLiteral("import/compressRoms"), true).toBool();
@@ -32,6 +34,7 @@ AppSettings AppSettings::load() {
 
 void AppSettings::save() const {
     QSettings qs;
+    core::saveTargetConsole(qs, targetConsole);
     qs.setValue(QStringLiteral("sync/maxGamesPerFolder"), maxGamesPerFolder);
     qs.setValue(QStringLiteral("import/autoPatch"), autoPatchOnImport);
     qs.setValue(QStringLiteral("import/compressRoms"), compressRomsOnImport);
@@ -45,6 +48,7 @@ void AppSettings::save() const {
 
 SettingsDialog::SettingsDialog(const AppSettings& current,
                                bool consoleOnline,
+                               core::ConsoleType detectedConsole,
                                const QMap<QString, QString>& consoleConfig,
                                QWidget* parent)
     : QDialog(parent),
@@ -66,6 +70,19 @@ SettingsDialog::SettingsDialog(const AppSettings& current,
     libForm->setHorizontalSpacing(16);
     libForm->setVerticalSpacing(10);
     libForm->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+
+    targetConsoleCombo_ = new QComboBox(libTab);
+    targetConsoleCombo_->setObjectName(QStringLiteral("targetConsole"));
+    if (current.targetConsole == core::ConsoleType::Unknown) {
+        targetConsoleCombo_->addItem(QStringLiteral("Not set"), static_cast<int>(core::ConsoleType::Unknown));
+    }
+    for (core::ConsoleType c : core::selectableTargetConsoles()) {
+        targetConsoleCombo_->addItem(core::consoleTypeDisplayName(c), static_cast<int>(c));
+    }
+    const int targetIdx = targetConsoleCombo_->findData(static_cast<int>(current.targetConsole));
+    targetConsoleCombo_->setCurrentIndex(targetIdx >= 0 ? targetIdx : 0);
+
+    if (consoleOnline_) updateDetectedTarget(detectedConsole);
 
     maxGamesSpin_ = new QSpinBox(libTab);
     maxGamesSpin_->setRange(0, 100);
@@ -120,6 +137,7 @@ SettingsDialog::SettingsDialog(const AppSettings& current,
     const int noteIdx = usbBuiltInNoteCombo_->findData(current.usbBuiltInNoteMode);
     usbBuiltInNoteCombo_->setCurrentIndex(noteIdx >= 0 ? noteIdx : 0);
 
+    libForm->addRow(QStringLiteral("Target console:"), targetConsoleCombo_);
     libForm->addRow(QStringLiteral("Max games per folder:"), maxGamesSpin_);
     libForm->addRow(QStringLiteral("Built-in emulator notes in USB Drive Manager:"), usbBuiltInNoteCombo_);
     libForm->addRow(QString(), autoPatchCheck_);
@@ -294,8 +312,20 @@ void SettingsDialog::onAcceptClicked() {
     accept();
 }
 
+void SettingsDialog::updateDetectedTarget(core::ConsoleType detected) {
+    // Disconnect unlocks the last detected selection, even if this dialog opened offline.
+    const int index = targetConsoleCombo_->findData(static_cast<int>(detected));
+    const bool known = core::isTargetConsole(detected) && index >= 0;
+    if (known) {
+        targetConsoleCombo_->setCurrentIndex(index);
+    }
+    targetConsoleCombo_->setEnabled(!known);
+    targetConsoleCombo_->setToolTip(known ? QStringLiteral("Disconnect the console to change the target.") : QString());
+}
+
 AppSettings SettingsDialog::settings() const {
     AppSettings s;
+    s.targetConsole = static_cast<core::ConsoleType>(targetConsoleCombo_->currentData().toInt());
     s.maxGamesPerFolder = maxGamesSpin_->value();
     s.autoPatchOnImport = autoPatchCheck_->isChecked();
     s.compressRomsOnImport = compressRomsCheck_->isChecked();
