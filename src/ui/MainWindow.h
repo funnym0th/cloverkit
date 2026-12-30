@@ -17,7 +17,6 @@
 #include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
-#include <QStackedWidget>
 #include <QTabWidget>
 #include <QToolBar>
 #include <QToolButton>
@@ -127,6 +126,7 @@ private:
     void checkKernelPackageUpdatesManually(QWidget* dialogParent = nullptr);
     void finishManualKernelUpdateCheck(const QPointer<QWidget>& parentGuard, const core::HmodUpdateCheck& upd);
     void onCompressGamesRequested(const QStringList& codes, bool compress);
+    void importRomFiles(const QStringList& files);
     void fetchMissingArtForCodes(const QStringList& filterCodes);
     void runAsyncTask(const QString& title,
                       core::TaskRunner::WorkFunc work,
@@ -191,7 +191,6 @@ private:
 
     // Navigation
     QToolBar* mainToolbar_ = nullptr;
-    QStackedWidget* rootStack_ = nullptr;
     QTabWidget* tabs_ = nullptr;
 
     // Console page widgets
@@ -209,6 +208,7 @@ private:
     // Mods page widgets
     QListWidget* modsList_ = nullptr;
     QLabel* modsHintLabel_ = nullptr;
+    QPushButton* modHubBtn_ = nullptr;
     QPushButton* installModBtn_ = nullptr;
     QPushButton* uninstallModBtn_ = nullptr;
     struct PendingKernelPrompt {

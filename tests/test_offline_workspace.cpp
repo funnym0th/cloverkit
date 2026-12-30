@@ -1,0 +1,234 @@
+#include "games/GameLibrary.h"
+#include "tasks/SyncTasks.h"
+#include "ui/GamesPage.h"
+
+#include <QApplication>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QFile>
+#include <QLabel>
+#include <QMimeData>
+#include <QSignalSpy>
+#include <QTemporaryDir>
+#include <QTreeWidget>
+#include <QUrl>
+#include <QtTest/QtTest>
+
+using namespace hakchi::core;
+using namespace hakchi::games;
+using namespace hakchi::tasks;
+using namespace hakchi::ui;
+
+class TestOfflineWorkspace : public QObject {
+    Q_OBJECT
+
+private:
+    static QString createDummyRom(const QTemporaryDir& dir, const QString& filename, char fill) {
+        const QString path = dir.filePath(filename);
+        QFile f(path);
+        if (f.open(QIODevice::WriteOnly)) {
+            f.write(QByteArray(65536, fill));
+        }
+        return path;
+    }
+
+    static QMap<QString, QString> visibleGameStatuses(QTreeWidget* tree) {
+        QMap<QString, QString> out;
+        for (int i = 0; i < tree->topLevelItemCount(); ++i) {
+            auto* group = tree->topLevelItem(i);
+            for (int j = 0; j < group->childCount(); ++j) {
+                auto* item = group->child(j);
+                out.insert(item->data(0, Qt::UserRole).toString(), item->text(1));
+            }
+        }
+        return out;
+    }
+
+private slots:
+    void testOfflineWorkspaceHidesOriginalsAndPreservesPendingStatus() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        GameLibrary lib(LibraryRole::PcLibrary, tmp.filePath(QStringLiteral("lib")));
+        lib.setConsoleType(ConsoleType::SNES_USA);
+        lib.setIncludeOriginalGames(true);
+        lib.reload();
+
+        const GameEntry normal = lib.importRom(createDummyRom(tmp, QStringLiteral("Normal.sfc"), '\x11'), false);
+        const GameEntry pending = lib.importRom(createDummyRom(tmp, QStringLiteral("Pending.sfc"), '\x22'), false);
+        const GameEntry tombstoned = lib.importRom(createDummyRom(tmp, QStringLiteral("Gone.sfc"), '\x33'), false);
+
+        // Mark pending as seen on console so deleting it creates Pending deletion, and delete tombstoned offline.
+        QVERIFY(lib.recordSeenCodes({normal.code, pending.code}));
+        lib.deleteGames({pending.code, tombstoned.code}, {});
+        QVERIFY(lib.isPendingDelete(pending.code));
+        QVERIFY(lib.isTombstoned(tombstoned.code));
+
+        int totalOriginalsInLib = 0;
+        for (const auto& g : lib.games()) {
+            if (g.isOriginal) ++totalOriginalsInLib;
+        }
+        QCOMPARE(totalOriginalsInLib, 21);
+
+        GamesPage page(&lib);
+        page.show();
+        QVERIFY(!page.isConsoleOnline());
+
+        auto* tree = page.findChild<QTreeWidget*>();
+        QVERIFY(tree != nullptr);
+        QVERIFY(tree->isVisible());
+
+        // Offline: only custom games are shown (21 originals hidden in view only, never deleted from library)
+        const auto offlineStatuses = visibleGameStatuses(tree);
+        QCOMPARE(offlineStatuses.size(), 2);
+        QVERIFY(offlineStatuses.contains(normal.code));
+        QVERIFY(offlineStatuses.contains(pending.code));
+        for (auto it = offlineStatuses.constBegin(); it != offlineStatuses.constEnd(); ++it) {
+            QVERIFY(!it.key().startsWith(QStringLiteral("CLV-P-")));
+        }
+        // Status column is blank offline except Pending deletion
+        QCOMPARE(offlineStatuses.value(normal.code), QString());
+        QCOMPARE(offlineStatuses.value(pending.code), QStringLiteral("Pending deletion"));
+
+        // Underlying library data for original games was never modified or deleted
+        int originalsAfterOffline = 0;
+        for (const auto& g : lib.games()) {
+            if (g.isOriginal) ++originalsAfterOffline;
+        }
+        QCOMPARE(originalsAfterOffline, 21);
+
+        // Count label counts visible games (2 custom), not hidden originals
+        bool foundCountLabel = false;
+        for (auto* lbl : page.findChildren<QLabel*>()) {
+            if (lbl->text().contains(QStringLiteral(" / ")) && lbl->text().contains(QStringLiteral("selected"))) {
+                QVERIFY2(lbl->text().startsWith(QStringLiteral("1 / 2 selected")), qPrintable(lbl->text()));
+                foundCountLabel = true;
+                break;
+            }
+        }
+        QVERIFY(foundCountLabel);
+
+        // Connect SNES -> originals appear & remote status updates; disconnect -> observed remote state cleared,
+        // while seen codes, tombstones, and pending deletions are preserved intact.
+        RemoteGameFiles remFiles;
+        SyncFileInfo staleFile;
+        staleFile.relativePath = QStringLiteral("./000/%1/mismatch.bin").arg(normal.code);
+        staleFile.fileSize = 1;
+        remFiles[normal.code].insert(QStringLiteral("mismatch.bin"), staleFile);
+
+        page.setRemoteSyncedCodes({normal.code, pending.code}, true);
+        page.setRemoteGameFiles(remFiles);
+        QVERIFY(page.isConsoleOnline());
+        QVERIFY(page.isRemoteModified(normal.code));
+
+        const auto onlineSnes = visibleGameStatuses(tree);
+        QCOMPARE(onlineSnes.size(), 23); // 21 SNES originals + 2 custom
+        QCOMPARE(onlineSnes.value(normal.code), QStringLiteral("Modified"));
+        QCOMPARE(onlineSnes.value(pending.code), QStringLiteral("Pending deletion"));
+
+        // Disconnect via setRemoteSyncedCodes(..., false) with non-empty codes: must still clear all observed remote state
+        page.setRemoteSyncedCodes({normal.code}, false);
+        QVERIFY(!page.isConsoleOnline());
+        QVERIFY(page.remoteSyncedCodes().isEmpty());
+        QVERIFY(!page.isRemoteModified(normal.code));
+
+        const auto afterDisconnect = visibleGameStatuses(tree);
+        QCOMPARE(afterDisconnect.size(), 2);
+        QCOMPARE(afterDisconnect.value(normal.code), QString());
+        QCOMPARE(afterDisconnect.value(pending.code), QStringLiteral("Pending deletion"));
+
+        // Seen codes, tombstones, and pending deletions MUST survive disconnect
+        QVERIFY(lib.isSeenCode(normal.code));
+        QVERIFY(lib.isSeenCode(pending.code));
+        QVERIFY(lib.isPendingDelete(pending.code));
+        QVERIFY(lib.isTombstoned(tombstoned.code));
+
+        // Switch to NES console model: no leaked SNES originals or old remote statuses
+        page.setConsoleType(ConsoleType::NES);
+        page.setConsoleOnline(true);
+        const auto onlineNes = visibleGameStatuses(tree);
+        QVERIFY(onlineNes.size() > 2);
+        for (auto it = onlineNes.constBegin(); it != onlineNes.constEnd(); ++it) {
+            QVERIFY(!it.key().startsWith(QStringLiteral("CLV-P-S")));
+        }
+        QCOMPARE(onlineNes.value(normal.code), QStringLiteral("Will be added"));
+        QCOMPARE(onlineNes.value(pending.code), QStringLiteral("Pending deletion"));
+    }
+
+    void testDragAndDropAcceptsLocalFilesWhenIdleAndRejectsWhenBusy() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        GameLibrary lib(LibraryRole::PcLibrary, tmp.filePath(QStringLiteral("lib")));
+        lib.setIncludeOriginalGames(false);
+        lib.reload();
+
+        GamesPage page(&lib);
+        QVERIFY(page.acceptDrops());
+
+        QSignalSpy spy(&page, &GamesPage::filesDropped);
+        const QString fileA = createDummyRom(tmp, QStringLiteral("DropA.sfc"), '\x41');
+        const QString fileB = createDummyRom(tmp, QStringLiteral("DropB.sfc"), '\x42');
+
+        auto makeDragEnter = [](const QMimeData* mime) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+            return QDragEnterEvent(QPointF(10, 10), Qt::CopyAction, mime, Qt::LeftButton, Qt::NoModifier);
+#else
+            return QDragEnterEvent(QPoint(10, 10), Qt::CopyAction, mime, Qt::LeftButton, Qt::NoModifier);
+#endif
+        };
+
+        // 1. Idle + local files (+ non-local URL filtered out) -> accepted and emits local paths only
+        {
+            QMimeData mime;
+            mime.setUrls({QUrl::fromLocalFile(fileA),
+                          QUrl(QStringLiteral("https://example.com/ignored.sfc")),
+                          QUrl::fromLocalFile(fileB),
+                          QUrl::fromLocalFile(fileA)});
+
+            QDragEnterEvent enter = makeDragEnter(&mime);
+            QApplication::sendEvent(&page, &enter);
+            QVERIFY(enter.isAccepted());
+
+            QDropEvent drop(QPointF(10, 10), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(&page, &drop);
+            QVERIFY(drop.isAccepted());
+            QCOMPARE(spy.count(), 1);
+            QCOMPARE(spy.takeFirst().at(0).toStringList(), QStringList({fileA, fileB}));
+        }
+
+        // 2. Non-local URLs only -> rejected
+        {
+            QMimeData mime;
+            mime.setUrls({QUrl(QStringLiteral("https://example.com/remote.sfc"))});
+
+            QDragEnterEvent enter = makeDragEnter(&mime);
+            QApplication::sendEvent(&page, &enter);
+            QVERIFY(!enter.isAccepted());
+
+            QDropEvent drop(QPointF(10, 10), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(&page, &drop);
+            QVERIFY(!drop.isAccepted());
+            QCOMPARE(spy.count(), 0);
+        }
+
+        // 3. Busy -> drag enter and drop both rejected, no signal emitted
+        page.setBusy(true);
+        {
+            QMimeData mime;
+            mime.setUrls({QUrl::fromLocalFile(fileA)});
+
+            QDragEnterEvent enter = makeDragEnter(&mime);
+            QApplication::sendEvent(&page, &enter);
+            QVERIFY(!enter.isAccepted());
+
+            QDropEvent drop(QPointF(10, 10), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(&page, &drop);
+            QVERIFY(!drop.isAccepted());
+            QCOMPARE(spy.count(), 0);
+        }
+    }
+};
+
+QTEST_MAIN(TestOfflineWorkspace)
+#include "test_offline_workspace.moc"
