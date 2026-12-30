@@ -91,8 +91,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 # Native Linux Qt6 GUI application
-add_executable(cloverkit
-    src/main.cpp
+add_library(cloverkit_ui STATIC
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
     src/ui/AboutDialog.h
@@ -125,16 +124,21 @@ add_executable(cloverkit
     src/ui/LinuxSetupDialog.cpp
     src/ui/WaitingConsoleDialog.h
     src/ui/WaitingConsoleDialog.cpp
-    src/resources.qrc
 )
 
-target_link_libraries(cloverkit PRIVATE
+target_link_libraries(cloverkit_ui PUBLIC
     hakchi_core
     Qt6::Widgets
     Qt6::Gui
     Qt6::DBus
 )
 
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(cloverkit_ui PRIVATE -Wall -Wextra)
+endif()
+
+add_executable(cloverkit src/main.cpp src/resources.qrc)
+target_link_libraries(cloverkit PRIVATE cloverkit_ui)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(cloverkit PRIVATE -Wall -Wextra)
 endif()
@@ -160,27 +164,13 @@ add_executable(test_games_sync
 target_link_libraries(test_games_sync PRIVATE hakchi_core Qt6::Test)
 add_test(NAME test_games_sync COMMAND test_games_sync)
 
-add_executable(test_target_console
-    tests/test_target_console.cpp
-    src/ui/SettingsDialog.h
-    src/ui/SettingsDialog.cpp
-)
-target_link_libraries(test_target_console PRIVATE hakchi_core Qt6::Test Qt6::Widgets)
+add_executable(test_target_console tests/test_target_console.cpp)
+target_link_libraries(test_target_console PRIVATE cloverkit_ui Qt6::Test)
 add_test(NAME test_target_console COMMAND test_target_console)
 set_tests_properties(test_target_console PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
-add_executable(test_offline_workspace
-    tests/test_offline_workspace.cpp
-    src/ui/GamesPage.h
-    src/ui/GamesPage.cpp
-    src/ui/CoverSearchDialog.h
-    src/ui/CoverSearchDialog.cpp
-    src/ui/GameGenieDialog.h
-    src/ui/GameGenieDialog.cpp
-    src/ui/SfromEditorDialog.h
-    src/ui/SfromEditorDialog.cpp
-)
-target_link_libraries(test_offline_workspace PRIVATE hakchi_core Qt6::Test Qt6::Widgets)
+add_executable(test_offline_workspace tests/test_offline_workspace.cpp src/resources.qrc)
+target_link_libraries(test_offline_workspace PRIVATE cloverkit_ui Qt6::Test)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(test_offline_workspace PRIVATE -Wall -Wextra)
 endif()

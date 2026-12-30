@@ -1,6 +1,12 @@
 #include "games/GameLibrary.h"
 #include "tasks/SyncTasks.h"
 #include "ui/GamesPage.h"
+#include "ui/MainWindow.h"
+#include "core/TargetConsole.h"
+
+#include <QFileDialog>
+#include <QSemaphore>
+#include <QStandardPaths>
 #include <sys/stat.h>
 
 #include <QApplication>
@@ -45,7 +51,83 @@ private:
         return out;
     }
 
+    QTemporaryDir profile;
+
 private slots:
+    void initTestCase() {
+        QVERIFY(profile.isValid());
+        QCoreApplication::setApplicationName("OfflineWorkspaceTests");
+        qputenv("XDG_DATA_HOME", profile.path().toUtf8());
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, profile.path());
+        QVERIFY(QSettings().fileName().startsWith(profile.path() + '/'));
+        QVERIFY(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
+                    .startsWith(profile.path() + '/'));
+        QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+    }
+
+    void importSurvivesTaskStartingInsidePicker() {
+        saveTargetConsole(ConsoleType::SNES_USA);
+        QSettings().setValue("import/compressRoms", false);
+        const QString path = createDummyRom(profile, "Picker.sfc", 'X');
+        QSemaphore finishLoad;
+        MainWindow window;
+        window.show();
+        auto* runner = window.findChild<TaskRunner*>();
+        auto* library = window.findChild<GameLibrary*>();
+        QVERIFY(runner && library);
+        QSignalSpy started(runner, &TaskRunner::started);
+        QSignalSpy finished(runner, &TaskRunner::finished);
+        // This slot runs after MainWindow's finished handler. The next task
+        // must wait until the completion callbacks have returned.
+        int startsAtLoadCompletion = -1;
+        connect(runner, &TaskRunner::finished, &window, [&] {
+            startsAtLoadCompletion = started.size();
+        }, Qt::SingleShotConnection);
+        bool selected = false;
+        QTimer::singleShot(0, &window, [&] {
+            auto* picker = qobject_cast<QFileDialog*>(QApplication::activeModalWidget());
+            if (!picker) {
+                if (auto* modal = QApplication::activeModalWidget()) modal->close();
+                return;
+            }
+            auto* input = picker->findChild<QLineEdit*>("fileNameEdit");
+            if (!input) {
+                picker->reject();
+                return;
+            }
+            picker->setDirectory(profile.path());
+            input->setFocus();
+            input->setText(QFileInfo(path).fileName());
+            selected = picker->selectedFiles() == QStringList{path};
+            if (!selected) qWarning() << "Picker selection" << picker->selectedFiles() << "expected" << path;
+            // Hold a background load across the return from the modal file picker.
+            runner->start("Loading games from console...", [&](TaskContext&) {
+                return finishLoad.tryAcquire(1, 5000);
+            });
+            QMetaObject::invokeMethod(picker, "accept", Qt::DirectConnection);
+        });
+        const bool opened = QMetaObject::invokeMethod(&window, "onAddGamesClicked", Qt::DirectConnection);
+        finishLoad.release();
+        runner->wait(); // Queue both completion callbacks before processing GUI events.
+        QVERIFY(opened && selected);
+        QTRY_COMPARE(finished.size(), 2);
+        QCOMPARE(startsAtLoadCompletion, 1);
+        QCOMPARE(started.size(), 2);
+        QCOMPARE(started.at(1).first().toString(), QStringLiteral("Importing games..."));
+        QVERIFY(finished.at(1).first().toBool());
+        // The worker can finish before the GUI processes the queued library reload.
+        const auto customCount = [library] {
+            int count = 0;
+            for (const auto& game : library->games()) {
+                if (!game.isOriginal) ++count;
+            }
+            return count;
+        };
+        QTRY_COMPARE(customCount(), 1);
+        QVERIFY(QFileInfo(path).isFile());
+    }
+
     void testOfflineWorkspaceHidesOriginalsAndPreservesPendingStatus() {
         QTemporaryDir tmp;
         QVERIFY(tmp.isValid());

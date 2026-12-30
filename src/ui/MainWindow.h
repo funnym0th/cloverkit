@@ -32,6 +32,7 @@ class MainWindow : public QMainWindow {
 public:
     explicit MainWindow(QWidget* parent = nullptr);
     ~MainWindow() override;
+    void startMonitoring() { manager_->startMonitoring(); }
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -239,6 +240,7 @@ private:
     core::ConnectionState lastConsoleState_ = core::ConnectionState::Disconnected;
     core::ConsoleType lastDetectedConsole_ = core::ConsoleType::Unknown;
     bool needsInitialSyncRefresh_ = false;
+    QStringList pendingRomFiles_;
     bool damagedStatePrompted_ = false;
     bool busyStatePrompted_ = false;
 

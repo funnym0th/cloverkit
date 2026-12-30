@@ -14,6 +14,7 @@ int main(int argc, char* argv[]) {
                                        QIcon(QStringLiteral(":/icons/cloverkit.svg"))));
 
     hakchi::ui::MainWindow window;
+    window.startMonitoring();
     window.show();
     return app.exec();
 }

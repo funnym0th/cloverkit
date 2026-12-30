@@ -126,7 +126,6 @@ MainWindow::MainWindow(QWidget* parent)
     connect(taskRunner_, &core::TaskRunner::finished, this, &MainWindow::onTaskFinished);
 
     onConsoleInfoUpdated(manager_->info());
-    manager_->startMonitoring();
 
     if (library_->isDeletionStateBusy() || library_->isDeletionStateDamaged()) {
         QTimer::singleShot(0, this, [this]() { promptDamagedDeletionState(false); });
@@ -1034,6 +1033,7 @@ void MainWindow::onTaskFinished(bool success, const QString& summary) {
 
     if (closingAfterCancel_) {
         closingAfterCancel_ = false;
+        pendingRomFiles_.clear();
         needsInitialSyncRefresh_ = false;
         pendingKernelPrompt_.reset();
         pendingManualKernelCheck_.reset();
@@ -1111,12 +1111,26 @@ void MainWindow::onTaskFinished(bool success, const QString& summary) {
         return;
     }
 
-    if (needsInitialSyncRefresh_ && !taskRunner_->isRunning()
-        && manager_->info().state == core::ConnectionState::Online
-        && core::isTargetConsole(manager_->info().detectedConsole)) {
-        needsInitialSyncRefresh_ = false;
-        QTimer::singleShot(0, this, &MainWindow::startInitialConsoleLoad);
-    }
+    if (pendingRomFiles_.isEmpty() && !needsInitialSyncRefresh_) return;
+
+    // Import validation can open a modal dialog. Leave the completion handler
+    // first and keep the queue intact if another task starts in the meantime.
+    QTimer::singleShot(0, this, [this]() {
+        if (closingAfterCancel_ || taskRunner_->isRunning()) return;
+        if (!pendingRomFiles_.isEmpty()) {
+            QStringList files;
+            files.swap(pendingRomFiles_);
+            importRomFiles(files);
+        }
+
+        // An import takes priority. Its completion will resume the refresh.
+        if (!needsInitialSyncRefresh_ || taskRunner_->isRunning()) return;
+        const auto info = manager_->info();
+        if (info.state == core::ConnectionState::Online && core::isTargetConsole(info.detectedConsole)) {
+            needsInitialSyncRefresh_ = false;
+            startInitialConsoleLoad();
+        }
+    });
 }
 
 void MainWindow::updateStatusDot() {
@@ -1869,9 +1883,7 @@ void MainWindow::onAddGamesClicked() {
 }
 
 void MainWindow::importRomFiles(const QStringList& files, bool prevalidated) {
-    if (files.isEmpty() || taskRunner_->isRunning()) {
-        return;
-    }
+    if (files.isEmpty()) return;
     if (!prevalidated) {
         if (library_->isDeletionStateBusy() && !promptBusyDeletionState()) {
             return;
@@ -1883,6 +1895,13 @@ void MainWindow::importRomFiles(const QStringList& files, bool prevalidated) {
         if (!ensureTargetConsoleSelected(QStringLiteral("importing games"))) {
             return;
         }
+    }
+
+    // A connection can start a background load inside a modal picker or prompt.
+    if (taskRunner_->isRunning()) {
+        pendingRomFiles_.append(files);
+        onLogMessage(QStringLiteral("Queued %1 file(s) for import after the current operation.").arg(files.size()));
+        return;
     }
 
     library_->saveSelectionState();
