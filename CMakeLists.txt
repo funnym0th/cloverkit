@@ -160,6 +160,15 @@ add_executable(test_games_sync
 target_link_libraries(test_games_sync PRIVATE hakchi_core Qt6::Test)
 add_test(NAME test_games_sync COMMAND test_games_sync)
 
+add_executable(test_target_console
+    tests/test_target_console.cpp
+    src/ui/SettingsDialog.h
+    src/ui/SettingsDialog.cpp
+)
+target_link_libraries(test_target_console PRIVATE hakchi_core Qt6::Test Qt6::Widgets)
+add_test(NAME test_target_console COMMAND test_target_console)
+set_tests_properties(test_target_console PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
 # Linux Desktop Integration (cmake --install build --prefix /usr/local)
 include(GNUInstallDirs)
 install(TARGETS cloverkit RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
