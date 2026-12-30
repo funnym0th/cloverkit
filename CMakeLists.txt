@@ -47,6 +47,8 @@ add_library(hakchi_core STATIC
     src/games/SfromHeader.cpp
     src/games/TarBuilder.h
     src/games/TarBuilder.cpp
+    src/games/RomArchive.h
+    src/games/RomArchive.cpp
     src/games/GameLibrary.h
     src/games/GameLibrary.cpp
     src/tasks/BackupTasks.h
@@ -163,6 +165,11 @@ add_executable(test_games_sync
 )
 target_link_libraries(test_games_sync PRIVATE hakchi_core Qt6::Test)
 add_test(NAME test_games_sync COMMAND test_games_sync)
+
+add_executable(test_rom_archives tests/test_rom_archives.cpp)
+target_link_libraries(test_rom_archives PRIVATE hakchi_core Qt6::Test)
+add_test(NAME test_rom_archives COMMAND test_rom_archives)
+set_tests_properties(test_rom_archives PROPERTIES TIMEOUT 30)
 
 add_executable(test_target_console tests/test_target_console.cpp)
 target_link_libraries(test_target_console PRIVATE cloverkit_ui Qt6::Test)

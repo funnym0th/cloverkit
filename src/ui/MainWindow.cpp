@@ -1939,12 +1939,14 @@ void MainWindow::importRomFiles(const QStringList& files, bool prevalidated) {
                              if (!QFileInfo(f).isFile()) {
                                  throw std::runtime_error("Expected a regular file.");
                              }
-                             const auto entries = workerLib.importRomOrArchive(f, true, compressRoms);
+                             const auto entries = workerLib.importRomOrArchive(
+                                 f, true, compressRoms, [&ctx] { return ctx.isCancelled(); });
                              for (const auto& entry : entries) {
                                  ctx.log(QStringLiteral("Added %1 (%2)").arg(entry.desktop.name, entry.code));
                                  ++imported;
                              }
                          } catch (const std::exception& ex) {
+                             if (ctx.isCancelled()) break;
                              const QString msg = QStringLiteral("%1: %2")
                                                      .arg(QFileInfo(f).fileName(), QString::fromUtf8(ex.what()));
                              errors.append(msg);
@@ -2007,8 +2009,10 @@ void MainWindow::onCompressGamesRequested(const QStringList& codes, bool compres
                                            .arg(code));
                          ctx.setProgress(i, total);
                          QString err;
-                         const bool ok = compress ? workerLib.compressGame(code, &err)
-                                                  : workerLib.decompressGame(code, &err);
+                         const auto cancel = [&ctx] { return ctx.isCancelled(); };
+                         const bool ok = compress ? workerLib.compressGame(code, &err, cancel)
+                                                  : workerLib.decompressGame(code, &err, cancel);
+                         if (!ok && ctx.isCancelled()) break;
                          if (ok) {
                              ++okCount;
                          } else {

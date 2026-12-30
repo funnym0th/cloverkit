@@ -341,8 +341,7 @@ struct CachedCompatEntry {
 QMutex gCompatCacheMutex;
 QHash<QString, CachedCompatEntry> gCompatCache;
 
-QString find7zBinary();
-
+QString replaceRomFilenameInExec(const QString& exec, const QString& oldName, const QString& newName);
 } // namespace
 
 GameLibrary::GameLibrary(LibraryRole role, QString libraryDir, QObject* parent)
@@ -688,7 +687,7 @@ QString GameLibrary::compatibilityWarning(const GameEntry& entry, const QString&
     QByteArray romData;
     bool extractedOk = false;
     if (romInfo.suffix().compare(QStringLiteral("7z"), Qt::CaseInsensitive) == 0) {
-        const QString sevenZip = find7zBinary();
+        const QString sevenZip = archive::sevenZipBinary();
         if (!sevenZip.isEmpty()) {
             QString targetEntry;
             const QString innerName = romInfo.completeBaseName();
@@ -898,61 +897,102 @@ QStringList GameLibrary::findPatchesForCrc32(uint32_t crc32, const QStringList& 
     return {};
 }
 
-QVector<GameEntry> GameLibrary::importRomOrArchive(const QString& filePath,
-                                                   bool convertSnesToSfrom,
-                                                   bool autoCompress) {
-    const QString ext = QFileInfo(filePath).suffix().toLower();
-    if (ext != QStringLiteral("zip") && ext != QStringLiteral("7z")) {
-        return {importRom(filePath, convertSnesToSfrom, autoCompress)};
+namespace {
+// Stage on the library filesystem so publishing a new game is one rename.
+// Replacements touch only the ROM, desktop entry and patch marker.
+class GameUpdate {
+public:
+    explicit GameUpdate(const QString& directory)
+        : target_(directory),
+          temp_(QFileInfo(directory).absolutePath() + "/.cloverkit-XXXXXX"),
+          staged_(temp_.filePath("new")) {
+        if (!temp_.isValid() || !QDir().mkdir(staged_.path()) || QFileInfo(directory).isSymLink())
+            throw std::runtime_error("Cannot stage game files.");
     }
 
-    QTemporaryDir tmpDir;
-    if (!tmpDir.isValid()) {
-        throw std::runtime_error("Failed to create temporary extraction directory");
+    QString path(const QString& name) const { return staged_.filePath(name); }
+
+    void stageDesktop(const QString& name, const DesktopFile& desktop, bool snes) const {
+        QSaveFile file(path(name));
+        const QByteArray bytes = desktop.serialize(snes, false).toUtf8();
+        if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
+            throw std::runtime_error("Cannot stage game metadata.");
     }
 
-    // Use 7z (handles both .zip and .7z) with unzip fallback for .zip
-    QProcess proc;
-    bool ok = false;
-    const QString sevenZip = find7zBinary();
-    if (!sevenZip.isEmpty()) {
-        proc.start(sevenZip,
-                   {QStringLiteral("x"), QStringLiteral("-y"),
-                    QStringLiteral("-o") + tmpDir.path(), filePath});
-        ok = proc.waitForFinished(30000) && proc.exitCode() == 0;
-    }
-    if (!ok && ext == QStringLiteral("zip")) {
-        proc.start(QStringLiteral("unzip"), {QStringLiteral("-o"), QStringLiteral("-q"),
-                                             filePath, QStringLiteral("-d"), tmpDir.path()});
-        ok = proc.waitForFinished(30000) && proc.exitCode() == 0;
-    }
-    if (!ok) {
-        throw std::runtime_error("Failed to extract archive: " + filePath.toStdString());
-    }
-
-    QVector<GameEntry> imported;
-    QDirIterator it(tmpDir.path(), QDir::Files, QDirIterator::Subdirectories);
-    while (it.hasNext()) {
-        QString candidate = it.next();
-        if (CoreRegistry::isSupportedExtension(QFileInfo(candidate).suffix().toLower())) {
-            imported.push_back(importRom(candidate, convertSnesToSfrom, autoCompress));
+    void publish(const QStringList& obsolete, const archive::CancelCheck& cancel) {
+        archive::checkCancelled(cancel);
+        if (!target_.exists()) {
+            if (!QDir().rename(staged_.path(), target_.path()))
+                throw std::runtime_error("Cannot install new game directory.");
+            return;
+        }
+        const auto files = staged_.entryList(QDir::Files | QDir::Hidden | QDir::NoSymLinks);
+        QStringList affected = obsolete + files;
+        affected.removeDuplicates();
+        QStringList saved, installed;
+        auto rollback = [&]() {
+            bool ok = true;
+            for (const auto& name : installed) ok &= target_.remove(name);
+            for (const auto& name : saved)
+                ok &= QDir().rename(temp_.filePath(name), target_.filePath(name));
+            if (!ok) {
+                temp_.setAutoRemove(false);
+                throw std::runtime_error(("Cannot restore game. Backups retained in " + temp_.path()).toStdString());
+            }
+            throw std::runtime_error("Cannot replace game files.");
+        };
+        for (const auto& name : affected) {
+            const QFileInfo old(target_.filePath(name));
+            if (old.isSymLink() || (old.exists() && !old.isFile())) rollback();
+            if (!old.exists()) continue;
+            if (!QDir().rename(old.absoluteFilePath(), temp_.filePath(name))) rollback();
+            saved.append(name);
+        }
+        for (const auto& name : files) {
+            if (!QDir().rename(path(name), target_.filePath(name))) rollback();
+            installed.append(name);
         }
     }
-    if (imported.isEmpty()) {
-        throw std::runtime_error("No supported ROM found inside archive");
+
+private:
+    QDir target_;
+    QTemporaryDir temp_;
+    QDir staged_;
+};
+} // namespace
+
+QVector<GameEntry> GameLibrary::importRomOrArchive(const QString& filePath,
+                                                   bool convertSnesToSfrom,
+                                                   bool autoCompress,
+                                                   const archive::CancelCheck& cancel) {
+    const QString ext = QFileInfo(filePath).suffix().toLower();
+    if (ext != QStringLiteral("zip") && ext != QStringLiteral("7z"))
+        return {importRom(filePath, convertSnesToSfrom, autoCompress, cancel)};
+    if (!QFileInfo(filePath).isFile()) throw std::runtime_error("Expected a regular archive file.");
+    QTemporaryDir tmpDir;
+    if (!tmpDir.isValid()) throw std::runtime_error("Cannot create temporary extraction directory.");
+    QVector<GameEntry> imported;
+    for (const auto& candidate : archive::extract(filePath, tmpDir.path(), cancel)) {
+        archive::checkCancelled(cancel);
+        imported.push_back(importRom(candidate, convertSnesToSfrom, autoCompress, cancel));
     }
     return imported;
 }
 
 GameEntry GameLibrary::importRom(const QString& romFilePath,
                                  bool convertSnesToSfrom,
-                                 bool autoCompress) {
+                                 bool autoCompress,
+                                 const archive::CancelCheck& cancel) {
+    archive::checkCancelled(cancel);
+    if (!QFileInfo(romFilePath).isFile()) throw std::runtime_error("Expected a regular ROM file.");
     QFile inFile(romFilePath);
     if (!inFile.open(QIODevice::ReadOnly)) {
         throw std::runtime_error("Cannot open ROM file: " + romFilePath.toStdString());
     }
 
     QByteArray romData = inFile.readAll();
+    if (inFile.error() != QFileDevice::NoError || romData.size() != inFile.size())
+        throw std::runtime_error("Failed to read complete ROM.");
     inFile.close();
     if (romData.isEmpty()) {
         throw std::runtime_error("ROM file is empty");
@@ -1059,7 +1099,8 @@ GameEntry GameLibrary::importRom(const QString& romFilePath,
     QString gameDir = root.filePath(code);
     const bool existedBefore = QDir(gameDir).exists();
     const QString desktopPath = QDir(gameDir).filePath(code + QStringLiteral(".desktop"));
-    const QString outFilePath = QDir(gameDir).filePath(outFileName);
+    GameUpdate update(gameDir);
+    const QString outFilePath = update.path(outFileName);
 
     bool hasExistingDesktop = false;
     DesktopFile existingDf;
@@ -1072,19 +1113,15 @@ GameEntry GameLibrary::importRom(const QString& romFilePath,
             } catch (...) {
             }
         }
-        // Collect previous ROM files to remove only after the new ROM is written safely
-        QDir existingDir(gameDir);
-        for (const QFileInfo& oldFi : existingDir.entryInfoList(QDir::Files)) {
-            const QString oldExt = oldFi.suffix().toLower();
-            if (oldExt != QStringLiteral("desktop") && oldExt != QStringLiteral("png")
-                && oldExt != QStringLiteral("jpg") && oldExt != QStringLiteral("jpeg")
-                && oldExt != QStringLiteral("txt")
-                && oldFi.absoluteFilePath() != outFilePath) {
-                oldRomFiles.append(oldFi.absoluteFilePath());
+        for (const QFileInfo& old : QDir(gameDir).entryInfoList(QDir::Files | QDir::NoSymLinks)) {
+            const QString suffix = old.suffix().toLower();
+            // Retire only the previous launch target, never unrelated ROMs or archives.
+            if (hasExistingDesktop && (CoreRegistry::isSupportedExtension(suffix) || suffix == "7z")
+                && old.canonicalFilePath() != fi.canonicalFilePath()
+                && replaceRomFilenameInExec(existingDf.exec, old.fileName(), {}) != existingDf.exec) {
+                oldRomFiles.append(old.fileName());
             }
         }
-    } else {
-        QDir().mkpath(gameDir);
     }
 
     QSaveFile outRom(outFilePath);
@@ -1094,19 +1131,13 @@ GameEntry GameLibrary::importRom(const QString& romFilePath,
         throw std::runtime_error("Cannot write ROM to library directory");
     }
 
-    for (const QString& oldPath : oldRomFiles) {
-        QFile::remove(oldPath);
-    }
-
-    const QString patchedMarkerPath = QDir(gameDir).filePath(QStringLiteral(".patched"));
     if (!appliedPatches.isEmpty()) {
-        QSaveFile mf(patchedMarkerPath);
-        if (mf.open(QIODevice::WriteOnly)) {
-            mf.write((appliedPatches.join(QLatin1Char('\n')) + QLatin1Char('\n')).toUtf8());
-            mf.commit();
-        }
-    } else if (QFile::exists(patchedMarkerPath)) {
-        QFile::remove(patchedMarkerPath);
+        QSaveFile marker(update.path(".patched"));
+        const auto text = (appliedPatches.join('\n') + '\n').toUtf8();
+        if (!marker.open(QIODevice::WriteOnly) || marker.write(text) != text.size() || !marker.commit())
+            throw std::runtime_error("Cannot save patch information.");
+    } else {
+        oldRomFiles.append(".patched");
     }
 
     DesktopFile df;
@@ -1153,9 +1184,14 @@ GameEntry GameLibrary::importRom(const QString& romFilePath,
         }
     }
 
-    if (!df.saveToFile(desktopPath, isSnesRom, false)) {
-        throw std::runtime_error("Failed to save .desktop file");
+    if (autoCompress && !archive::sevenZipBinary().isEmpty()) {
+        archive::compress(outFilePath, outFilePath + ".7z", cancel);
+        if (!QFile::remove(outFilePath)) throw std::runtime_error("Cannot finalize compressed ROM.");
+        df.exec = replaceRomFilenameInExec(execLine, outFileName, outFileName + ".7z");
+        if (df.exec == execLine) throw std::runtime_error("Cannot update compressed ROM launch command.");
     }
+    update.stageDesktop(code + ".desktop", df, isSnesRom);
+    update.publish(oldRomFiles, cancel);
 
     // Reload WITHOUT clearing tombstones first so a selection write failure cannot lose tombstones.
     reloadWithoutTombstoneReconcile();
@@ -1200,9 +1236,6 @@ GameEntry GameLibrary::importRom(const QString& romFilePath,
         } else {
             setSelected(code, true, false);
         }
-    }
-    if (autoCompress) {
-        compressGame(code);
     }
     if (const auto* added = findByCode(code)) {
         compatibilityWarning(*added);
@@ -1465,23 +1498,13 @@ GameEntry GameLibrary::createCustomApp(const QString& name, const QString& execC
 }
 
 namespace {
-QString findMainRomFile(const QString& dirPath) {
-    QDir dir(dirPath);
-    for (const QFileInfo& fi : dir.entryInfoList(QDir::Files)) {
-        const QString ext = fi.suffix().toLower();
-        if (ext != QStringLiteral("desktop") && ext != QStringLiteral("png")
-            && ext != QStringLiteral("jpg") && ext != QStringLiteral("jpeg")
-            && ext != QStringLiteral("txt")) {
-            return fi.absoluteFilePath();
-        }
-    }
-    return {};
-}
-
-QString find7zBinary() {
-    for (const QString& cand : {QStringLiteral("7z"), QStringLiteral("7za"), QStringLiteral("7zz")}) {
-        if (!QStandardPaths::findExecutable(cand).isEmpty()) {
-            return cand;
+QString findMainRomFile(const GameEntry& entry) {
+    const QDir dir(entry.directory);
+    for (const auto& file : dir.entryInfoList(QDir::Files | QDir::NoSymLinks)) {
+        const QString ext = file.suffix().toLower();
+        if ((ext == "7z" || CoreRegistry::isSupportedExtension(ext))
+            && replaceRomFilenameInExec(entry.desktop.exec, file.fileName(), {}) != entry.desktop.exec) {
+            return file.absoluteFilePath();
         }
     }
     return {};
@@ -1531,97 +1554,57 @@ QString replaceRomFilenameInExec(const QString& exec, const QString& oldName, co
 bool GameLibrary::isGameCompressed(const QString& code) const {
     const auto* entry = findByCode(code);
     if (!entry || entry->isOriginal || entry->directory.isEmpty()) return false;
-    const QString romPath = findMainRomFile(entry->directory);
+    const QString romPath = findMainRomFile(*entry);
     return romPath.endsWith(QStringLiteral(".7z"), Qt::CaseInsensitive);
 }
 
-bool GameLibrary::compressGame(const QString& code, QString* errorOut) {
-    auto* entry = findByCode(code);
-    if (!entry || entry->isOriginal || entry->directory.isEmpty()) return false;
-
-    const QString romPath = findMainRomFile(entry->directory);
-    if (romPath.isEmpty()) {
-        if (errorOut) *errorOut = QStringLiteral("No ROM file found to compress.");
-        return false;
-    }
-    if (romPath.endsWith(QStringLiteral(".7z"), Qt::CaseInsensitive)) {
-        return true; // Already compressed
-    }
-
-    const QString sevenZip = find7zBinary();
-    if (sevenZip.isEmpty()) {
-        if (errorOut) *errorOut = QStringLiteral("7z binary not found on system.");
-        return false;
-    }
-
-    const QString origName = QFileInfo(romPath).fileName();
-    const QString archivePath = romPath + QStringLiteral(".7z");
-    QFile::remove(archivePath);
-
-    QProcess proc;
-    proc.setWorkingDirectory(entry->directory);
-    proc.start(sevenZip, {QStringLiteral("a"), QStringLiteral("-t7z"), QStringLiteral("-mx=9"),
-                          archivePath, origName});
-    if (!proc.waitForFinished(120000) || proc.exitCode() != 0 || !QFile::exists(archivePath)) {
-        QFile::remove(archivePath);
-        if (errorOut) *errorOut = QStringLiteral("7z compression failed.");
-        return false;
-    }
-
-    DesktopFile updated = entry->desktop;
-    const QString newName = origName + QStringLiteral(".7z");
-    updated.exec = replaceRomFilenameInExec(updated.exec, origName, newName);
-    if (!updated.saveToFile(entry->desktopPath, updated.exec.contains(QStringLiteral("canoe")), false)) {
-        QFile::remove(archivePath);
-        if (errorOut) *errorOut = QStringLiteral("Failed to update .desktop Exec line.");
-        return false;
-    }
-    QFile::remove(romPath);
-    entry->desktop = updated;
-    entry->totalSize = directorySize(entry->directory);
-    emit libraryChanged();
-    return true;
+bool GameLibrary::compressGame(const QString& code, QString* errorOut, const archive::CancelCheck& cancel) {
+    return changeCompression(code, true, errorOut, cancel);
 }
 
-bool GameLibrary::decompressGame(const QString& code, QString* errorOut) {
+bool GameLibrary::decompressGame(const QString& code, QString* errorOut, const archive::CancelCheck& cancel) {
+    return changeCompression(code, false, errorOut, cancel);
+}
+
+bool GameLibrary::changeCompression(const QString& code, bool compress, QString* errorOut,
+                                    const archive::CancelCheck& cancel) {
     auto* entry = findByCode(code);
     if (!entry || entry->isOriginal || entry->directory.isEmpty()) return false;
-
-    const QString archivePath = findMainRomFile(entry->directory);
-    if (!archivePath.endsWith(QStringLiteral(".7z"), Qt::CaseInsensitive)) {
-        return true; // Already uncompressed
-    }
-
-    const QString sevenZip = find7zBinary();
-    if (sevenZip.isEmpty()) {
-        if (errorOut) *errorOut = QStringLiteral("7z binary not found on system.");
+    try {
+        const QString source = findMainRomFile(*entry);
+        if (source.isEmpty() || QFileInfo(source).isSymLink())
+            throw std::runtime_error("No regular ROM file found.");
+        const QString oldName = QFileInfo(source).fileName();
+        if (oldName.endsWith(".7z", Qt::CaseInsensitive) == compress) return true;
+        const QString newName = compress ? oldName + ".7z" : oldName.chopped(3);
+        if (newName.isEmpty() || newName == "." || newName == ".."
+            || QFileInfo::exists(QDir(entry->directory).filePath(newName)))
+            throw std::runtime_error("Invalid or already occupied ROM destination.");
+        DesktopFile updated = entry->desktop;
+        updated.exec = replaceRomFilenameInExec(updated.exec, oldName, newName);
+        if (updated.exec == entry->desktop.exec)
+            throw std::runtime_error("Cannot identify the ROM in the launch command.");
+        GameUpdate update(entry->directory);
+        if (compress) {
+            archive::compress(source, update.path(newName), cancel);
+        } else {
+            QTemporaryDir tmp;
+            if (!tmp.isValid()) throw std::runtime_error("Cannot create extraction directory.");
+            const auto files = archive::extract(source, tmp.path(), cancel, newName);
+            if (!QFile::copy(files.first(), update.path(newName)))
+                throw std::runtime_error("Cannot stage decompressed ROM.");
+        }
+        update.stageDesktop(QFileInfo(entry->desktopPath).fileName(), updated,
+                            code.startsWith(QStringLiteral("CLV-U-")));
+        update.publish({oldName}, cancel);
+        entry->desktop = updated;
+        entry->totalSize = directorySize(entry->directory);
+        emit libraryChanged();
+        return true;
+    } catch (const std::exception& ex) {
+        if (errorOut) *errorOut = QString::fromUtf8(ex.what());
         return false;
     }
-
-    const QString archiveName = QFileInfo(archivePath).fileName();
-    const QString uncompressedName = archiveName.left(archiveName.size() - 3);
-    const QString uncompressedPath = QDir(entry->directory).filePath(uncompressedName);
-
-    QProcess proc;
-    proc.setWorkingDirectory(entry->directory);
-    proc.start(sevenZip, {QStringLiteral("e"), QStringLiteral("-y"), archivePath});
-    if (!proc.waitForFinished(120000) || proc.exitCode() != 0 || !QFile::exists(uncompressedPath)) {
-        if (errorOut) *errorOut = QStringLiteral("7z decompression failed.");
-        return false;
-    }
-
-    DesktopFile updated = entry->desktop;
-    updated.exec = replaceRomFilenameInExec(updated.exec, archiveName, uncompressedName);
-    if (!updated.saveToFile(entry->desktopPath, updated.exec.contains(QStringLiteral("canoe")), false)) {
-        QFile::remove(uncompressedPath);
-        if (errorOut) *errorOut = QStringLiteral("Failed to update .desktop Exec line.");
-        return false;
-    }
-    QFile::remove(archivePath);
-    entry->desktop = updated;
-    entry->totalSize = directorySize(entry->directory);
-    emit libraryChanged();
-    return true;
 }
 
 bool GameLibrary::setSelected(const QString& code, bool selected, bool persist) {

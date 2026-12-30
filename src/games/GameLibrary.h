@@ -3,6 +3,7 @@
 #include "core/ConsoleTypes.h"
 #include "games/DeletionState.h"
 #include "games/DesktopFile.h"
+#include "games/RomArchive.h"
 
 #include <QImage>
 #include <QMap>
@@ -77,10 +78,10 @@ public:
     // Import NES (.nes), SNES (.sfc, .smc, .sfrom), or archive (.zip, .7z) containing ROMs
     QVector<GameEntry> importRomOrArchive(const QString& filePath,
                                           bool convertSnesToSfrom = true,
-                                          bool autoCompress = false);
+                                          bool autoCompress = false, const archive::CancelCheck& cancel = {});
     GameEntry importRom(const QString& romFilePath,
                         bool convertSnesToSfrom = true,
-                        bool autoCompress = false);
+                        bool autoCompress = false, const archive::CancelCheck& cancel = {});
     GameEntry createCustomApp(const QString& name, const QString& execCommand = {});
 
     static QImage prepareCoverImage(const QImage& source,
@@ -90,8 +91,8 @@ public:
                                     bool compressPng);
 
     bool isGameCompressed(const QString& code) const;
-    bool compressGame(const QString& code, QString* errorOut = nullptr);
-    bool decompressGame(const QString& code, QString* errorOut = nullptr);
+    bool compressGame(const QString& code, QString* errorOut = nullptr, const archive::CancelCheck& cancel = {});
+    bool decompressGame(const QString& code, QString* errorOut = nullptr, const archive::CancelCheck& cancel = {});
 
     bool saveGame(const QString& code, const DesktopFile& updated, bool snesExtraFields = true);
     bool setCoverImage(const QString& code, const QString& imagePath);
@@ -165,6 +166,7 @@ signals:
     void logMessage(const QString& message);
 
 private:
+    bool changeCompression(const QString& code, bool compress, QString* errorOut, const archive::CancelCheck& cancel);
     static int64_t directorySize(const QString& dirPath);
     static QString cleanGameTitleFromFilename(const QString& filePath);
     QString resolveDesktopEntriesDir() const;
