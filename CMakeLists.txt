@@ -63,6 +63,10 @@ add_library(hakchi_core STATIC
     src/tasks/ModTasks.cpp
     src/tasks/SaveTasks.h
     src/tasks/SaveTasks.cpp
+    src/tasks/UsbLayout.cpp
+    src/tasks/UsbLayout.h
+    src/tasks/UsbExport.cpp
+    src/tasks/UsbExport.h
     src/tasks/SyncTasks.h
     src/tasks/SyncTasks.cpp
     src/fel/FelProtocol.h
@@ -165,6 +169,10 @@ add_executable(test_games_sync
 )
 target_link_libraries(test_games_sync PRIVATE hakchi_core Qt6::Test)
 add_test(NAME test_games_sync COMMAND test_games_sync)
+
+add_executable(test_usb_export tests/test_usb_export.cpp)
+target_link_libraries(test_usb_export PRIVATE hakchi_core Qt6::Test)
+add_test(NAME test_usb_export COMMAND test_usb_export)
 
 add_executable(test_rom_archives tests/test_rom_archives.cpp)
 target_link_libraries(test_rom_archives PRIVATE hakchi_core Qt6::Test)

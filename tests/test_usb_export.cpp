@@ -1,0 +1,276 @@
+#include "tasks/UsbExport.h"
+#include "tasks/UsbLayout.h"
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QTemporaryDir>
+#include <QtTest/QtTest>
+
+using namespace hakchi::core;
+using namespace hakchi::tasks;
+
+namespace {
+constexpr auto target = ConsoleType::SNES_USA;
+const QString rom = "001/CLV-U-ABCDE/game.sfc";
+const QString meta = ".cloverkit-export.json";
+const QString journal = ".cloverkit-progress.json";
+
+SyncFileInfo entry(const QString& path = rom, const QByteArray& contents = "data") {
+    return {"./" + path, contents.size(), 1700000000, {}, contents};
+}
+
+void put(const QString& path, const QByteArray& data) {
+    QVERIFY(QDir().mkpath(QFileInfo(path).absolutePath()));
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write(data), data.size());
+}
+
+QByteArray get(const QString& path) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    return file.readAll();
+}
+
+template<class F> bool rejected(F run) {
+    try { run(); } catch (const std::runtime_error&) { return true; }
+    return false;
+}
+
+struct Drive {
+    QTemporaryDir dir;
+    TaskRunner runner;
+    TaskContext ctx{&runner};
+    QString path(const QString& rel) const { return QDir(usbExportBase(dir.path(), target)).filePath(rel); }
+    UsbExportPlan preview(const QVector<SyncFileInfo>& files = {entry()}) {
+        return previewUsbExport(dir.path(), target, files, ctx);
+    }
+    void seed() { applyUsbExport(preview(), false, ctx); }
+};
+}
+
+class TestUsbExport : public QObject {
+    Q_OBJECT
+    QTemporaryDir profile;
+private slots:
+    void initTestCase() {
+        QVERIFY(profile.isValid());
+        qputenv("XDG_DATA_HOME", profile.path().toUtf8());
+    }
+
+    void exportFollowsCheckedGamesAndOriginalPages() {
+        Drive d;
+        QTemporaryDir pc;
+        const QString library = pc.filePath("games");
+        hakchi::games::GameLibrary lib(hakchi::games::LibraryRole::PcLibrary, library);
+        lib.setConsoleType(target);
+        put(pc.filePath("one.sfc"), QByteArray(65536, 'A'));
+        put(pc.filePath("two.sfc"), QByteArray(65536, 'B'));
+        const auto first = lib.importRom(pc.filePath("one.sfc"), false).code;
+        const auto other = lib.importRom(pc.filePath("two.sfc"), false).code;
+        QVERIFY(first != other);
+        const auto plan = previewLibraryExport(d.dir.path(), target, library, {first}, {}, d.ctx);
+        QVERIFY(plan.sources.contains("000/CLV-S-00001/CLV-S-00001.desktop"));
+        QVERIFY(plan.sources.contains("001/" + first + "/" + first + ".desktop"));
+        for (const auto& path : plan.sources.keys()) {
+            QVERIFY(!path.contains(other));
+            QVERIFY(!path.contains("/CLV-P-"));
+        }
+        applyUsbExport(plan, false, d.ctx);
+        const auto repeat = previewLibraryExport(d.dir.path(), target, library, {first}, {}, d.ctx);
+        QCOMPARE(repeat.bytesToCopy, 0);
+        QVERIFY(repeat.removals.isEmpty());
+        QVERIFY(rejected([&]{ previewLibraryExport(d.dir.path(), target, library, {"CLV-U-MISSING"}, {}, d.ctx); }));
+    }
+
+    void previewIsReadOnlyAndTargetSpecific() {
+        Drive d;
+        const auto plan = d.preview();
+        QCOMPARE(plan.base, d.dir.filePath("hakchi/games/snes-usa"));
+        QCOMPARE(plan.bytesToCopy, 4);
+        QCOMPARE(plan.additions, QStringList{rom});
+        QVERIFY(!QFileInfo::exists(d.dir.filePath("hakchi")));
+        d.seed();
+        QCOMPARE(resolveUsbGamesBaseDir(d.dir.path()), plan.base);
+        QCOMPARE(usbExportBase(d.dir.path(), ConsoleType::NES), d.dir.filePath("hakchi/games/nes-usa"));
+        QVERIFY(rejected([&]{previewUsbExport(d.dir.path(), ConsoleType::Unknown, {}, d.ctx);}));
+    }
+
+    void existingNumberedLayoutStaysPut() {
+        Drive d;
+        const auto base = d.dir.filePath("hakchi/games");
+        QVERIFY(QDir().mkpath(base + "/000"));
+        QCOMPARE(d.preview().base, base);
+        d.seed();
+        QVERIFY(rejected([&]{previewUsbExport(d.dir.path(), ConsoleType::NES, {}, d.ctx);}));
+        QCOMPARE(get(base + "/" + rom), QByteArray("data"));
+    }
+
+    void noOpAndTimestamp() {
+        Drive d;
+        auto source = entry();
+        source.inlineData.clear();
+        source.localPath = d.dir.filePath("source");
+        put(source.localPath, "data");
+        applyUsbExport(d.preview({source}), false, d.ctx);
+        QCOMPARE(QFileInfo(d.path(rom)).lastModified().toSecsSinceEpoch(), source.mtimeUnixSec);
+        const auto second = d.preview({source});
+        QCOMPARE(second.bytesToCopy, 0);
+        QVERIFY(second.removals.isEmpty());
+        const auto before = get(d.path(meta));
+        applyUsbExport(second, false, d.ctx);
+        QCOMPARE(get(d.path(meta)), before);
+        QVERIFY(!QFileInfo::exists(d.path(journal)));
+    }
+
+    void unlistedFilesAndRepagination() {
+        Drive d;
+        put(d.path(rom), "data");
+        put(d.path("001/CLV-U-ABCDE/keep"), "mine");
+        const auto plan = d.preview();
+        QCOMPARE(plan.adopted, QStringList{rom});
+        applyUsbExport(plan, false, d.ctx);
+        const QString moved = "002/CLV-U-ABCDE/game.sfc";
+        const auto next = d.preview({entry(moved)});
+        QCOMPARE(next.removals, QStringList{rom});
+        applyUsbExport(next, false, d.ctx);
+        QVERIFY(!QFileInfo::exists(d.path(rom)));
+        QCOMPARE(get(d.path(moved)), QByteArray("data"));
+        QCOMPARE(get(d.path("001/CLV-U-ABCDE/keep")), QByteArray("mine"));
+        applyUsbExport(d.preview({}), false, d.ctx);
+        QVERIFY(!QFileInfo::exists(d.path("002")));
+    }
+
+    void unlistedCollisionNeedsConsent() {
+        Drive d;
+        put(d.path(rom), "user");
+        const auto plan = d.preview();
+        QCOMPARE(plan.conflicts, QStringList{rom});
+        QVERIFY(rejected([&]{ applyUsbExport(plan, false, d.ctx); }));
+        QCOMPARE(get(d.path(rom)), QByteArray("user"));
+        applyUsbExport(plan, true, d.ctx);
+        QCOMPARE(get(d.path(rom)), QByteArray("data"));
+    }
+
+    void modifiedManagedFileNeedsConsent() {
+        Drive d;
+        d.seed();
+        put(d.path(rom), "user");
+        QCOMPARE(d.preview().conflicts, QStringList{rom});
+        const auto remove = d.preview({});
+        QCOMPARE(remove.conflicts, QStringList{rom});
+        QVERIFY(rejected([&]{ applyUsbExport(remove, false, d.ctx); }));
+        QCOMPARE(get(d.path(rom)), QByteArray("user"));
+    }
+
+    void staleDriveOrMetadataBlocksApply() {
+        Drive d;
+        d.seed();
+        const auto plan = d.preview({});
+        put(d.path(meta), "changed");
+        QVERIFY(rejected([&]{ applyUsbExport(plan, true, d.ctx); }));
+        QCOMPARE(get(d.path(rom)), QByteArray("data"));
+        put(d.path(meta), plan.previous);
+        const auto old = d.dir.path() + "-old";
+        QVERIFY(QDir().rename(d.dir.path(), old));
+        QVERIFY(QDir().mkpath(d.dir.path()));
+        QVERIFY(rejected([&]{ applyUsbExport(plan, true, d.ctx); }));
+        QVERIFY(QDir(d.dir.path()).isEmpty());
+        QVERIFY(QDir().rmdir(d.dir.path()));
+        QVERIFY(QDir().rename(old, d.dir.path()));
+    }
+
+    void rejectDuplicateCaseAliasesAndStockFiles() {
+        Drive d;
+        QVERIFY(rejected([&]{ d.preview({entry(), entry("001/CLV-U-ABCDE/GAME.SFC")}); }));
+        QVERIFY(rejected([&]{ d.preview({entry("001/CLV-P-ABCDE/stock.sfc")}); }));
+        QVERIFY(QDir(d.dir.path()).isEmpty());
+    }
+
+    void staleApprovalCannotOverwrite() {
+        Drive d;
+        d.seed();
+        auto plan = d.preview({entry(rom, "next")});
+        put(d.path(rom), "user");
+        QVERIFY(rejected([&]{ applyUsbExport(plan, true, d.ctx); }));
+        QCOMPARE(get(d.path(rom)), QByteArray("user"));
+    }
+
+    void invalidManifestFailsClosed() {
+        Drive d;
+        d.seed();
+        const auto valid = QJsonDocument::fromJson(get(d.path(meta))).object();
+        auto broken = valid;
+        broken["version"] = 2;
+        for (const auto& bytes : {QByteArray("{"), QByteArray(), QJsonDocument(broken).toJson()}) {
+            put(d.path(meta), bytes);
+            QVERIFY(rejected([&]{ d.preview({}); }));
+            QCOMPARE(get(d.path(rom)), QByteArray("data"));
+        }
+        for (const QString& path : QStringList{"../outside", "/tmp/other", "001/CLV-U-X/../../outside",
+                                               "001/CLV-U-X/..\\outside"}) {
+            auto item = valid["files"].toArray().first().toObject();
+            item["path"] = path;
+            broken = valid;
+            broken["files"] = QJsonArray{valid["files"].toArray().first(), item};
+            put(d.path(meta), QJsonDocument(broken).toJson());
+            QVERIFY(rejected([&]{ d.preview({}); }));
+            QCOMPARE(get(d.path(rom)), QByteArray("data"));
+        }
+    }
+
+    void missingManifestNeverDeletes() {
+        Drive d;
+        d.seed();
+        QVERIFY(QFile::remove(d.path(meta)));
+        applyUsbExport(d.preview({}), false, d.ctx);
+        QCOMPARE(get(d.path(rom)), QByteArray("data"));
+    }
+
+    void symlinkEscapeRejectedEvenAfterPreview() {
+        Drive d;
+        QTemporaryDir outside;
+        const auto plan = d.preview();
+        QVERIFY(QDir().mkpath(plan.base));
+        QVERIFY(QFile::link(outside.path(), plan.base + "/001"));
+        QVERIFY(rejected([&]{ applyUsbExport(plan, true, d.ctx); }));
+        QVERIFY(rejected([&]{ d.preview(); }));
+        QVERIFY(QDir(outside.path()).isEmpty());
+    }
+
+    void cancelAndResumeNeverDeletesFromJournal() {
+        Drive d;
+        const QString extra = "002/CLV-U-OTHER/game.sfc";
+        const auto plan = d.preview({entry(), entry(extra)});
+        connect(&d.runner, &TaskRunner::progressChanged, &d.runner, &TaskRunner::cancel);
+        QVERIFY(rejected([&]{ applyUsbExport(plan, false, d.ctx); }));
+        QVERIFY(!QFileInfo::exists(d.path(meta)));
+        QVERIFY(QFileInfo::exists(d.path(journal)));
+        TaskRunner retry;
+        TaskContext ctx(&retry);
+        const auto resume = previewUsbExport(d.dir.path(), target, {entry(extra)}, ctx);
+        QVERIFY(resume.removals.isEmpty());
+        applyUsbExport(resume, false, ctx);
+        QCOMPARE(get(d.path(rom)), QByteArray("data"));
+        QCOMPARE(get(d.path(extra)), QByteArray("data"));
+        QVERIFY(!QFileInfo::exists(d.path(journal)));
+    }
+
+    void changedSourcePreservesOldGame() {
+        Drive d;
+        d.seed();
+        const auto before = get(d.path(meta));
+        auto source = entry();
+        source.inlineData.clear();
+        source.localPath = d.dir.filePath("source");
+        put(source.localPath, "next");
+        auto plan = d.preview({source});
+        put(source.localPath, "oops");
+        QVERIFY(rejected([&]{ applyUsbExport(plan, false, d.ctx); }));
+        QCOMPARE(get(d.path(rom)), QByteArray("data"));
+        QCOMPARE(get(d.path(meta)), before);
+    }
+};
+
+QTEST_GUILESS_MAIN(TestUsbExport)
+#include "test_usb_export.moc"
