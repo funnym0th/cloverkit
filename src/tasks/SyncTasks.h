@@ -80,6 +80,13 @@ public:
     // Exact parser for Hakchi2-CE's `find . -type f -exec sh -c "stat \"{}\" -c \"%n %s %y\"" \;`
     static QVector<SyncFileInfo> parseRemoteStatOutput(const QString& output);
 
+    static QStringList removalActivity(const games::GameLibrary& library,
+                                       const QSet<QString>& presentBeforeRemoval,
+                                       bool verified, const QSet<QString>& remaining);
+    static QStringList uploadActivity(const games::GameLibrary& library,
+                                      const QVector<SyncFileInfo>& uploaded,
+                                      const QHash<QString, QString>& previousFolders);
+
     // Resolve the exact remote uploadPath used by syncToConsole() (including separateGameStorage).
     static QString resolveUploadPath(const core::ConsoleInfo& info, const SyncOptions& opts = {});
 

@@ -112,6 +112,7 @@ MainWindow::MainWindow(QWidget* parent)
     setupStatusBar();
 
     connect(manager_, &core::HakchiManager::consoleInfoUpdated, this, &MainWindow::onConsoleInfoUpdated);
+    connect(library_, &games::GameLibrary::logMessage, this, &MainWindow::onLogMessage);
     connect(manager_, &core::HakchiManager::logMessage, this, &MainWindow::onLogMessage);
     connect(taskRunner_, &core::TaskRunner::logMessage, this, &MainWindow::onLogMessage);
     connect(taskRunner_, &core::TaskRunner::started, this, &MainWindow::onTaskStarted);

@@ -1294,6 +1294,12 @@ bool GameLibrary::clearCoverImage(const QString& code) {
     return true;
 }
 
+QString GameLibrary::activityLabel(const QString& code) const {
+    const auto* entry = findByCode(code);
+    const QString name = entry ? entry->desktop.name.simplified() : QString();
+    return name.isEmpty() || name == code ? code : QStringLiteral("%1 (%2)").arg(name, code);
+}
+
 DeleteGamesResult GameLibrary::deleteGames(const QStringList& codes,
                                            const QSet<QString>& currentlyOnConsole) {
     DeleteGamesResult result;
@@ -1363,6 +1369,10 @@ DeleteGamesResult GameLibrary::deleteGames(const QStringList& codes,
         }
     }
 
+    for (const auto& code : result.deletedNow)
+        emit logMessage(QStringLiteral("Deleted from PC library: %1").arg(activityLabel(code)));
+    for (const auto& code : result.markedPending)
+        emit logMessage(QStringLiteral("Pending deletion: %1").arg(activityLabel(code)));
     reload();
     return result;
 }
@@ -1374,6 +1384,8 @@ int GameLibrary::finalizePendingDeletes(const QStringList& codes) {
 
     StateFileStatus status;
     const auto removed = DeletionStateStore::retireGames(libraryDir_, codes, true, status);
+    for (const auto& code : removed)
+        emit logMessage(QStringLiteral("Deleted from PC library: %1").arg(activityLabel(code)));
     reload();
     return removed.size();
 }

@@ -2125,6 +2125,56 @@ private slots:
         QVERIFY(restarted.findByCode(g2.code) && restarted.findByCode(g2.code)->selected == false);
     }
 
+    void testGameActivityLog() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        GameLibrary lib(LibraryRole::PcLibrary, tmp.filePath(QStringLiteral("lib")));
+        lib.setIncludeOriginalGames(false);
+        const auto add = [&](const QString& title, char fill) {
+            QFile rom(tmp.filePath(title + QStringLiteral(".sfc")));
+            if (!rom.open(QIODevice::WriteOnly)) return GameEntry{};
+            rom.write(QByteArray(65536, fill));
+            rom.close();
+            return lib.importRom(rom.fileName(), false);
+        };
+        const auto first = add(QStringLiteral("First Game"), 'A');
+        const auto second = add(QStringLiteral("Second Game"), 'B');
+        QVERIFY(!first.code.isEmpty() && !second.code.isEmpty() && first.code != second.code);
+        const auto file = [](const QString& code, const QString& suffix) {
+            SyncFileInfo info;
+            info.relativePath = QStringLiteral("./001/%1/%1%2").arg(code, suffix);
+            return info;
+        };
+        const QVector<SyncFileInfo> uploads = {
+            file(first.code, ".desktop"), file("CLV-S-00000", ".desktop"),
+            file(second.code, ".png"), file(first.code, ".sfrom"),
+            file("CLV-P-SAAAE", ".png"), file(second.code, "_small.png")
+        };
+        const QString firstLabel = first.desktop.name + " (" + first.code + ")";
+        const QString secondLabel = second.desktop.name + " (" + second.code + ")";
+        const QHash<QString, QString> previous{{second.code, QStringLiteral("000")}};
+        QCOMPARE(SyncTasks::uploadActivity(lib, uploads, previous),
+                 (QStringList{"Added to console: " + firstLabel, "Updated on console: " + secondLabel}));
+        QVERIFY(SyncTasks::uploadActivity(lib, {}, previous).isEmpty());
+
+        QStringList log;
+        connect(&lib, &GameLibrary::logMessage, this, [&](const QString& msg) { log.append(msg); });
+        lib.deleteGames({first.code, second.code}, {second.code});
+        QCOMPARE(log, (QStringList{"Deleted from PC library: " + firstLabel, "Pending deletion: " + secondLabel}));
+        QCOMPARE(lib.activityLabel(first.code), first.code);
+        QVERIFY(SyncTasks::removalActivity(lib, {}, true, {}).isEmpty());
+        QCOMPARE(SyncTasks::removalActivity(lib, {second.code}, true, {}),
+                 QStringList{"Removed from console: " + secondLabel});
+        QCOMPARE(SyncTasks::removalActivity(lib, {first.code}, true, {}),
+                 QStringList{"Removed from console: " + first.code});
+        const QStringList unconfirmed{"Console removal unconfirmed: " + secondLabel};
+        QCOMPARE(SyncTasks::removalActivity(lib, {second.code}, false, {}), unconfirmed);
+        QCOMPARE(SyncTasks::removalActivity(lib, {second.code}, true, {second.code}), unconfirmed);
+        QCOMPARE(lib.finalizePendingDeletes({second.code}), 1);
+        QCOMPARE(log.size(), 3);
+        QCOMPARE(log.last(), "Deleted from PC library: " + secondLabel);
+    }
+
     void testNeverSeenGameRemovedAndTombstoned() {
         QTemporaryDir tmp;
         QVERIFY(tmp.isValid());

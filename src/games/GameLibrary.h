@@ -72,6 +72,7 @@ public:
     const QVector<GameEntry>& games() const { return games_; }
     GameEntry* findByCode(const QString& code);
     const GameEntry* findByCode(const QString& code) const;
+    QString activityLabel(const QString& code) const;
 
     // Import NES (.nes), SNES (.sfc, .smc, .sfrom), or archive (.zip, .7z) containing ROMs
     QVector<GameEntry> importRomOrArchive(const QString& filePath,
@@ -161,6 +162,7 @@ public:
 
 signals:
     void libraryChanged();
+    void logMessage(const QString& message);
 
 private:
     static int64_t directorySize(const QString& dirPath);

@@ -1317,6 +1317,36 @@ bool SyncTasks::importGamesFromConsole(core::HakchiManager* mgr,
     return true;
 }
 
+QStringList SyncTasks::removalActivity(const games::GameLibrary& library,
+                                       const QSet<QString>& presentBeforeRemoval,
+                                       bool verified, const QSet<QString>& remaining) {
+    QStringList messages;
+    for (const auto& code : presentBeforeRemoval) {
+        const QString action = verified && !remaining.contains(code)
+            ? QStringLiteral("Removed from console: %1")
+            : QStringLiteral("Console removal unconfirmed: %1");
+        messages.append(action.arg(library.activityLabel(code)));
+    }
+    messages.sort();
+    return messages;
+}
+
+QStringList SyncTasks::uploadActivity(const games::GameLibrary& library,
+                                      const QVector<SyncFileInfo>& uploaded,
+                                      const QHash<QString, QString>& previousFolders) {
+    QStringList messages;
+    QSet<QString> logged;
+    for (const auto& file : uploaded) {
+        const QString code = file.relativePath.section(QLatin1Char('/'), 2, 2);
+        if (logged.contains(code) || !games::isDeletionTrackableCode(code)) continue;
+        logged.insert(code);
+        const QString action = previousFolders.contains(code)
+            ? QStringLiteral("Updated on console: %1") : QStringLiteral("Added to console: %1");
+        messages.append(action.arg(library.activityLabel(code)));
+    }
+    return messages;
+}
+
 bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
                               const games::GameLibrary& library,
                               core::TaskContext& ctx,
@@ -1413,15 +1443,23 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
         // 1b. Move games on-console when only their folder index changed (avoids full ROM re-upload)
         // Map "<code>" -> "<folder>" from remoteSet (skipping CLV-S-* / CLV-P-* / unchecked / pending / tombstoned)
         const QSet<QString> removalSet(removalCodes.begin(), removalCodes.end());
+        QSet<QString> presentBeforeRemoval;
         QHash<QString, QString> remoteFolderByCode;
         QHash<QString, QHash<QString, SyncFileInfo>> remoteFilesByGame;
         for (const auto& rf : remoteSet) {
             const QStringList parts = rf.relativePath.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+            // Legacy flat games are removed by the same recursive removal script.
+            if (parts.size() >= 3 && parts[0] == QStringLiteral(".") && removalSet.contains(parts[1])) {
+                presentBeforeRemoval.insert(parts[1]);
+                continue;
+            }
             // Expected: [".", "000", "CLV-U-XXXXX", "file..."]
             if (parts.size() < 4 || parts[0] != QStringLiteral(".")) continue;
             const QString& folder = parts[1];
             const QString& code = parts[2];
-            if (!games::isDeletionTrackableCode(code) || removalSet.contains(code)) {
+            if (!games::isDeletionTrackableCode(code)) continue;
+            if (removalSet.contains(code)) {
+                presentBeforeRemoval.insert(code);
                 continue;
             }
             if (!remoteFolderByCode.contains(code)) {
@@ -1591,6 +1629,8 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
                 true,
                 [&ctx](int64_t done, int64_t total) { ctx.setProgress(done, total); },
                 [&ctx]() { return ctx.isCancelled(); });
+            for (const auto& message : uploadActivity(library, toUpload, remoteFolderByCode))
+                ctx.log(message);
         }
 
         // 3. Clean stale/broken/misplaced CLV-P-* symlinks & stub dirs, then populate real dirs for originals
@@ -1609,10 +1649,15 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
 
         // 5. Pre-remount pinned-path absence verification for pending deletions (BEFORE overmount_games; uistart)
         const QStringList pendingCodes = library.pendingDeleteCodes();
-        if (!pendingCodes.isEmpty()) {
+        // Verify observed removals too, without finalizing anything outside the pending list.
+        QStringList verifyCodes = pendingCodes;
+        for (const auto& code : presentBeforeRemoval) {
+            if (!library.isPendingDelete(code)) verifyCodes.append(code);
+        }
+        if (!verifyCodes.isEmpty()) {
             ctx.setStatus(QStringLiteral("Verifying removed games..."));
             const QString verifyScript = guard
-                + buildPostRemovalVerificationScript(escapedUploadPath, pendingCodes)
+                + buildPostRemovalVerificationScript(escapedUploadPath, verifyCodes)
                 + guard;
             QByteArray verifyOut;
             const int verifyRc = mgr->shell()->execute(
@@ -1621,6 +1666,8 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
             const bool verifyOk = verifyRc == 0 && mgr->shell()->isOnline()
                 && mgr->shell()->sessionId() == info.sshSessionId
                 && parseVerifiedListing(verifyOut, remainingCodes);
+            for (const auto& message : removalActivity(library, presentBeforeRemoval, verifyOk, remainingCodes))
+                ctx.log(message);
             const games::PendingFinalizationPlan finPlan =
                 games::computeConfirmedPendingFinalizations(pendingCodes, true, verifyOk, remainingCodes);
             if (resultOut) {
