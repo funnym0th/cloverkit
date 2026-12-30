@@ -1614,7 +1614,7 @@ void MainWindow::onConsoleInfoUpdated(const core::ConsoleInfo& info) {
             statusSubheading_->show();
             connectionStatusText_ = QStringLiteral("Recovery mode (%1)").arg(info.ipAddress);
             if (modsList_->count() == 0) {
-                modsHintLabel_->setText(QStringLiteral("Press F5 to load installed modules."));
+                modsHintLabel_->setText(QStringLiteral("Start the console normally to refresh the module list."));
             }
             library_->setRemoteBinaries({});
             if (gamesPage_) {

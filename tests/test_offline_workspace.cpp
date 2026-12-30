@@ -66,6 +66,21 @@ private slots:
         QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     }
 
+    void recoveryDoesNotAdvertiseDisabledRefresh() {
+        MainWindow window;
+        auto* manager = window.findChild<HakchiManager*>();
+        QVERIFY(manager);
+        ConsoleInfo recovery;
+        recovery.state = ConnectionState::RecoveryMemboot;
+        emit manager->consoleInfoUpdated(recovery);
+        bool found = false;
+        for (const auto* label : window.findChildren<QLabel*>()) {
+            QVERIFY(!label->text().contains("F5"));
+            found |= label->text().contains("refresh the module list");
+        }
+        QVERIFY(found);
+    }
+
     void importSurvivesTaskStartingInsidePicker() {
         saveTargetConsole(ConsoleType::SNES_USA);
         QSettings().setValue("import/compressRoms", false);
