@@ -1,4 +1,5 @@
 #include "games/CoreRegistry.h"
+#include "core/TargetConsole.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -81,16 +82,7 @@ const QVector<CoreInfo>& CoreRegistry::allCores() {
 bool CoreRegistry::isCoreAvailableForConsole(const CoreInfo& core,
                                              core::ConsoleType consoleType,
                                              const QSet<QString>& remoteBinaries) {
-    if (!core.isBuiltIn || consoleType == core::ConsoleType::Unknown) {
-        return true;
-    }
-    if (core.id == QStringLiteral("canoe")) {
-        return core::isSnes(consoleType) || remoteBinaries.contains(QStringLiteral("clover-canoe-shvc-wr"));
-    }
-    if (core.id == QStringLiteral("kachikachi")) {
-        return core::isNes(consoleType) || remoteBinaries.contains(QStringLiteral("clover-kachikachi-wr"));
-    }
-    return true;
+    return !core.isBuiltIn || core::builtInEmulatorAvailable(core.id, consoleType, remoteBinaries);
 }
 
 QVector<CoreInfo> CoreRegistry::coresForExtension(const QString& extLower) {
@@ -317,6 +309,16 @@ QString CoreRegistry::libretroSystemForGame(const QString& code,
     return QStringLiteral("Nintendo - Super Nintendo Entertainment System");
 }
 
+QString CoreRegistry::builtInMismatchNote(const QString& execLine,
+                                          core::ConsoleType consoleType,
+                                          const QSet<QString>& remoteBinaries) {
+    const auto matched = matchCoreFromExec(execLine);
+    if (!matched.has_value() || !matched->isBuiltIn) {
+        return {};
+    }
+    return core::builtInEmulatorMismatchNote(matched->id, consoleType, remoteBinaries);
+}
+
 QString CoreRegistry::missingCoreModuleReminder(const QString& execLine,
                                                 const QSet<QString>& remoteBinaries,
                                                 const QStringList& installedHmods,
@@ -326,16 +328,7 @@ QString CoreRegistry::missingCoreModuleReminder(const QString& execLine,
         return {};
     }
     if (matched->isBuiltIn) {
-        if (consoleType != core::ConsoleType::Unknown
-            && !isCoreAvailableForConsole(*matched, consoleType, remoteBinaries)) {
-            if (matched->id == QStringLiteral("kachikachi")) {
-                return QStringLiteral("Kachikachi is not available on this console; select a RetroArch NES core instead.");
-            }
-            if (matched->id == QStringLiteral("canoe")) {
-                return QStringLiteral("Canoe is not available on this console; select a RetroArch SNES core instead.");
-            }
-        }
-        return {};
+        return core::builtInEmulatorMismatchNote(matched->id, consoleType, remoteBinaries);
     }
 
     auto normalize = [](QString s) {

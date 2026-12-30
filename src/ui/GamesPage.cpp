@@ -587,7 +587,6 @@ void GamesPage::populateInspectorCoreCombo(const games::GameEntry* entry, const 
 }
 
 void GamesPage::setConsoleType(core::ConsoleType type) {
-    if (type == core::ConsoleType::Unknown) return;
     library_->setConsoleType(type);
     const QStringList customCodes = selectedCustomCodes();
     if (customCodes.size() >= 2) {
@@ -1283,9 +1282,15 @@ void GamesPage::updateCompatibilityBanner(const games::GameEntry* entry, const Q
         return;
     }
 
-    if (entry && !entry->isOriginal && remoteCoreEnvLoaded_) {
-        const QString info = games::CoreRegistry::missingCoreModuleReminder(
-            execText, remoteBinaries_, installedHmods_, library_->consoleType());
+    if (entry && !entry->isOriginal) {
+        const QString builtInNote = games::CoreRegistry::builtInMismatchNote(
+            execText, library_->consoleType(), remoteCoreEnvLoaded_ ? remoteBinaries_ : QSet<QString>{});
+        const QString info = !builtInNote.isEmpty()
+            ? builtInNote
+            : (remoteCoreEnvLoaded_
+                   ? games::CoreRegistry::missingCoreModuleReminder(
+                         execText, remoteBinaries_, installedHmods_, library_->consoleType())
+                   : QString());
         if (!info.isEmpty()) {
             compatBannerIcon_->setPixmap(compatInfoIcon().pixmap(16, 16));
             QPalette pal = compatBannerText_->palette();

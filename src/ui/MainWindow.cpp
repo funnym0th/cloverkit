@@ -1,4 +1,5 @@
 #include "ui/MainWindow.h"
+#include "core/TargetConsole.h"
 #include "games/CartDatabase.h"
 #include "games/CoreRegistry.h"
 #include "games/FolderStructure.h"
@@ -1218,12 +1219,15 @@ QSet<QString> queryRemoteBinaries(core::HakchiManager* manager) {
         return bins;
     }
     QByteArray outBytes;
-    if (manager->shell()->execute(QStringLiteral("ls -1 /bin 2>/dev/null"), {}, &outBytes) == 0) {
-        const QString out = QString::fromUtf8(outBytes);
-        for (const QString& line : out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
-            const QString trimmed = line.trimmed();
-            if (!trimmed.isEmpty()) bins.insert(trimmed);
-        }
+    try {
+        if (manager->shell()->execute(core::remoteBinaryProbeCommand(), {}, &outBytes) != 0) return {};
+    } catch (const shell::ShellException&) {
+        return {};
+    }
+    const QString out = QString::fromUtf8(outBytes);
+    for (const QString& line : out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+        const QString trimmed = line.trimmed();
+        if (!trimmed.isEmpty()) bins.insert(trimmed);
     }
     return bins;
 }

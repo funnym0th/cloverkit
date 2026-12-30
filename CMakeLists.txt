@@ -19,6 +19,8 @@ find_package(ZLIB REQUIRED)
 add_library(hakchi_core STATIC
     src/core/ConsoleTypes.h
     src/core/ConsoleTypes.cpp
+    src/core/TargetConsole.h
+    src/core/TargetConsole.cpp
     src/core/NandInfo.h
     src/core/NandInfo.cpp
     src/core/HakchiAssets.h

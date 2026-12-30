@@ -50,6 +50,12 @@ public:
                                          const QString& execLine,
                                          core::ConsoleType fallbackConsole = core::ConsoleType::SNES_USA);
 
+    // Checks whether execLine assigns a built-in emulator (Canoe / Kachikachi) that does not
+    // match consoleType (works both offline and online).
+    static QString builtInMismatchNote(const QString& execLine,
+                                       core::ConsoleType consoleType,
+                                       const QSet<QString>& remoteBinaries = {});
+
     // Checks whether a RetroArch core in execLine is missing RetroArch and/or its core module
     // on the connected console, or whether an unavailable built-in core is assigned.
     static QString missingCoreModuleReminder(const QString& execLine,
