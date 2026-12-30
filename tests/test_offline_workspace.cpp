@@ -120,7 +120,8 @@ private slots:
                 }
                 QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection);
             } else if (auto* box = qobject_cast<QMessageBox*>(widget)) {
-                previewed = box->text().contains("SNES Classic (USA)")
+                previewed = box->informativeText().contains("Filesystem:")
+                    && box->text().contains("SNES Classic (USA)")
                     && box->text().contains(drive.path()) && QDir(drive.path()).isEmpty();
                 if (previewed && scenario == "changed-during-dialog") intervene();
                 if (previewed && box->button(QMessageBox::Apply)) box->button(QMessageBox::Apply)->click();

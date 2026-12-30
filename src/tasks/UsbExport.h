@@ -8,6 +8,8 @@ namespace hakchi::tasks {
 struct UsbExportPlan {
     QString root;
     QString base;
+    QString filesystem;
+    QString compatibilityWarning;
     core::ConsoleType target = core::ConsoleType::Unknown;
     quint64 device = 0;
     quint64 inode = 0;
@@ -17,6 +19,8 @@ struct UsbExportPlan {
     QStringList additions, updates, removals, conflicts, adopted;
     qint64 bytesToCopy = 0;
     qint64 available = 0;
+
+    qint64 largestFileSize() const;
 };
 
 // Preview never creates directories or edits the destination. Both operations

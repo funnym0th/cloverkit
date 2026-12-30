@@ -1,4 +1,5 @@
 #include "tasks/UsbLayout.h"
+#include "tasks/UsbVolume.h"
 #include "ui/UsbDriveDialog.h"
 #include "ui/CoverSearchDialog.h"
 #include "ui/DesktopNotify.h"
@@ -791,7 +792,7 @@ void UsbDriveDialog::refreshDriveList(const QString& preferredRoot) {
     QSet<QString> seenPaths;
 
     for (const QStorageInfo& vol : QStorageInfo::mountedVolumes()) {
-        if (!isCandidateRemovableVolume(vol)) continue;
+        if (!isCandidateRemovableVolume(vol) || !tasks::inspectUsbVolume(vol.rootPath()).error.isEmpty()) continue;
         const QString rootPath = QDir::cleanPath(vol.rootPath());
         if (rootPath.isEmpty() || seenPaths.contains(rootPath)) continue;
         seenPaths.insert(rootPath);
@@ -805,7 +806,7 @@ void UsbDriveDialog::refreshDriveList(const QString& preferredRoot) {
 
     for (qsizetype i = customDriveRoots_.size() - 1; i >= 0; --i) {
         const QString customPath = QDir::cleanPath(customDriveRoots_[i]);
-        if (customPath.isEmpty() || !QDir(customPath).exists()) {
+        if (customPath.isEmpty() || !tasks::inspectUsbVolume(customPath).error.isEmpty()) {
             customDriveRoots_.removeAt(i);
             continue;
         }
@@ -900,6 +901,11 @@ void UsbDriveDialog::onBrowseDrive() {
     if (chosen.isEmpty()) return;
 
     const QString cleanRoot = QDir::cleanPath(chosen);
+    const auto volume = tasks::inspectUsbVolume(cleanRoot);
+    if (!volume.error.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("USB Drive Manager"), volume.error);
+        return;
+    }
     const QString baseDir = resolveUsbGamesBaseDir(cleanRoot);
     const QString default000 = QDir(baseDir).filePath(QStringLiteral("000"));
     if (!QDir().mkpath(default000)) {
@@ -916,7 +922,7 @@ void UsbDriveDialog::onBrowseDrive() {
 
 bool UsbDriveDialog::selectDriveRoot(const QString& usbRoot, bool createIfMissing) {
     const QString cleanRoot = QDir::cleanPath(usbRoot);
-    if (cleanRoot.isEmpty() || !QDir(cleanRoot).exists()) {
+    if (cleanRoot.isEmpty() || !tasks::inspectUsbVolume(cleanRoot).error.isEmpty()) {
         return false;
     }
 

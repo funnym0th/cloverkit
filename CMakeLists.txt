@@ -63,6 +63,8 @@ add_library(hakchi_core STATIC
     src/tasks/ModTasks.cpp
     src/tasks/SaveTasks.h
     src/tasks/SaveTasks.cpp
+    src/tasks/UsbVolume.cpp
+    src/tasks/UsbVolume.h
     src/tasks/UsbLayout.cpp
     src/tasks/UsbLayout.h
     src/tasks/UsbExport.cpp

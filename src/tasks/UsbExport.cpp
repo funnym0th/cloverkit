@@ -1,5 +1,6 @@
 #include "tasks/UsbExport.h"
 #include "tasks/UsbLayout.h"
+#include "tasks/UsbVolume.h"
 #include "core/TargetConsole.h"
 
 #include <QCryptographicHash>
@@ -133,7 +134,17 @@ void saveState(const QString& path, const QByteArray& bytes) {
     require(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit(),
             QStringLiteral("Cannot save USB export metadata: %1").arg(path));
 }
+template<class Files>
+qint64 largestSourceSize(const Files& files) {
+    qint64 largest = 0;
+    for (const auto& file : files) largest = qMax<qint64>(largest, file.fileSize);
+    return largest;
+}
 } // namespace
+
+qint64 UsbExportPlan::largestFileSize() const {
+    return largestSourceSize(sources);
+}
 
 UsbExportPlan previewLibraryExport(const QString& root, core::ConsoleType target, const QString& libDir,
                                    const QSet<QString>& checked, const SyncOptions& opts, core::TaskContext& ctx) {
@@ -173,6 +184,10 @@ UsbExportPlan previewUsbExport(const QString& root, core::ConsoleType target,
     plan.device = st.st_dev;
     plan.inode = st.st_ino;
     plan.target = target;
+    const auto volume = inspectUsbVolume(plan.root, largestSourceSize(files));
+    require(volume.error.isEmpty(), volume.error);
+    plan.filesystem = volume.filesystem;
+    plan.compatibilityWarning = volume.warning;
     checkPath(plan, QDir(plan.root).filePath("hakchi/games"), true);
     plan.base = usbExportBase(plan.root, target);
     checkPath(plan, plan.base, true);
@@ -236,6 +251,10 @@ UsbExportPlan previewUsbExport(const QString& root, core::ConsoleType target,
 void applyUsbExport(const UsbExportPlan& plan, bool approveConflicts, core::TaskContext& ctx) {
     checkpoint(ctx);
     require(plan.conflicts.isEmpty() || approveConflicts, "USB conflicts need explicit confirmation.");
+    const auto volume = inspectUsbVolume(plan.root, plan.largestFileSize());
+    require(volume.error.isEmpty(), volume.error);
+    require(volume.filesystem == plan.filesystem && volume.warning == plan.compatibilityWarning,
+            "USB filesystem changed. Preview again.");
     // Serialize writers without creating or reclaiming lock files on the drive.
     const int fd = ::open(QFile::encodeName(plan.root).constData(), O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     require(fd >= 0, "USB destination unavailable.");

@@ -1,5 +1,6 @@
 #include "tasks/UsbExport.h"
 #include "tasks/UsbLayout.h"
+#include "tasks/UsbVolume.h"
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -37,6 +38,14 @@ template<class F> bool rejected(F run) {
     return false;
 }
 
+struct ScopedPath {
+    QByteArray old = qgetenv("PATH");
+    ~ScopedPath() {
+        if (old.isNull()) qunsetenv("PATH");
+        else qputenv("PATH", old);
+    }
+};
+
 struct Drive {
     QTemporaryDir dir;
     TaskRunner runner;
@@ -56,6 +65,123 @@ private slots:
     void initTestCase() {
         QVERIFY(profile.isValid());
         qputenv("XDG_DATA_HOME", profile.path().toUtf8());
+    }
+
+    void filesystemSupport_data() {
+        QTest::addColumn<QString>("filesystem");
+        QTest::addColumn<bool>("blocked");
+        QTest::addColumn<QString>("warning");
+        for (const char* fs : {"vfat", "fat32", "ext2", "ext3"})
+            QTest::newRow(fs) << QString::fromLatin1(fs) << false << QString();
+        for (const char* fs : {"ntfs", "ntfs3", "ntfs-3g"})
+            QTest::newRow(fs) << QString::fromLatin1(fs) << false << QStringLiteral("NTFS-3G");
+        QTest::newRow("exFAT") << QStringLiteral("exFAT") << false << QStringLiteral("exFAT driver");
+        QTest::newRow("ext4") << QStringLiteral("ext4") << false << QStringLiteral("older kernel");
+        for (const char* fs : {"btrfs", "xfs", "fuseblk", "iso9660", "msdos"})
+            QTest::newRow(fs) << QString::fromLatin1(fs) << true << QString();
+        QTest::newRow("unknown") << QString() << true << QString();
+    }
+
+    void filesystemSupport() {
+        QFETCH(QString, filesystem);
+        QFETCH(bool, blocked);
+        QFETCH(QString, warning);
+        UsbVolume volume;
+        volume.filesystem = filesystem;
+        const auto result = checkUsbVolume(volume);
+        QCOMPARE(!result.error.isEmpty(), blocked);
+        if (warning.isEmpty()) QVERIFY(result.warning.isEmpty());
+        else QVERIFY(result.warning.contains(warning));
+    }
+
+    void protectEfiEvenWhenRenamed() {
+        UsbVolume volume;
+        volume.filesystem = "vfat";
+        volume.label = "Games";
+        for (const auto& type : {"0xef", "EF", "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"}) {
+            volume.partitionType = type;
+            QVERIFY(checkUsbVolume(volume).error.contains("EFI"));
+        }
+        volume.partitionType = "0x7";
+        volume.label = "vtoyefi";
+        QVERIFY(checkUsbVolume(volume).error.contains("EFI"));
+        volume.label = "Ventoy";
+        volume.filesystem = "exfat";
+        QVERIFY(checkUsbVolume(volume).error.isEmpty());
+        volume.partitionLabel = "EFI System Partition";
+        QVERIFY(checkUsbVolume(volume).error.contains("EFI"));
+    }
+
+    void partitionProbeUsesPath() {
+        QTemporaryDir bin;
+        QVERIFY(bin.isValid());
+        const auto tool = bin.filePath("lsblk");
+        put(tool, R"(#!/bin/sh
+printf '%s\n' '{"blockdevices":[{"fstype":"ntfs","parttype":"0x7","label":"ProbeFixture"}]}'
+)");
+        QVERIFY(QFile::setPermissions(tool, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        ScopedPath env;
+        qputenv("PATH", bin.path().toUtf8());
+        UsbVolume volume;
+        volume.filesystem = "fuseblk";
+        const auto error = probeUsbPartition("/dev/cloverkit-fixture", volume);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QCOMPARE(volume.label, QStringLiteral("ProbeFixture"));
+        QCOMPARE(volume.filesystem, QStringLiteral("ntfs"));
+    }
+
+    void missingPartitionProbeFailsClosed() {
+        QTemporaryDir bin;
+        QVERIFY(bin.isValid());
+        ScopedPath env;
+        qputenv("PATH", bin.path().toUtf8());
+        UsbVolume volume;
+        const auto error = probeUsbPartition("/dev/cloverkit-fixture", volume);
+        QVERIFY2(error.contains("lsblk") && error.contains("PATH"), qPrintable(error));
+    }
+
+    void fatLimitUsesLargestPlannedSource() {
+        UsbVolume fat;
+        fat.filesystem = "vfat";
+        UsbExportPlan plan;
+        QCOMPARE(plan.largestFileSize(), 0LL);
+        plan.sources["a"].fileSize = 42;
+        plan.sources["b"].fileSize = 0xffffffffLL;
+        plan.sources["c"].fileSize = 1;
+        QVERIFY(checkUsbVolume(fat, plan.largestFileSize()).error.isEmpty());
+        // A reused file still counts even when no bytes need copying.
+        plan.sources["b"].fileSize++;
+        QCOMPARE(plan.largestFileSize(), 0x100000000LL);
+        QVERIFY(checkUsbVolume(fat, plan.largestFileSize()).error.contains("4 GiB"));
+    }
+
+    void fatSingleFileLimit() {
+        UsbVolume volume;
+        volume.filesystem = "vfat";
+        QVERIFY(checkUsbVolume(volume, 0xffffffffLL).error.isEmpty());
+        QVERIFY(checkUsbVolume(volume, 0x100000000LL).error.contains("4 GiB"));
+        volume.filesystem = "exfat";
+        QVERIFY(checkUsbVolume(volume, 0x100000000LL).error.isEmpty());
+    }
+
+    void refuseReadOnlyOrMissingFolders() {
+        UsbVolume volume;
+        volume.filesystem = "ext3";
+        volume.readOnly = true;
+        QVERIFY(checkUsbVolume(volume).error.contains("read-only"));
+        volume.staging = true;
+        QVERIFY(!checkUsbVolume(volume).error.isEmpty());
+        Drive drive;
+        QVERIFY(!inspectUsbVolume(drive.dir.filePath("missing")).error.isEmpty());
+    }
+
+    void recheckFilesystemBeforeWriting() {
+        Drive drive;
+        auto plan = drive.preview();
+        QVERIFY(!plan.filesystem.isEmpty());
+        plan.filesystem = "changed";
+        QVERIFY(rejected([&]{ applyUsbExport(plan, true, drive.ctx); }));
+        QVERIFY(QDir(drive.dir.path()).isEmpty());
     }
 
     void exportFollowsCheckedGamesAndOriginalPages() {

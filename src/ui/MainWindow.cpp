@@ -2386,7 +2386,10 @@ void MainWindow::showUsbExportPreview(quint64 taskId, std::shared_ptr<const task
     for (const auto& path : plan->removals) details << QStringLiteral("Remove %1").arg(path);
     for (const auto& path : plan->adopted) details << QStringLiteral("Adopt %1").arg(path);
     if (!details.isEmpty()) box.setDetailedText(details.join('\n'));
-    if (!plan->journal.isEmpty()) box.setInformativeText(QStringLiteral("Resuming an interrupted export."));
+    QStringList notes{QStringLiteral("Filesystem: %1").arg(plan->filesystem)};
+    if (!plan->compatibilityWarning.isEmpty()) notes << plan->compatibilityWarning;
+    if (!plan->journal.isEmpty()) notes << QStringLiteral("Resuming an interrupted export.");
+    box.setInformativeText(notes.join('\n'));
     if (box.exec() != QMessageBox::Apply || !stillCurrent()) return;
     if (!plan->conflicts.isEmpty()) {
         QStringList conflicts;
