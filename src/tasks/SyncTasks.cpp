@@ -463,6 +463,10 @@ QString SyncTasks::buildOriginalGamesLinkScript(const QString& uploadPath,
         normalizedOrigBase.chop(1);
     }
 
+    if (normalizedOrigBase.isEmpty() || normalizedOrigBase == QStringLiteral("/")) {
+        return QStringLiteral("exit 1\n");
+    }
+
     const QString escapedUploadPath = core::escapeShellArg(uploadPath);
     const QString escapedOrigBase = core::escapeShellArg(normalizedOrigBase);
 
@@ -505,10 +509,6 @@ QString SyncTasks::buildOriginalGamesLinkScript(const QString& uploadPath,
         "done\n")
         .arg(escapedOrigBase, escapedUploadPath);
 
-    if (normalizedOrigBase.isEmpty()) {
-        return script;
-    }
-
     QVector<const games::GameEntry*> selectedGames;
     for (const auto& g : library.games()) {
         if (g.selected && !library.isPendingDelete(g.code)) {
@@ -522,6 +522,7 @@ QString SyncTasks::buildOriginalGamesLinkScript(const QString& uploadPath,
                                       nextMenuNum, customMenuByCode);
     }
 
+    QString checks;
     QString linkCalls;
     for (const auto* g : selectedGames) {
         if (!g->isOriginal || g->code.isEmpty()) continue;
@@ -530,19 +531,46 @@ QString SyncTasks::buildOriginalGamesLinkScript(const QString& uploadPath,
             ? customMenuByCode.value(g->code, QStringLiteral("000"))
             : QStringLiteral("000");
         const QString targetDir = uploadPath + QLatin1Char('/') + folder;
+        const QString source = core::escapeShellArg(normalizedOrigBase + QLatin1Char('/') + g->code);
+        checks += QStringLiteral("check_orig %1\n").arg(source);
         linkCalls += QStringLiteral("link_orig %1 %2\n")
-                         .arg(core::escapeShellArg(normalizedOrigBase + QLatin1Char('/') + g->code),
-                              core::escapeShellArg(targetDir + QLatin1Char('/') + g->code));
+                         .arg(source, core::escapeShellArg(targetDir + QLatin1Char('/') + g->code));
     }
 
     if (!linkCalls.isEmpty()) {
+        // Validate the entire selection before the first cleanup, including later pages.
+        script.prepend(QStringLiteral(R"sh(set -e
+check_orig() {
+    dir="$1"
+    launcher="$dir/${dir##*/}.desktop"
+    if [ ! -d "$dir" ] || [ ! -r "$dir" ] || [ ! -x "$dir" ] ||
+       [ ! -f "$launcher" ] || [ ! -s "$launcher" ] || [ ! -r "$launcher" ]; then
+        echo "Missing or unreadable original game: $dir" >&2
+        exit 1
+    fi
+    # Stock SNES, NES and Famicom Disk System payloads.
+    payload_found=0
+    for ext in sfrom nes qd; do
+        rom="$dir/${dir##*/}.$ext"
+        if [ -f "$rom" ] && [ -s "$rom" ] && [ -r "$rom" ]; then
+            payload_found=1
+            break
+        fi
+    done
+    [ "$payload_found" = 1 ] || { echo "Missing original game data: $dir" >&2; exit 1; }
+    for asset in "$dir"/*; do
+        [ -r "$asset" ] || { echo "Unreadable original asset: $asset" >&2; exit 1; }
+    done
+}
+)sh") + checks);
+
         // clover-mcp ignores top-level CLV-P-* symlinks (checks DT_DIR), so each original game
         // must be a real directory containing symlinks to squashfs assets and a copied .desktop file.
         script += QStringLiteral(
             "link_orig() {\n"
             "    src=\"$1\"\n"
             "    dst=\"$2\"\n"
-            "    [ -d \"$src\" ] || return 0\n"
+            "    check_orig \"$src\"\n"
             "    if [ -L \"$dst\" ]; then rm -f \"$dst\"; fi\n"
             "    mkdir -p \"$dst\"\n"
             "    for entry in \"$src\"/*; do\n"
