@@ -5,6 +5,8 @@
 #include "core/TargetConsole.h"
 
 #include <QFileDialog>
+#include <QMessageBox>
+#include <QPushButton>
 #include <QSemaphore>
 #include <QStandardPaths>
 #include <sys/stat.h>
@@ -64,6 +66,91 @@ private slots:
         QVERIFY(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
                     .startsWith(profile.path() + '/'));
         QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+    }
+
+    void offlineUsbExportPreviewsBeforeWriting_data() {
+        QTest::addColumn<QString>("scenario");
+        for (const char* name : {"apply", "previous-failure", "cancel-before-dialog",
+                                 "superseded", "changed-during-dialog", "closed"}) {
+            QTest::newRow(name) << QString::fromLatin1(name);
+        }
+    }
+
+    void offlineUsbExportPreviewsBeforeWriting() {
+        QFETCH(QString, scenario);
+        saveTargetConsole(ConsoleType::SNES_USA);
+        QTemporaryDir drive;
+        QVERIFY(drive.isValid());
+        MainWindow window;
+        window.show();
+        QAction* action = nullptr;
+        for (auto* candidate : window.findChildren<QAction*>()) {
+            if (candidate->text().contains("xport to USB")) action = candidate;
+        }
+        QVERIFY(action && action->isEnabled());
+        auto* runner = window.findChild<TaskRunner*>();
+        QVERIFY(runner);
+        QSignalSpy finished(runner, &TaskRunner::finished);
+        // Simulate another task that starts AND finishes before the queued
+        // dialog runs. An isRunning() check alone cannot detect this.
+        auto intervene = [runner] {
+            runner->start("Other task", [](TaskContext&) { return true; });
+            runner->wait();
+        };
+        bool completed = false;
+        connect(runner, &TaskRunner::finished, &window, [&](bool ok, const QString&, quint64 id) {
+            if (id != runner->currentTaskId()) return;
+            if (completed) return;
+            completed = true;
+            QVERIFY(ok);
+            if (scenario == "cancel-before-dialog") runner->cancel();
+            if (scenario == "superseded") intervene();
+            if (scenario == "closed") window.close();
+        });
+        bool previewed = false;
+        QTimer modal;
+        connect(&modal, &QTimer::timeout, &window, [&] {
+            auto* widget = QApplication::activeModalWidget();
+            if (auto* dialog = qobject_cast<QFileDialog*>(widget)) {
+                dialog->setDirectory(drive.path());
+                if (scenario == "previous-failure") {
+                    // Leave the earlier failure queued until the preview has started.
+                    runner->start("Earlier task", [](TaskContext&) { return false; });
+                    runner->wait();
+                }
+                QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection);
+            } else if (auto* box = qobject_cast<QMessageBox*>(widget)) {
+                previewed = box->text().contains("SNES Classic (USA)")
+                    && box->text().contains(drive.path()) && QDir(drive.path()).isEmpty();
+                if (previewed && scenario == "changed-during-dialog") intervene();
+                if (previewed && box->button(QMessageBox::Apply)) box->button(QMessageBox::Apply)->click();
+                else box->reject();
+            } else if (widget) {
+                widget->close();
+            }
+        });
+        modal.start(25);
+        action->trigger();
+        QTRY_VERIFY_WITH_TIMEOUT(completed, 5000);
+        if (scenario != "apply" && scenario != "previous-failure") {
+            // Drain both the queued dialog and any follow-up task completions.
+            QTest::qWait(100);
+            runner->wait();
+            QCoreApplication::processEvents();
+            QCOMPARE(previewed, scenario == "changed-during-dialog");
+            QCOMPARE(finished.size(), (scenario == "superseded" || scenario == "changed-during-dialog") ? 2 : 1);
+            QVERIFY(QDir(drive.path()).isEmpty());
+            return;
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), scenario == "previous-failure" ? 3 : 2, 5000);
+        if (scenario == "previous-failure") {
+            QVERIFY(!finished.first().first().toBool());
+            QVERIFY(finished.at(0).at(2).toULongLong() < finished.at(1).at(2).toULongLong());
+        }
+        QVERIFY(previewed);
+        QVERIFY(finished.last().first().toBool());
+        QVERIFY(QFileInfo::exists(drive.filePath("hakchi/games/snes-usa/.cloverkit-export.json")));
+        QVERIFY(action->isEnabled());
     }
 
     void recoveryDoesNotAdvertiseDisabledRefresh() {

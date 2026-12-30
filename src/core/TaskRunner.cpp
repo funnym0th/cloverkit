@@ -39,9 +39,10 @@ void TaskRunner::start(const QString& title, WorkFunc work) {
 
     cancelled_.store(false);
     running_.store(true);
+    const auto id = ++taskId_;
     emit started(title);
 
-    workerThread_ = QThread::create([this, work = std::move(work)]() {
+    workerThread_ = QThread::create([this, id, work = std::move(work)]() {
         TaskContext ctx(this);
         bool ok = false;
         QString summary;
@@ -56,7 +57,7 @@ void TaskRunner::start(const QString& title, WorkFunc work) {
             emit logMessage(QStringLiteral("Error: %1").arg(summary));
         }
         running_.store(false);
-        emit finished(ok, summary);
+        emit finished(ok, summary, id);
     });
 
     workerThread_->start();
