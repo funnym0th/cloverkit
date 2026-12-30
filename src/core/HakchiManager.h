@@ -69,6 +69,23 @@ struct ConsoleInfo {
     bool requiresRootfsUpdate() const;
 };
 
+// A write belongs to the exact SSH connection and model that the user approved.
+struct ConsoleSession {
+    quint64 sessionId;
+    ConsoleType console;
+
+    bool matches(const ConsoleInfo& current, quint64 onlineSessionId) const;
+    bool matchesPreview(const ConsoleInfo& current, quint64 onlineSessionId,
+                        ConsoleType libraryConsole) const {
+        return libraryConsole == console && matches(current, onlineSessionId);
+    }
+};
+
+struct RemoteConfigUpdate {
+    ConsoleSession session;
+    QMap<QString, QString> values;
+};
+
 class HakchiManager : public QObject {
     Q_OBJECT
 
@@ -92,7 +109,7 @@ public:
     bool showSplashScreen();
     void refreshMemoryStats();
     QMap<QString, QString> loadRemoteConfig();
-    void syncRemoteConfig(const QMap<QString, QString>& config, bool reboot = false);
+    void syncRemoteConfig(const RemoteConfigUpdate& update, bool reboot = false);
     QStringList getInstalledHmods();
     NandInfo queryNandInfo();
 

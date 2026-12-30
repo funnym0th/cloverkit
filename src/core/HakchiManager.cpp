@@ -1,4 +1,5 @@
 #include "core/HakchiManager.h"
+#include "core/TargetConsole.h"
 
 #include <QMutexLocker>
 #include <QRegularExpression>
@@ -29,6 +30,13 @@ int64_t MemoryStats::availableForGames(ConsoleType currentConsole, bool separate
         return storageFree + currentCol + nonMulti + extra;
     }
     return storageFree + std::max<int64_t>(0, allGamesSize);
+}
+
+bool ConsoleSession::matches(const ConsoleInfo& current, quint64 onlineSessionId) const {
+    return sessionId != 0 && sessionId == onlineSessionId && current.sshSessionId == sessionId
+        && current.state == ConnectionState::Online && current.canInteract && current.canSync
+        && !current.minimalMemboot && isTargetConsole(console)
+        && current.detectedConsole == console && systemCodeToConsoleType(current.systemCode) == console;
 }
 
 bool ConsoleInfo::requiresReflash() const {
@@ -164,7 +172,6 @@ void HakchiManager::onShellConnected() {
                 }
 
                 if (next.canInteract) {
-                    next.canSync = true;
                     next.systemCode =
                         sshShell_->executeSimple(QStringLiteral(R"(hakchi eval 'echo "$sftype-$sfregion"')"), 2000, true);
                     next.detectedConsole = systemCodeToConsoleType(next.systemCode);
@@ -188,6 +195,8 @@ void HakchiManager::onShellConnected() {
                         return;
                     }
                     next.memoryStats = fetchMemoryStats(next.remoteGameSyncPath);
+                    // Only publish sync readiness after the whole handshake succeeds.
+                    next.canSync = isTargetConsole(next.detectedConsole);
                 }
                 next.state = ConnectionState::Online;
             } else {
@@ -390,13 +399,19 @@ QMap<QString, QString> HakchiManager::loadRemoteConfig() {
     return fetchRemoteConfig(info().configPath);
 }
 
-void HakchiManager::syncRemoteConfig(const QMap<QString, QString>& config, bool reboot) {
-    if (!sshShell_->isOnline()) return;
+void HakchiManager::syncRemoteConfig(const RemoteConfigUpdate& update, bool reboot) {
+    if (!sshShell_->isOnline() || !update.session.matches(info(), sshShell_->sessionId())) {
+        throw shell::ShellException("Console connection changed or is not ready. Reopen Settings and retry.");
+    }
+    const auto pin = sshShell_->pinSession(update.session.sessionId);
+    const auto& config = update.values;
     const QByteArray payload = serializeRemoteConfig(config);
     sshShell_->execute(QStringLiteral("hakchi eval"), payload, nullptr, nullptr, 3000, true);
     {
         static const QRegularExpression validKeyRe(QStringLiteral("^[A-Za-z0-9_]+$"));
         QMutexLocker locker(&infoMutex_);
+        // A disconnect after the write must not update the next console's cache.
+        if (!update.session.matches(info_, sshShell_->sessionId())) return;
         for (auto it = config.cbegin(); it != config.cend(); ++it) {
             if (validKeyRe.match(it.key()).hasMatch()) {
                 info_.configValues.insert(it.key(), it.value());
