@@ -1,6 +1,7 @@
 #include "games/GameLibrary.h"
 #include "tasks/SyncTasks.h"
 #include "ui/GamesPage.h"
+#include <sys/stat.h>
 
 #include <QApplication>
 #include <QDragEnterEvent>
@@ -170,19 +171,53 @@ private slots:
         const QString fileA = createDummyRom(tmp, QStringLiteral("DropA.sfc"), '\x41');
         const QString fileB = createDummyRom(tmp, QStringLiteral("DropB.sfc"), '\x42');
 
-        auto makeDragEnter = [](const QMimeData* mime) {
+        auto makeDragEnter = [](const QMimeData* mime, Qt::DropActions actions = Qt::CopyAction) {
 #if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
-            return QDragEnterEvent(QPointF(10, 10), Qt::CopyAction, mime, Qt::LeftButton, Qt::NoModifier);
+            return QDragEnterEvent(QPointF(10, 10), actions, mime, Qt::LeftButton, Qt::NoModifier);
 #else
-            return QDragEnterEvent(QPoint(10, 10), Qt::CopyAction, mime, Qt::LeftButton, Qt::NoModifier);
+            return QDragEnterEvent(QPoint(10, 10), actions, mime, Qt::LeftButton, Qt::NoModifier);
 #endif
         };
+
+        {
+            QMimeData mime;
+            mime.setUrls({QUrl::fromLocalFile(fileA)});
+            for (const auto action : {Qt::MoveAction, Qt::LinkAction}) {
+                auto enter = makeDragEnter(&mime, action);
+                QApplication::sendEvent(&page, &enter);
+                QVERIFY(!enter.isAccepted());
+            }
+            const auto actions = Qt::MoveAction | Qt::CopyAction;
+            auto enter = makeDragEnter(&mime, actions);
+            QApplication::sendEvent(&page, &enter);
+            QVERIFY(enter.isAccepted());
+            QCOMPARE(enter.dropAction(), Qt::CopyAction);
+            QDropEvent drop(QPointF(10, 10), actions, &mime, Qt::LeftButton, Qt::ShiftModifier);
+            QApplication::sendEvent(&page, &drop);
+            QVERIFY(drop.isAccepted());
+            QCOMPARE(drop.dropAction(), Qt::CopyAction);
+            QCOMPARE(spy.count(), 1);
+            spy.clear();
+        }
+
+        const auto pipe = tmp.filePath("pipe.nes");
+        QCOMPARE(::mkfifo(QFile::encodeName(pipe).constData(), 0600), 0);
+        {
+            QMimeData mime;
+            mime.setUrls({QUrl::fromLocalFile(pipe), QUrl::fromLocalFile(tmp.path()),
+                          QUrl::fromLocalFile(tmp.filePath("missing.nes"))});
+            auto enter = makeDragEnter(&mime);
+            QApplication::sendEvent(&page, &enter);
+            QVERIFY(!enter.isAccepted());
+            QCOMPARE(spy.count(), 0);
+        }
 
         // 1. Idle + local files (+ non-local URL filtered out) -> accepted and emits local paths only
         {
             QMimeData mime;
             mime.setUrls({QUrl::fromLocalFile(fileA),
                           QUrl(QStringLiteral("https://example.com/ignored.sfc")),
+                          QUrl::fromLocalFile(pipe),
                           QUrl::fromLocalFile(fileB),
                           QUrl::fromLocalFile(fileA)});
 

@@ -30,6 +30,7 @@
 #include <QDir>
 #include <QEventLoop>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFontDatabase>
 #include <QFormLayout>
 #include <QFrame>
@@ -54,6 +55,7 @@
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <stdexcept>
 
 namespace hakchi::ui {
 
@@ -1915,6 +1917,9 @@ void MainWindow::importRomFiles(const QStringList& files, bool prevalidated) {
                                            .arg(QFileInfo(f).fileName()));
                          ctx.setProgress(i, total);
                          try {
+                             if (!QFileInfo(f).isFile()) {
+                                 throw std::runtime_error("Expected a regular file.");
+                             }
                              const auto entries = workerLib.importRomOrArchive(f, true, compressRoms);
                              for (const auto& entry : entries) {
                                  ctx.log(QStringLiteral("Added %1 (%2)").arg(entry.desktop.name, entry.code));

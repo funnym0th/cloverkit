@@ -12,6 +12,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -465,44 +466,37 @@ GamesPage::GamesPage(games::GameLibrary* library, QWidget* parent)
     rebuildList();
 }
 
+namespace {
+QStringList droppedFiles(const QDropEvent& event) {
+    QStringList paths;
+    if (!event.possibleActions().testFlag(Qt::CopyAction) || !event.mimeData()) return paths;
+    for (const auto& url : event.mimeData()->urls()) {
+        if (!url.isLocalFile()) continue;
+        const QString path = url.toLocalFile();
+        if (QFileInfo(path).isFile() && !paths.contains(path)) paths.append(path);
+    }
+    return paths;
+}
+} // namespace
+
 void GamesPage::dragEnterEvent(QDragEnterEvent* event) {
-    if (!event) return;
-    if (busy_ || !event->mimeData() || !event->mimeData()->hasUrls()) {
+    if (busy_ || droppedFiles(*event).isEmpty()) {
         event->ignore();
         return;
     }
-    for (const QUrl& url : event->mimeData()->urls()) {
-        if (url.isLocalFile()) {
-            const QString local = url.toLocalFile();
-            if (!local.isEmpty() && !QFileInfo(local).isDir()) {
-                event->acceptProposedAction();
-                return;
-            }
-        }
-    }
-    event->ignore();
+    // Import is asynchronous. Never authorize the source to remove its files.
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
 }
 
 void GamesPage::dropEvent(QDropEvent* event) {
-    if (!event) return;
-    if (busy_ || !event->mimeData() || !event->mimeData()->hasUrls()) {
-        event->ignore();
-        return;
-    }
-    QStringList paths;
-    for (const QUrl& url : event->mimeData()->urls()) {
-        if (url.isLocalFile()) {
-            const QString local = url.toLocalFile();
-            if (!local.isEmpty() && !QFileInfo(local).isDir() && !paths.contains(local)) {
-                paths.append(local);
-            }
-        }
-    }
+    const QStringList paths = busy_ ? QStringList{} : droppedFiles(*event);
     if (paths.isEmpty()) {
         event->ignore();
         return;
     }
-    event->acceptProposedAction();
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
     emit filesDropped(paths);
 }
 
