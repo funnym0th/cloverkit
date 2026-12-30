@@ -2384,10 +2384,39 @@ private slots:
         };
         for (const QString& rel : dirs) {
             QVERIFY(QDir().mkpath(uploadDir + QLatin1Char('/') + rel));
-            QFile f(uploadDir + QLatin1Char('/') + rel + QStringLiteral("/marker.desktop"));
+            const QString code = rel.section(QLatin1Char('/'), -1);
+            const QString base = uploadDir + QLatin1Char('/') + rel + QLatin1Char('/') + code;
+            QFile f(base + QStringLiteral(".desktop"));
             QVERIFY(f.open(QIODevice::WriteOnly));
-            f.write("x");
+            f.write("[Desktop Entry]\nExec=/bin/chmenu 001\nCode=" + code.toUtf8() + "\n");
+            QFile icon(base + QStringLiteral(".png"));
+            QVERIFY(icon.open(QIODevice::WriteOnly));
+            icon.write("icon");
         }
+
+        // Preserve unrelated names, mixed contents, foreign launchers and symlinked pages.
+        const QStringList protectedDirs = {
+            QStringLiteral("000/CLV-S-NOTES"), QStringLiteral("CLV-S-00003"),
+            QStringLiteral("other/CLV-S-00004"), QStringLiteral("000/CLV-S-00005"),
+            QStringLiteral("000/CLV-S-00006"), QStringLiteral("outside/CLV-S-00007")
+        };
+        QStringList protectedFiles;
+        for (const auto& rel : protectedDirs) {
+            const QString dir = uploadDir + QLatin1Char('/') + rel;
+            QVERIFY(QDir().mkpath(dir));
+            const QString code = rel.section(QLatin1Char('/'), -1);
+            QFile launcher(dir + QLatin1Char('/') + code + QStringLiteral(".desktop"));
+            QVERIFY(launcher.open(QIODevice::WriteOnly));
+            launcher.write(rel.endsWith(QStringLiteral("00006")) ? "Exec=/bin/custom\n" : "Exec=/bin/chmenu 001\n");
+            launcher.write("Code=" + code.toUtf8() + "\n");
+            protectedFiles << launcher.fileName();
+            if (rel.endsWith(QStringLiteral("00005"))) {
+                QFile extra(dir + QStringLiteral("/.keep"));
+                QVERIFY(extra.open(QIODevice::WriteOnly));
+                protectedFiles << extra.fileName();
+            }
+        }
+        QVERIFY(QFile::link(uploadDir + QStringLiteral("/outside"), uploadDir + QStringLiteral("/004")));
 
         QVector<SyncFileInfo> desired;
         SyncFileInfo f1;
@@ -2421,11 +2450,13 @@ private slots:
         QVERIFY(!QDir(uploadDir + QStringLiteral("/000/CLV-S-00002")).exists());
         QVERIFY(!QDir(uploadDir + QStringLiteral("/002")).exists());
         QVERIFY(!QDir(uploadDir + QStringLiteral("/003")).exists());
+        for (const auto& file : protectedFiles) QVERIFY2(QFile::exists(file), qPrintable(file));
 
         // Empty desired set removes all remaining CLV-S-* folders while leaving games untouched
         const QString clearAll = SyncTasks::buildStaleFolderCleanupScript(uploadDir, {});
         QCOMPARE(runSh({QStringLiteral("-n")}, clearAll.toUtf8()), 0);
         QCOMPARE(runSh({}, clearAll.toUtf8()), 0);
+        for (const auto& file : protectedFiles) QVERIFY2(QFile::exists(file), qPrintable(file));
         QVERIFY(!QDir(uploadDir + QStringLiteral("/000/CLV-S-00001")).exists());
         QVERIFY(!QDir(uploadDir + QStringLiteral("/001/CLV-S-00000")).exists());
         QVERIFY(QDir(uploadDir + QStringLiteral("/000/CLV-P-SAAAE")).exists());

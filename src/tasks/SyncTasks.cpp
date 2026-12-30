@@ -618,29 +618,41 @@ QString SyncTasks::buildStaleFolderCleanupScript(const QString& uploadPath,
     desiredFolders.sort();
 
     const QString escapedUploadPath = core::escapeShellArg(uploadPath);
-    if (desiredFolders.isEmpty()) {
-        return QStringLiteral(
-            "set -e\n"
-            "find %1 -mindepth 1 -maxdepth 2 -depth -name 'CLV-S-*' ! -name '*.*' -exec rm -rf {} +\n")
-            .arg(escapedUploadPath);
-    }
-
     QStringList escapedPatterns;
-    escapedPatterns.reserve(desiredFolders.size());
     for (const QString& key : desiredFolders) {
         escapedPatterns.push_back(core::escapeShellArg(key));
     }
-    return QStringLiteral(
-        "set -e\n"
-        "cd %1\n"
-        "find . -mindepth 1 -maxdepth 2 -depth -name 'CLV-S-*' ! -name '*.*' | while IFS= read -r p; do\n"
-        "    rel=\"${p#./}\"\n"
-        "    case \"$rel\" in\n"
-        "        %2) ;;\n"
-        "        *) rm -rf \"$p\" ;;\n"
-        "    esac\n"
-        "done\n")
-        .arg(escapedUploadPath, escapedPatterns.join(QLatin1Char('|')));
+    const QString keepDesired = escapedPatterns.isEmpty() ? QString()
+        : QStringLiteral("        case \"$path\" in %1) continue ;; esac\n")
+              .arg(escapedPatterns.join(QLatin1Char('|')));
+
+    // Never recurse or follow symlinks. Only remove a matching chmenu launcher
+    // and its optional icons when the directory contains nothing else.
+    return QStringLiteral(R"sh(set -e
+cd %1
+for page in [0-9][0-9][0-9]; do
+    [ -d "$page" ] && [ ! -L "$page" ] || continue
+    for path in "$page"/CLV-S-[0-9][0-9][0-9][0-9][0-9]; do
+        [ -d "$path" ] && [ ! -L "$path" ] || continue
+%2        code="${path##*/}"
+        launcher="$path/$code.desktop"
+        [ -f "$launcher" ] && [ ! -L "$launcher" ] || continue
+        grep -qx "Code=$code" "$launcher" || continue
+        grep -qx 'Exec=/bin/chmenu [0-9][0-9][0-9]' "$launcher" || continue
+        for file in "$path"/* "$path"/.*; do
+            [ ! -L "$file" ] || continue 2
+            [ -e "$file" ] || continue
+            case "${file##*/}" in
+                .|..) continue ;;
+                "$code.desktop"|"$code.png"|"${code}_small.png") [ -f "$file" ] || continue 2 ;;
+                *) continue 2 ;;
+            esac
+        done
+        rm -f "$launcher" "$path/$code.png" "$path/${code}_small.png"
+        rmdir "$path"
+    done
+done
+)sh").arg(escapedUploadPath, keepDesired);
 }
 
 QSet<QString> SyncTasks::listRemoteGameCodes(core::HakchiManager* mgr) {
