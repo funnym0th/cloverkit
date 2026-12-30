@@ -4,6 +4,7 @@
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QGridLayout>
+#include <QGroupBox>
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QLabel>
@@ -156,31 +157,35 @@ SettingsDialog::SettingsDialog(const AppSettings& current,
     auto* consoleTab = new QWidget(tabs);
     auto* consoleLayout = new QVBoxLayout(consoleTab);
     consoleLayout->setContentsMargins(16, 14, 16, 14);
-    consoleLayout->setSpacing(10);
+    consoleLayout->setSpacing(12);
 
     if (!consoleOnline_) {
         auto* offlineLbl = new QLabel(QStringLiteral("Connect a console to edit console settings."), consoleTab);
-        offlineLbl->setEnabled(false);
         consoleLayout->addWidget(offlineLbl);
     }
 
-    auto* cForm = new QFormLayout();
-    cForm->setHorizontalSpacing(16);
-    cForm->setVerticalSpacing(8);
-    cForm->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    auto* cFormHolder = new QWidget(consoleTab);
+    auto* holderLayout = new QVBoxLayout(cFormHolder);
+    holderLayout->setContentsMargins(0, 0, 0, 0);
+    holderLayout->setSpacing(12);
 
     const QString homeCombo = consoleConfig.value(QStringLiteral("clovercon_home_combination"), QStringLiteral("0x0024"));
     const bool resetEnabled = consoleOnline_ && (homeCombo.compare(QStringLiteral("0x7FFF"), Qt::CaseInsensitive) != 0);
     const uint16_t initialMask = resetEnabled ? parseResetCombo(homeCombo) : 0u;
 
-    resetHackCheck_ = new QCheckBox(QStringLiteral("Controller shortcut to return to menu"), consoleTab);
+    auto* shortcutGroup = new QGroupBox(QStringLiteral("Menu Shortcut"), cFormHolder);
+    auto* shortcutLayout = new QVBoxLayout(shortcutGroup);
+    shortcutLayout->setContentsMargins(12, 10, 12, 10);
+    shortcutLayout->setSpacing(8);
+
+    resetHackCheck_ = new QCheckBox(QStringLiteral("Controller shortcut to return to menu"), shortcutGroup);
     resetHackCheck_->setChecked(resetEnabled);
 
-    resetComboGrid_ = new QWidget(consoleTab);
+    resetComboGrid_ = new QWidget(shortcutGroup);
     auto* grid = new QGridLayout(resetComboGrid_);
-    grid->setContentsMargins(0, 0, 0, 0);
-    grid->setHorizontalSpacing(10);
-    grid->setVerticalSpacing(4);
+    grid->setContentsMargins(20, 0, 0, 0);
+    grid->setHorizontalSpacing(14);
+    grid->setVerticalSpacing(6);
 
     // Exact bitmask from Hakchi2-CE SelectSnesButtonsForm.cs
     struct BtnDef { const char* label; uint16_t bit; int row; int col; };
@@ -198,16 +203,27 @@ SettingsDialog::SettingsDialog(const AppSettings& current,
     resetComboGrid_->setEnabled(resetEnabled);
     connect(resetHackCheck_, &QCheckBox::toggled, resetComboGrid_, &QWidget::setEnabled);
 
-    disableArmetCheck_ = new QCheckBox(QStringLiteral("Disable epilepsy protection"), consoleTab);
+    shortcutLayout->addWidget(resetHackCheck_);
+    shortcutLayout->addWidget(resetComboGrid_);
+    holderLayout->addWidget(shortcutGroup);
+
+    auto* behaviorGroup = new QGroupBox(QStringLiteral("Controller && Display"), cFormHolder);
+    auto* bForm = new QFormLayout(behaviorGroup);
+    bForm->setContentsMargins(12, 10, 12, 10);
+    bForm->setHorizontalSpacing(16);
+    bForm->setVerticalSpacing(8);
+    bForm->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+
+    disableArmetCheck_ = new QCheckBox(QStringLiteral("Disable epilepsy protection"), behaviorGroup);
     disableArmetCheck_->setChecked(consoleConfig.value(QStringLiteral("disable_armet")) == QStringLiteral("y"));
 
-    autofireCheck_ = new QCheckBox(QStringLiteral("Enable controller autofire"), consoleTab);
+    autofireCheck_ = new QCheckBox(QStringLiteral("Enable controller autofire"), behaviorGroup);
     autofireCheck_->setChecked(consoleConfig.value(QStringLiteral("clovercon_autofire")) == QStringLiteral("1"));
 
-    autofireXyCheck_ = new QCheckBox(QStringLiteral("Autofire on X/Y buttons"), consoleTab);
+    autofireXyCheck_ = new QCheckBox(QStringLiteral("Autofire on X/Y buttons"), behaviorGroup);
     autofireXyCheck_->setChecked(consoleConfig.value(QStringLiteral("clovercon_autofire_xy")) == QStringLiteral("1"));
 
-    autofireIntervalSpin_ = new QSpinBox(consoleTab);
+    autofireIntervalSpin_ = new QSpinBox(behaviorGroup);
     autofireIntervalSpin_->setRange(1, 60);
     bool okInterval = false;
     const int intervalVal = consoleConfig.value(QStringLiteral("clovercon_autofire_interval")).toInt(&okInterval);
@@ -215,26 +231,32 @@ SettingsDialog::SettingsDialog(const AppSettings& current,
     autofireIntervalSpin_->setEnabled(autofireCheck_->isChecked());
     connect(autofireCheck_, &QCheckBox::toggled, autofireIntervalSpin_, &QWidget::setEnabled);
 
-    fcStartCheck_ = new QCheckBox(QStringLiteral("Use Up + A + B on Controller 2 as Start (Famicom)"), consoleTab);
+    fcStartCheck_ = new QCheckBox(QStringLiteral("Use Up + A + B on Controller 2 as Start (Famicom)"), behaviorGroup);
     fcStartCheck_->setChecked(consoleConfig.value(QStringLiteral("clovercon_fc_start")) == QStringLiteral("1"));
 
-    snesArgsEdit_ = new QLineEdit(consoleConfig.value(QStringLiteral("snes_extra_args")), consoleTab);
-    nesArgsEdit_ = new QLineEdit(consoleConfig.value(QStringLiteral("nes_extra_args")), consoleTab);
-    retroarchArgsEdit_ = new QLineEdit(consoleConfig.value(QStringLiteral("retroarch_extra_args")), consoleTab);
+    bForm->addRow(QString(), disableArmetCheck_);
+    bForm->addRow(QString(), autofireCheck_);
+    bForm->addRow(QString(), autofireXyCheck_);
+    bForm->addRow(QStringLiteral("Autofire interval (frames):"), autofireIntervalSpin_);
+    bForm->addRow(QString(), fcStartCheck_);
+    holderLayout->addWidget(behaviorGroup);
 
-    cForm->addRow(QString(), resetHackCheck_);
-    cForm->addRow(QStringLiteral("Reset shortcut:"), resetComboGrid_);
-    cForm->addRow(QString(), disableArmetCheck_);
-    cForm->addRow(QString(), autofireCheck_);
-    cForm->addRow(QString(), autofireXyCheck_);
-    cForm->addRow(QStringLiteral("Autofire interval (frames):"), autofireIntervalSpin_);
-    cForm->addRow(QString(), fcStartCheck_);
-    cForm->addRow(QStringLiteral("SNES extra args:"), snesArgsEdit_);
-    cForm->addRow(QStringLiteral("NES extra args:"), nesArgsEdit_);
-    cForm->addRow(QStringLiteral("RetroArch extra args:"), retroarchArgsEdit_);
+    auto* argsGroup = new QGroupBox(QStringLiteral("Extra Command-Line Arguments"), cFormHolder);
+    auto* aForm = new QFormLayout(argsGroup);
+    aForm->setContentsMargins(12, 10, 12, 10);
+    aForm->setHorizontalSpacing(16);
+    aForm->setVerticalSpacing(8);
+    aForm->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
 
-    auto* cFormHolder = new QWidget(consoleTab);
-    cFormHolder->setLayout(cForm);
+    snesArgsEdit_ = new QLineEdit(consoleConfig.value(QStringLiteral("snes_extra_args")), argsGroup);
+    nesArgsEdit_ = new QLineEdit(consoleConfig.value(QStringLiteral("nes_extra_args")), argsGroup);
+    retroarchArgsEdit_ = new QLineEdit(consoleConfig.value(QStringLiteral("retroarch_extra_args")), argsGroup);
+
+    aForm->addRow(QStringLiteral("SNES:"), snesArgsEdit_);
+    aForm->addRow(QStringLiteral("NES:"), nesArgsEdit_);
+    aForm->addRow(QStringLiteral("RetroArch:"), retroarchArgsEdit_);
+    holderLayout->addWidget(argsGroup);
+
     cFormHolder->setEnabled(consoleOnline_);
     consoleLayout->addWidget(cFormHolder);
     consoleLayout->addStretch(1);
