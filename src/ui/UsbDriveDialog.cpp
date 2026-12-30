@@ -1718,7 +1718,8 @@ void UsbDriveDialog::importFiles(const QStringList& files) {
             try {
                 const QString targetFolder = pickTargetFolderForImport(baseDir, maxPerFolder);
                 auto& workerLib = getWorkerLib(targetFolder);
-                const auto importedEntries = workerLib.importRomOrArchive(f, true, autoCompress);
+                const auto importedEntries = workerLib.importRomOrArchive(
+                    f, true, autoCompress, [&cancelled] { return cancelled.load(); });
 
                 if (maxPerFolder > 0
                     && importedEntries.size() > 1
@@ -1742,6 +1743,7 @@ void UsbDriveDialog::importFiles(const QStringList& files) {
                     }
                 }
             } catch (const std::exception& ex) {
+                if (cancelled.load()) break;
                 errors.append(
                     QStringLiteral("%1: %2").arg(QFileInfo(f).fileName(), QString::fromUtf8(ex.what())));
             }
@@ -1885,8 +1887,10 @@ void UsbDriveDialog::runCompressOperation(const QVector<SelectedGameRef>& target
 
             auto& wlib = getWorkerLib(ref.folderPath);
             QString err;
-            const bool ok = compress ? wlib.compressGame(ref.code, &err)
-                                     : wlib.decompressGame(ref.code, &err);
+            const auto cancel = [&cancelled] { return cancelled.load(); };
+            const bool ok = compress ? wlib.compressGame(ref.code, &err, cancel)
+                                     : wlib.decompressGame(ref.code, &err, cancel);
+            if (!ok && cancelled.load()) break;
             if (!ok) {
                 errors.append(QStringLiteral("%1: %2").arg(
                     ref.code, err.isEmpty() ? QStringLiteral("Operation failed.") : err));
