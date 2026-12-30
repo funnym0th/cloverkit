@@ -8,6 +8,7 @@
 #include "tasks/KernelTasks.h"
 #include "tasks/ModTasks.h"
 #include "tasks/SyncTasks.h"
+#include "tasks/UsbExport.h"
 #include "ui/AboutDialog.h"
 #include "ui/ControllerBridgeDialog.h"
 #include "ui/DesktopNotify.h"
@@ -164,7 +165,7 @@ void MainWindow::setupActions() {
 
     exportGamesAction_ = new QAction(QIcon::fromTheme(QStringLiteral("document-export-symbolic"),
                                                       QIcon::fromTheme(QStringLiteral("document-export"))),
-                                     QStringLiteral("E&xport Games..."), this);
+                                     QStringLiteral("E&xport to USB..."), this);
     connect(exportGamesAction_, &QAction::triggered, this, &MainWindow::onExportGamesClicked);
 
     quitAction_ = new QAction(QIcon::fromTheme(QStringLiteral("application-exit-symbolic"),
@@ -381,7 +382,7 @@ void MainWindow::setupMenus() {
     fileMenu->addAction(exportGamesAction_);
     fileMenu->addSeparator();
     fileMenu->addAction(quitAction_);
-    sshOnlineActions_ << syncGamesAction_ << exportGamesAction_;
+    sshOnlineActions_ << syncGamesAction_;
 
     auto* kernelMenu = menuBar()->addMenu(QStringLiteral("&Kernel"));
     kernelMenu->addAction(installKernelAction_);
@@ -864,6 +865,7 @@ void MainWindow::updateActionStates() {
 
     // Tier 1: Always enabled when idle (offline / FEL-capable / local tools)
     addGamesAction_->setEnabled(!busy);
+    exportGamesAction_->setEnabled(!busy);
     addCustomAppAction_->setEnabled(!busy);
     fetchMissingArtAction_->setEnabled(!busy);
     quitAction_->setEnabled(!busy);
@@ -989,6 +991,7 @@ void MainWindow::runAsyncTask(const QString& title,
 }
 
 void MainWindow::onTaskStarted(const QString& title) {
+    pendingUsbExport_.reset();
     currentTaskStatus_ = title;
     statusTextLabel_->setText(title);
     taskProgressBar_->setRange(0, 0);
@@ -1025,7 +1028,11 @@ void MainWindow::onTaskProgressChanged(qint64 current, qint64 total) {
     }
 }
 
-void MainWindow::onTaskFinished(bool success, const QString& summary) {
+void MainWindow::onTaskFinished(bool success, const QString& summary, quint64 taskId) {
+    // A worker can finish before the GUI processes its completion. Never
+    // consume a newer task's preview or reset its progress controls.
+    if (taskId != taskRunner_->currentTaskId()) return;
+    auto preview = std::move(pendingUsbExport_);
     taskProgressBar_->hide();
     taskCancelBtn_->hide();
     updateActionStates();
@@ -1055,6 +1062,12 @@ void MainWindow::onTaskFinished(bool success, const QString& summary) {
             statusTextLabel_->setText(connectionStatusText_);
         }
     });
+
+    if (preview && success && !taskRunner_->isCancelled()) {
+        QTimer::singleShot(0, this, [this, taskId, preview] {
+            showUsbExportPreview(taskId, preview);
+        });
+    }
 
     if (pendingKernelFlashIsReset_.has_value() && !taskRunner_->isRunning()) {
         const bool isReset = *pendingKernelFlashIsReset_;
@@ -2316,40 +2329,88 @@ void MainWindow::onSyncGamesClicked() {
 }
 
 void MainWindow::onExportGamesClicked() {
-    if (!WaitingConsoleDialog::waitForConsole(manager_, WaitingConsoleDialog::Mode::SshOnline, this)) {
-        return;
-    }
-    if (!ensureTargetConsoleSelected(QStringLiteral("exporting games"))) {
-        return;
-    }
-    QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("Export Games to Folder"), QDir::homePath());
-    if (dir.isEmpty()) return;
+    if (taskRunner_->isRunning() || !ensureTargetConsoleSelected(QStringLiteral("exporting games"))) return;
+    const QString dir = QFileDialog::getExistingDirectory(
+        this, QStringLiteral("Select USB Drive Root Folder"), QDir::homePath());
+    if (dir.isEmpty() || taskRunner_->isRunning()) return;
 
-    const bool online = (manager_->info().state == core::ConnectionState::Online);
-    const auto consoleType = core::effectiveWorkspaceConsole(
-        online, manager_->info().detectedConsole, settings_.targetConsole);
-
+    const auto target = library_->consoleType();
+    const QString libDir = library_->libraryDir();
     tasks::SyncOptions opts;
     opts.maxGamesPerFolder = settings_.maxGamesPerFolder;
-    opts.separateGameStorage = true;
-    opts.linkedExport = false;
-    opts.customFolders.load(
-        games::FolderStructure::pathForLibrary(library_->libraryDir(), consoleType));
+    const auto folders = games::FolderStructure::pathForLibrary(libDir, target);
+    if (QFileInfo::exists(folders) && !opts.customFolders.load(folders)) {
+        QMessageBox::warning(this, QStringLiteral("USB Export"), QStringLiteral("Cannot read the folder layout."));
+        return;
+    }
+    QSet<QString> checked;
+    for (const auto& game : library_->games()) {
+        if (!game.isOriginal && game.selected && !library_->isPendingDelete(game.code)) checked.insert(game.code);
+    }
 
-    library_->saveSelectionState();
-    const QString libDir = library_->libraryDir();
+    auto plan = std::make_shared<tasks::UsbExportPlan>();
+    runAsyncTask(QStringLiteral("Checking USB export..."), [plan, dir, libDir, target, checked, opts](core::TaskContext& ctx) {
+        *plan = tasks::previewLibraryExport(dir, target, libDir, checked, opts, ctx);
+        return true;
+    }, TaskCancelPolicy::ReadOnly, QString());
+    // start() emits started synchronously, finished is queued to the GUI.
+    pendingUsbExport_ = std::move(plan);
+}
 
-    runAsyncTask(QStringLiteral("Exporting games..."), [dir, opts, libDir, consoleType](core::TaskContext& ctx) {
-        games::GameLibrary exportLib(games::LibraryRole::PcLibrary, libDir);
-        if (consoleType != exportLib.consoleType()) {
-            exportLib.setConsoleType(consoleType);
-        } else {
-            exportLib.reload();
+void MainWindow::showUsbExportPreview(quint64 taskId, std::shared_ptr<const tasks::UsbExportPlan> plan) {
+    // Each modal dialog runs a nested event loop. A new task can start and
+    // finish inside it, so recheck the sequence even when the runner is idle.
+    const auto stillCurrent = [this, taskId, &plan] {
+        if (closingAfterCancel_ || !isVisible() || taskRunner_->isCancelled()) return false;
+        if (taskRunner_->currentTaskId() != taskId || taskRunner_->isRunning()
+            || library_->consoleType() != plan->target) {
+            onLogMessage(QStringLiteral("Workspace changed. Preview USB export again."));
+            return false;
         }
-        return tasks::SyncTasks::exportToDirectory(exportLib, dir, ctx, opts);
-    },
-    TaskCancelPolicy::FileOperation,
-    QStringLiteral("Stopping export now will leave an incomplete set of games in the destination folder."));
+        return true;
+    };
+    if (!stillCurrent()) return;
+    QMessageBox box(QMessageBox::Question, QStringLiteral("Preview USB Export"),
+        QStringLiteral("%1\n%2\n\nFiles to add: %3\nUpdate: %4\nRemove: %5\n"
+                       "Adopt identical files: %6\nConflicts: %7\n\nCopy %8 with %9 available.")
+            .arg(core::consoleTypeDisplayName(plan->target), plan->base)
+            .arg(plan->additions.size()).arg(plan->updates.size()).arg(plan->removals.size())
+            .arg(plan->adopted.size()).arg(plan->conflicts.size())
+            .arg(formatTransferBytes(plan->bytesToCopy), formatTransferBytes(plan->available)),
+        QMessageBox::Apply | QMessageBox::Cancel, this);
+    box.setTextFormat(Qt::PlainText);
+    box.setDefaultButton(QMessageBox::Cancel);
+    QStringList details;
+    for (const auto& path : plan->additions) details << QStringLiteral("Add %1").arg(path);
+    for (const auto& path : plan->updates) details << QStringLiteral("Update %1").arg(path);
+    for (const auto& path : plan->removals) details << QStringLiteral("Remove %1").arg(path);
+    for (const auto& path : plan->adopted) details << QStringLiteral("Adopt %1").arg(path);
+    if (!details.isEmpty()) box.setDetailedText(details.join('\n'));
+    QStringList notes{QStringLiteral("Filesystem: %1").arg(plan->filesystem)};
+    if (!plan->compatibilityWarning.isEmpty()) notes << plan->compatibilityWarning;
+    if (!plan->journal.isEmpty()) notes << QStringLiteral("Resuming an interrupted export.");
+    box.setInformativeText(notes.join('\n'));
+    if (box.exec() != QMessageBox::Apply || !stillCurrent()) return;
+    if (!plan->conflicts.isEmpty()) {
+        QStringList conflicts;
+        for (const auto& path : plan->conflicts) {
+            conflicts << (plan->desired.contains(path) ? QStringLiteral("Replace %1")
+                                                     : QStringLiteral("Delete %1")).arg(path);
+        }
+        QMessageBox warning(QMessageBox::Warning, QStringLiteral("USB File Conflicts"),
+            QStringLiteral("%1 modified or unrecognized file(s) will be replaced or deleted. "
+                           "Review the details before allowing these changes.").arg(conflicts.size()),
+            QMessageBox::Yes | QMessageBox::Cancel, this);
+        warning.setDetailedText(conflicts.join('\n'));
+        warning.setTextFormat(Qt::PlainText);
+        warning.setDefaultButton(QMessageBox::Cancel);
+        if (warning.exec() != QMessageBox::Yes || !stillCurrent()) return;
+    }
+    runAsyncTask(QStringLiteral("Exporting games to USB..."), [plan](core::TaskContext& ctx) {
+        tasks::applyUsbExport(*plan, true, ctx);
+        return true;
+    }, TaskCancelPolicy::FileOperation,
+    QStringLiteral("Completed files will remain on the drive. Export again to finish."));
 }
 
 void MainWindow::promptConsoleImportAndContinue(const QString& libDir,

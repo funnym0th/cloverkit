@@ -1,3 +1,5 @@
+#include "tasks/UsbLayout.h"
+#include "tasks/UsbVolume.h"
 #include "ui/UsbDriveDialog.h"
 #include "ui/CoverSearchDialog.h"
 #include "ui/DesktopNotify.h"
@@ -41,6 +43,8 @@
 namespace hakchi::ui {
 
 namespace {
+using tasks::listNumberedFoldersSorted;
+using tasks::resolveUsbGamesBaseDir;
 
 constexpr int kColName = 0;
 constexpr int kColPlatform = 1;
@@ -156,14 +160,6 @@ QString formatBytes(int64_t bytes) {
     return QLocale::system().formattedDataSize(bytes, precision, QLocale::DataSizeTraditionalFormat);
 }
 
-bool isNumberedFolderName(const QString& name) {
-    if (name.size() < 3) return false;
-    for (QChar ch : name) {
-        if (!ch.isDigit()) return false;
-    }
-    return true;
-}
-
 bool isMenuNavigationEntry(const games::GameEntry& entry) {
     return entry.code.startsWith(QStringLiteral("CLV-S-"))
            || entry.desktop.exec.trimmed().startsWith(QStringLiteral("/bin/chmenu"));
@@ -174,26 +170,6 @@ int countClvDirs(const QString& folderPath) {
     if (!dir.exists()) return 0;
     return static_cast<int>(
         dir.entryList({QStringLiteral("CLV-*")}, QDir::Dirs | QDir::NoDotAndDotDot).size());
-}
-
-QStringList listNumberedFoldersSorted(const QString& baseDir) {
-    QDir dir(baseDir);
-    if (!dir.exists()) return {};
-    QStringList names;
-    const auto subdirs = dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
-    for (const QFileInfo& fi : subdirs) {
-        const QString name = fi.fileName();
-        if (isNumberedFolderName(name)) {
-            names.append(name);
-        }
-    }
-    std::sort(names.begin(), names.end(), [](const QString& a, const QString& b) {
-        const int ai = a.toInt();
-        const int bi = b.toInt();
-        if (ai != bi) return ai < bi;
-        return a < b;
-    });
-    return names;
 }
 
 QString pickTargetFolderForImport(const QString& baseDir, int maxGamesPerFolder) {
@@ -216,40 +192,6 @@ QString pickTargetFolderForImport(const QString& baseDir, int maxGamesPerFolder)
     const QString fallback = QDir(baseDir).filePath(QStringLiteral("000"));
     QDir().mkpath(fallback);
     return fallback;
-}
-
-QString resolveUsbGamesBaseDir(const QString& usbRoot) {
-    const QString rawGamesDir = QDir(usbRoot).filePath(QStringLiteral("hakchi/games"));
-    QDir rawDir(rawGamesDir);
-    if (!rawDir.exists()) {
-        return rawGamesDir;
-    }
-
-    if (!listNumberedFoldersSorted(rawGamesDir).isEmpty()
-        || !rawDir.entryList({QStringLiteral("CLV-*")}, QDir::Dirs | QDir::NoDotAndDotDot).isEmpty()) {
-        return rawGamesDir;
-    }
-
-    QStringList separateSysBases;
-    const auto subdirs = rawDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
-    for (const QFileInfo& sub : subdirs) {
-        const QString name = sub.fileName();
-        if (name.startsWith(QLatin1Char('.'))
-            || name.startsWith(QStringLiteral("CLV-"))
-            || isNumberedFolderName(name)) {
-            continue;
-        }
-        const QString subPath = sub.absoluteFilePath();
-        if (!listNumberedFoldersSorted(subPath).isEmpty()
-            || !QDir(subPath).entryList({QStringLiteral("CLV-*")}, QDir::Dirs | QDir::NoDotAndDotDot).isEmpty()) {
-            separateSysBases.append(subPath);
-        }
-    }
-
-    if (separateSysBases.size() == 1) {
-        return separateSysBases.first();
-    }
-    return rawGamesDir;
 }
 
 bool isCandidateRemovableVolume(const QStorageInfo& vol) {
@@ -850,7 +792,7 @@ void UsbDriveDialog::refreshDriveList(const QString& preferredRoot) {
     QSet<QString> seenPaths;
 
     for (const QStorageInfo& vol : QStorageInfo::mountedVolumes()) {
-        if (!isCandidateRemovableVolume(vol)) continue;
+        if (!isCandidateRemovableVolume(vol) || !tasks::inspectUsbVolume(vol.rootPath()).error.isEmpty()) continue;
         const QString rootPath = QDir::cleanPath(vol.rootPath());
         if (rootPath.isEmpty() || seenPaths.contains(rootPath)) continue;
         seenPaths.insert(rootPath);
@@ -864,7 +806,7 @@ void UsbDriveDialog::refreshDriveList(const QString& preferredRoot) {
 
     for (qsizetype i = customDriveRoots_.size() - 1; i >= 0; --i) {
         const QString customPath = QDir::cleanPath(customDriveRoots_[i]);
-        if (customPath.isEmpty() || !QDir(customPath).exists()) {
+        if (customPath.isEmpty() || !tasks::inspectUsbVolume(customPath).error.isEmpty()) {
             customDriveRoots_.removeAt(i);
             continue;
         }
@@ -959,6 +901,11 @@ void UsbDriveDialog::onBrowseDrive() {
     if (chosen.isEmpty()) return;
 
     const QString cleanRoot = QDir::cleanPath(chosen);
+    const auto volume = tasks::inspectUsbVolume(cleanRoot);
+    if (!volume.error.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("USB Drive Manager"), volume.error);
+        return;
+    }
     const QString baseDir = resolveUsbGamesBaseDir(cleanRoot);
     const QString default000 = QDir(baseDir).filePath(QStringLiteral("000"));
     if (!QDir().mkpath(default000)) {
@@ -975,7 +922,7 @@ void UsbDriveDialog::onBrowseDrive() {
 
 bool UsbDriveDialog::selectDriveRoot(const QString& usbRoot, bool createIfMissing) {
     const QString cleanRoot = QDir::cleanPath(usbRoot);
-    if (cleanRoot.isEmpty() || !QDir(cleanRoot).exists()) {
+    if (cleanRoot.isEmpty() || !tasks::inspectUsbVolume(cleanRoot).error.isEmpty()) {
         return false;
     }
 

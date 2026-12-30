@@ -18,7 +18,6 @@ namespace hakchi::tasks {
 struct SyncOptions {
     int maxGamesPerFolder = 30; // 0 = no folder splitting
     bool separateGameStorage = true;
-    bool linkedExport = false;
     games::FolderStructure customFolders; // When customFolders.enabled == true, overrides automatic splitting
 };
 
@@ -198,12 +197,6 @@ public:
     static bool removeGameFromConsole(core::HakchiManager* mgr,
                                       const QString& gameCode,
                                       core::TaskContext& ctx);
-
-    // Differential USB-HOST export to a mounted folder/drive
-    static bool exportToDirectory(const games::GameLibrary& library,
-                                  const QString& exportRootDir,
-                                  core::TaskContext& ctx,
-                                  const SyncOptions& opts = {});
 };
 
 } // namespace hakchi::tasks

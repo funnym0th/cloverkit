@@ -36,6 +36,8 @@ public:
     void start(const QString& title, WorkFunc work);
     void cancel();
     void wait();
+    // Owner-thread sequence number, also carried by queued completions.
+    quint64 currentTaskId() const { return taskId_; }
     bool isRunning() const { return running_.load(); }
     bool isCancelled() const { return cancelled_.load(); }
 
@@ -44,11 +46,12 @@ signals:
     void statusChanged(const QString& status);
     void progressChanged(qint64 current, qint64 total);
     void logMessage(const QString& msg);
-    void finished(bool success, const QString& summary);
+    void finished(bool success, const QString& summary, quint64 taskId);
 
 private:
     friend class TaskContext;
 
+    quint64 taskId_ = 0;
     QThread* workerThread_ = nullptr;
     std::atomic<bool> running_{false};
     std::atomic<bool> cancelled_{false};

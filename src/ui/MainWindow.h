@@ -20,9 +20,12 @@
 #include <QTabWidget>
 #include <QToolBar>
 #include <QToolButton>
+#include <memory>
 #include <optional>
 
 class QMenu;
+
+namespace hakchi::tasks { struct UsbExportPlan; }
 
 namespace hakchi::ui {
 
@@ -43,7 +46,7 @@ private slots:
     void onTaskStarted(const QString& title);
     void onTaskStatusChanged(const QString& status);
     void onTaskProgressChanged(qint64 current, qint64 total);
-    void onTaskFinished(bool success, const QString& summary);
+    void onTaskFinished(bool success, const QString& summary, quint64 taskId);
 
     void onRefreshClicked();
     void onRefreshModsClicked();
@@ -129,6 +132,7 @@ private:
     void onCompressGamesRequested(const QStringList& codes, bool compress);
     void importRomFiles(const QStringList& files, bool prevalidated = false);
     void fetchMissingArtForCodes(const QStringList& filterCodes);
+    void showUsbExportPreview(quint64 taskId, std::shared_ptr<const tasks::UsbExportPlan> plan);
     void runAsyncTask(const QString& title,
                       core::TaskRunner::WorkFunc work,
                       TaskCancelPolicy policy = TaskCancelPolicy::FileOperation,
@@ -225,6 +229,7 @@ private:
         QSet<QString> remoteCodes;
         bool listedOk = false;
     };
+    std::shared_ptr<const tasks::UsbExportPlan> pendingUsbExport_;
     std::optional<PendingKernelPrompt> pendingKernelPrompt_;
     std::optional<PendingManualKernelCheck> pendingManualKernelCheck_;
     std::optional<PendingConsoleImportPrompt> pendingConsoleImportPrompt_;
