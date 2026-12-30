@@ -30,6 +30,7 @@
 #include <QDir>
 #include <QEventLoop>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFontDatabase>
 #include <QFormLayout>
 #include <QFrame>
@@ -54,6 +55,7 @@
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <stdexcept>
 
 namespace hakchi::ui {
 
@@ -124,7 +126,6 @@ MainWindow::MainWindow(QWidget* parent)
     connect(taskRunner_, &core::TaskRunner::finished, this, &MainWindow::onTaskFinished);
 
     onConsoleInfoUpdated(manager_->info());
-    manager_->startMonitoring();
 
     if (library_->isDeletionStateBusy() || library_->isDeletionStateDamaged()) {
         QTimer::singleShot(0, this, [this]() { promptDamagedDeletionState(false); });
@@ -380,7 +381,7 @@ void MainWindow::setupMenus() {
     fileMenu->addAction(exportGamesAction_);
     fileMenu->addSeparator();
     fileMenu->addAction(quitAction_);
-    sshOnlineActions_ << addGamesAction_ << addCustomAppAction_ << syncGamesAction_ << exportGamesAction_;
+    sshOnlineActions_ << syncGamesAction_ << exportGamesAction_;
 
     auto* kernelMenu = menuBar()->addMenu(QStringLiteral("&Kernel"));
     kernelMenu->addAction(installKernelAction_);
@@ -473,7 +474,6 @@ void MainWindow::setupMenus() {
             if (gamesPage_) gamesPage_->setSortMode(mode);
         });
     }
-    registerMenuGroup(sortMenu, sshOnlineMenus_, sshOnlineActions_);
     viewMenu->addSeparator();
 
     auto* toolsMenu = menuBar()->addMenu(QStringLiteral("&Tools"));
@@ -508,7 +508,7 @@ void MainWindow::setupMenus() {
     toolsMenu->addSeparator();
     toolsMenu->addAction(settingsAction_);
 
-    sshOnlineActions_ << saveStateManagerAction_ << fetchMissingArtAction_
+    sshOnlineActions_ << saveStateManagerAction_
                       << importFromConsoleAct << screenshotAction_
                       << controllerBridgeAction_ << switchFirmwareAction_;
     sshAnyActions_ << openShellAction_ << openFilesAction_ << saveDmesgAction_
@@ -538,61 +538,7 @@ void MainWindow::setupToolBar() {
 }
 
 void MainWindow::setupCentralUi() {
-    rootStack_ = new QStackedWidget(this);
-
-    // Page 0: Disconnected startup screen
-    auto* startupPage = new QWidget(rootStack_);
-    auto* startupLayout = new QVBoxLayout(startupPage);
-    startupLayout->setContentsMargins(32, 32, 32, 32);
-    startupLayout->setSpacing(10);
-    startupLayout->addStretch(1);
-
-    auto* discIcon = new QLabel(startupPage);
-    discIcon->setAlignment(Qt::AlignCenter);
-    discIcon->setPixmap(QIcon::fromTheme(QStringLiteral("network-disconnect-symbolic")).pixmap(48, 48));
-
-    auto* discTitle = new QLabel(QStringLiteral("No console connected"), startupPage);
-    discTitle->setAlignment(Qt::AlignCenter);
-    QFont tf = discTitle->font();
-    tf.setBold(true);
-    tf.setPointSize(tf.pointSize() + 3);
-    discTitle->setFont(tf);
-
-    auto* discHint = new QLabel(
-        QStringLiteral("Power on your console via USB, or hold Reset + Power for FEL mode."), startupPage);
-    discHint->setAlignment(Qt::AlignCenter);
-    discHint->setWordWrap(true);
-    discHint->setEnabled(false);
-
-    auto* usbBtn = new QPushButton(
-        QIcon::fromTheme(QStringLiteral("drive-removable-media-usb-symbolic"),
-                         QIcon::fromTheme(QStringLiteral("drive-removable-media"))),
-        QStringLiteral("USB Drive Manager"), startupPage);
-    connect(usbBtn, &QPushButton::clicked, this, &MainWindow::onOpenUsbDriveManagerClicked);
-
-    auto* troubleshootBtn = new QPushButton(
-        QIcon::fromTheme(QStringLiteral("preferences-system-symbolic"),
-                         QIcon::fromTheme(QStringLiteral("configure-symbolic"))),
-        QStringLiteral("Connection Troubleshooting"), startupPage);
-    connect(troubleshootBtn, &QPushButton::clicked, this, &MainWindow::onOpenLinuxSetup);
-
-    auto* btnRow = new QHBoxLayout();
-    btnRow->setSpacing(10);
-    btnRow->addStretch(1);
-    btnRow->addWidget(usbBtn);
-    btnRow->addWidget(troubleshootBtn);
-    btnRow->addStretch(1);
-
-    startupLayout->addWidget(discIcon);
-    startupLayout->addWidget(discTitle);
-    startupLayout->addWidget(discHint);
-    startupLayout->addSpacing(8);
-    startupLayout->addLayout(btnRow);
-    startupLayout->addStretch(1);
-    rootStack_->addWidget(startupPage);
-
-    // Page 1: Connected workspace (horizontal tabs: Games / Console / Mods)
-    auto* container = new QWidget(rootStack_);
+    auto* container = new QWidget(this);
     auto* rootLayout = new QVBoxLayout(container);
     rootLayout->setContentsMargins(0, 0, 0, 0);
     rootLayout->setSpacing(0);
@@ -606,10 +552,7 @@ void MainWindow::setupCentralUi() {
     tabs_->setCurrentIndex(0);
 
     rootLayout->addWidget(tabs_, 1);
-
-    rootStack_->addWidget(container);
-    rootStack_->setCurrentIndex(0);
-    setCentralWidget(rootStack_);
+    setCentralWidget(container);
 }
 
 QWidget* MainWindow::createConsolePage() {
@@ -699,6 +642,9 @@ QWidget* MainWindow::createGamesPage() {
         gamesPage_->setAlwaysShowCommandLine(settings_.alwaysShowCommandLine);
     }
     connect(gamesPage_, &GamesPage::addGamesRequested, this, &MainWindow::onAddGamesClicked);
+    connect(gamesPage_, &GamesPage::filesDropped, this, [this](const QStringList& paths) {
+        importRomFiles(paths);
+    });
     connect(gamesPage_, &GamesPage::fetchMissingArtRequested, this, &MainWindow::fetchMissingArtForCodes);
     connect(gamesPage_, &GamesPage::compressGamesRequested, this, &MainWindow::onCompressGamesRequested);
     connect(gamesPage_, &GamesPage::syncStateChanged, this, &MainWindow::updateSyncActionBadge);
@@ -713,7 +659,7 @@ QWidget* MainWindow::createModsPage() {
     layout->setContentsMargins(24, 20, 24, 20);
     layout->setSpacing(10);
 
-    modsHintLabel_ = new QLabel(QStringLiteral("Press F5 to load installed modules"), page);
+    modsHintLabel_ = new QLabel(QStringLiteral("Connect a console to view and manage modules."), page);
     modsHintLabel_->setEnabled(false);
     layout->addWidget(modsHintLabel_);
 
@@ -723,9 +669,9 @@ QWidget* MainWindow::createModsPage() {
     layout->addWidget(modsList_, 1);
 
     auto* modBtns = new QHBoxLayout();
-    auto* modHubBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("extension-symbolic")),
-                                      QStringLiteral("Browse Mod Hub..."), page);
-    connect(modHubBtn, &QPushButton::clicked, this, &MainWindow::onOpenModHubClicked);
+    modHubBtn_ = new QPushButton(QIcon::fromTheme(QStringLiteral("extension-symbolic")),
+                                 QStringLiteral("Browse Mod Hub..."), page);
+    connect(modHubBtn_, &QPushButton::clicked, this, &MainWindow::onOpenModHubClicked);
 
     installModBtn_ = new QPushButton(QIcon::fromTheme(QStringLiteral("list-add-symbolic"),
                                                       QIcon::fromTheme(QStringLiteral("list-add"))),
@@ -738,10 +684,14 @@ QWidget* MainWindow::createModsPage() {
     connect(installModBtn_, &QPushButton::clicked, this, &MainWindow::onInstallModsClicked);
     connect(uninstallModBtn_, &QPushButton::clicked, this, &MainWindow::onUninstallModClicked);
     connect(modsList_, &QListWidget::itemSelectionChanged, this, [this]() {
-        uninstallModBtn_->setEnabled(!taskRunner_->isRunning() && !modsList_->selectedItems().isEmpty());
+        const auto st = manager_->info().state;
+        const bool sshConnected = (st == core::ConnectionState::Online
+                                   || st == core::ConnectionState::RecoveryMemboot);
+        uninstallModBtn_->setEnabled(!taskRunner_->isRunning() && sshConnected
+                                     && !modsList_->selectedItems().isEmpty());
     });
 
-    modBtns->addWidget(modHubBtn);
+    modBtns->addWidget(modHubBtn_);
     modBtns->addWidget(installModBtn_);
     modBtns->addWidget(uninstallModBtn_);
     modBtns->addStretch(1);
@@ -913,6 +863,9 @@ void MainWindow::updateActionStates() {
     const bool sshConnected = (online || recovery);
 
     // Tier 1: Always enabled when idle (offline / FEL-capable / local tools)
+    addGamesAction_->setEnabled(!busy);
+    addCustomAppAction_->setEnabled(!busy);
+    fetchMissingArtAction_->setEnabled(!busy);
     quitAction_->setEnabled(!busy);
     usbDriveManagerAction_->setEnabled(!busy);
     linuxSetupAction_->setEnabled(!busy);
@@ -955,6 +908,9 @@ void MainWindow::updateActionStates() {
 
     if (gamesPage_) {
         gamesPage_->setBusy(busy);
+    }
+    if (modHubBtn_) {
+        modHubBtn_->setEnabled(!busy && sshConnected);
     }
     if (installModBtn_) {
         installModBtn_->setEnabled(!busy && sshConnected);
@@ -1077,6 +1033,7 @@ void MainWindow::onTaskFinished(bool success, const QString& summary) {
 
     if (closingAfterCancel_) {
         closingAfterCancel_ = false;
+        pendingRomFiles_.clear();
         needsInitialSyncRefresh_ = false;
         pendingKernelPrompt_.reset();
         pendingManualKernelCheck_.reset();
@@ -1154,11 +1111,26 @@ void MainWindow::onTaskFinished(bool success, const QString& summary) {
         return;
     }
 
-    if (needsInitialSyncRefresh_ && !taskRunner_->isRunning()
-        && manager_->info().state == core::ConnectionState::Online) {
-        needsInitialSyncRefresh_ = false;
-        QTimer::singleShot(0, this, &MainWindow::startInitialConsoleLoad);
-    }
+    if (pendingRomFiles_.isEmpty() && !needsInitialSyncRefresh_) return;
+
+    // Import validation can open a modal dialog. Leave the completion handler
+    // first and keep the queue intact if another task starts in the meantime.
+    QTimer::singleShot(0, this, [this]() {
+        if (closingAfterCancel_ || taskRunner_->isRunning()) return;
+        if (!pendingRomFiles_.isEmpty()) {
+            QStringList files;
+            files.swap(pendingRomFiles_);
+            importRomFiles(files);
+        }
+
+        // An import takes priority. Its completion will resume the refresh.
+        if (!needsInitialSyncRefresh_ || taskRunner_->isRunning()) return;
+        const auto info = manager_->info();
+        if (info.state == core::ConnectionState::Online && core::isTargetConsole(info.detectedConsole)) {
+            needsInitialSyncRefresh_ = false;
+            startInitialConsoleLoad();
+        }
+    });
 }
 
 void MainWindow::updateStatusDot() {
@@ -1179,6 +1151,17 @@ void MainWindow::updateStatusDot() {
 }
 
 void MainWindow::updateConsoleMetricsUi(const core::ConsoleInfo& info) {
+    if (info.state == core::ConnectionState::Disconnected) {
+        systemCodeValue_->setText(QStringLiteral("—"));
+        uniqueIdValue_->setText(QStringLiteral("—"));
+        versionsValue_->setText(QStringLiteral("—"));
+        storageBar_->setValue(0);
+        storageDetail_->setText(QStringLiteral("—"));
+        gamesSizeValue_->setText(QStringLiteral("—"));
+        savesSizeValue_->setText(QStringLiteral("—"));
+        return;
+    }
+
     systemCodeValue_->setText(info.systemCode.isEmpty() ? QStringLiteral("—") : info.systemCode);
     uniqueIdValue_->setText(info.uniqueId.isEmpty() ? QStringLiteral("—") : info.uniqueId);
 
@@ -1575,15 +1558,12 @@ void MainWindow::startInitialConsoleLoad() {
 void MainWindow::onConsoleInfoUpdated(const core::ConsoleInfo& info) {
     const bool enteredOnline =
         (info.state == core::ConnectionState::Online && lastConsoleState_ != core::ConnectionState::Online);
+    const bool consoleChanged =
+        (info.state == core::ConnectionState::Online
+         && core::isTargetConsole(info.detectedConsole)
+         && lastDetectedConsole_ != core::ConsoleType::Unknown
+         && info.detectedConsole != lastDetectedConsole_);
     lastConsoleState_ = info.state;
-
-    const bool connected = (info.state != core::ConnectionState::Disconnected);
-    if (rootStack_) {
-        rootStack_->setCurrentIndex(connected ? 1 : 0);
-    }
-    if (mainToolbar_) {
-        mainToolbar_->setVisible(connected);
-    }
 
     switch (info.state) {
         case core::ConnectionState::Disconnected:
@@ -1597,7 +1577,7 @@ void MainWindow::onConsoleInfoUpdated(const core::ConsoleInfo& info) {
             statusSubheading_->show();
             connectionStatusText_ = QStringLiteral("Waiting for console");
             modsList_->clear();
-            modsHintLabel_->setText(QStringLiteral("Press F5 to load installed modules"));
+            modsHintLabel_->setText(QStringLiteral("Connect a console to view and manage modules."));
             library_->setRemoteBinaries({});
             if (gamesPage_) {
                 gamesPage_->setConsoleType(settings_.targetConsole);
@@ -1608,14 +1588,24 @@ void MainWindow::onConsoleInfoUpdated(const core::ConsoleInfo& info) {
             }
             break;
         case core::ConnectionState::FelDetected:
+            needsInitialSyncRefresh_ = false;
             statusIcon_->setPixmap(QIcon::fromTheme(QStringLiteral("drive-removable-media-usb-symbolic"),
                                                     QIcon::fromTheme(QStringLiteral("drive-harddisk-symbolic")))
                                        .pixmap(32, 32));
             statusHeading_->setText(QStringLiteral("FEL mode"));
             statusSubheading_->hide();
             connectionStatusText_ = QStringLiteral("FEL device connected");
+            modsList_->clear();
+            modsHintLabel_->setText(QStringLiteral("Connect a console to view and manage modules."));
+            library_->setRemoteBinaries({});
+            if (gamesPage_) {
+                gamesPage_->setConsoleType(settings_.targetConsole);
+                gamesPage_->setRemoteSyncedCodes({}, false);
+                gamesPage_->setRemoteCoreEnvironment(false, {}, {});
+            }
             break;
         case core::ConnectionState::RecoveryMemboot:
+            needsInitialSyncRefresh_ = false;
             statusIcon_->setPixmap(QIcon::fromTheme(QStringLiteral("configure-symbolic"),
                                                     QIcon::fromTheme(QStringLiteral("configure")))
                                        .pixmap(32, 32));
@@ -1623,13 +1613,33 @@ void MainWindow::onConsoleInfoUpdated(const core::ConsoleInfo& info) {
             statusSubheading_->setText(info.ipAddress);
             statusSubheading_->show();
             connectionStatusText_ = QStringLiteral("Recovery mode (%1)").arg(info.ipAddress);
+            if (modsList_->count() == 0) {
+                modsHintLabel_->setText(QStringLiteral("Start the console normally to refresh the module list."));
+            }
+            library_->setRemoteBinaries({});
+            if (gamesPage_) {
+                gamesPage_->setConsoleType(settings_.targetConsole);
+                gamesPage_->setRemoteSyncedCodes({}, false);
+                gamesPage_->setRemoteCoreEnvironment(false, {}, {});
+            }
             break;
         case core::ConnectionState::Online:
             if (info.detectedConsole != core::ConsoleType::Unknown && !core::isTargetConsole(info.detectedConsole)) {
+                needsInitialSyncRefresh_ = false;
+                lastDetectedConsole_ = core::ConsoleType::Unknown;
+                pendingConsoleImportPrompt_.reset();
+                pendingRemoteConfigSync_.reset();
                 connectionStatusText_ = QStringLiteral("Unsupported console");
                 statusHeading_->setText(connectionStatusText_);
                 statusSubheading_->hide();
-                if (gamesPage_) gamesPage_->setConsoleOnline(false);
+                modsList_->clear();
+                modsHintLabel_->setText(QStringLiteral("Connect a supported console to view and manage modules."));
+                library_->setRemoteBinaries({});
+                if (gamesPage_) {
+                    gamesPage_->setConsoleType(settings_.targetConsole);
+                    gamesPage_->setRemoteSyncedCodes({}, false);
+                    gamesPage_->setRemoteCoreEnvironment(false, {}, {});
+                }
                 break;
             }
             statusIcon_->setPixmap(QIcon::fromTheme(QStringLiteral("network-connect-symbolic")).pixmap(32, 32));
@@ -1645,6 +1655,10 @@ void MainWindow::onConsoleInfoUpdated(const core::ConsoleInfo& info) {
                 core::saveTargetConsole(info.detectedConsole);
             }
             if (gamesPage_) {
+                if (consoleChanged) {
+                    gamesPage_->setRemoteSyncedCodes({}, false);
+                    gamesPage_->setRemoteCoreEnvironment(false, {}, {});
+                }
                 const auto activeConsole = core::effectiveWorkspaceConsole(
                     true, info.detectedConsole, settings_.targetConsole);
                 if (activeConsole != core::ConsoleType::Unknown) {
@@ -1653,7 +1667,7 @@ void MainWindow::onConsoleInfoUpdated(const core::ConsoleInfo& info) {
                 gamesPage_->setConsoleOnline(true);
             }
             // Fetch remote synced codes & auto-cache original art / pull installed games asynchronously
-            if (enteredOnline) {
+            if (enteredOnline || consoleChanged) {
                 if (taskRunner_->isRunning()) {
                     needsInitialSyncRefresh_ = true;
                 } else {
@@ -1848,7 +1862,7 @@ void MainWindow::onUninstallModClicked() {
 }
 
 void MainWindow::onAddGamesClicked() {
-    if (!WaitingConsoleDialog::waitForConsole(manager_, WaitingConsoleDialog::Mode::SshOnline, this)) {
+    if (taskRunner_->isRunning()) {
         return;
     }
     if (library_->isDeletionStateBusy() && !promptBusyDeletionState()) {
@@ -1864,6 +1878,31 @@ void MainWindow::onAddGamesClicked() {
     const QStringList files = QFileDialog::getOpenFileNames(
         this, QStringLiteral("Add Games"), QDir::homePath(), games::CoreRegistry::fileDialogFilter());
     if (files.isEmpty()) return;
+
+    importRomFiles(files, true);
+}
+
+void MainWindow::importRomFiles(const QStringList& files, bool prevalidated) {
+    if (files.isEmpty()) return;
+    if (!prevalidated) {
+        if (library_->isDeletionStateBusy() && !promptBusyDeletionState()) {
+            return;
+        }
+        if ((library_->isTombstoneStateDamaged() || library_->isPendingDeleteStateDamaged())
+            && !promptDamagedDeletionState(true)) {
+            return;
+        }
+        if (!ensureTargetConsoleSelected(QStringLiteral("importing games"))) {
+            return;
+        }
+    }
+
+    // A connection can start a background load inside a modal picker or prompt.
+    if (taskRunner_->isRunning()) {
+        pendingRomFiles_.append(files);
+        onLogMessage(QStringLiteral("Queued %1 file(s) for import after the current operation.").arg(files.size()));
+        return;
+    }
 
     library_->saveSelectionState();
     const QString libDir = library_->libraryDir();
@@ -1897,6 +1936,9 @@ void MainWindow::onAddGamesClicked() {
                                            .arg(QFileInfo(f).fileName()));
                          ctx.setProgress(i, total);
                          try {
+                             if (!QFileInfo(f).isFile()) {
+                                 throw std::runtime_error("Expected a regular file.");
+                             }
                              const auto entries = workerLib.importRomOrArchive(f, true, compressRoms);
                              for (const auto& entry : entries) {
                                  ctx.log(QStringLiteral("Added %1 (%2)").arg(entry.desktop.name, entry.code));
@@ -1999,7 +2041,7 @@ void MainWindow::onCompressGamesRequested(const QStringList& codes, bool compres
 }
 
 void MainWindow::onAddCustomAppClicked() {
-    if (!WaitingConsoleDialog::waitForConsole(manager_, WaitingConsoleDialog::Mode::SshOnline, this)) {
+    if (taskRunner_->isRunning()) {
         return;
     }
     bool ok = false;

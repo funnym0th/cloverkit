@@ -8,6 +8,8 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDateEdit>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QFormLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -53,10 +55,15 @@ public:
 
 signals:
     void addGamesRequested();
+    void filesDropped(const QStringList& paths);
     void fetchMissingArtRequested(const QStringList& gameCodes);
     void compressGamesRequested(const QStringList& gameCodes, bool compress);
     void syncStateChanged();
     void logMessage(const QString& msg);
+
+protected:
+    void dragEnterEvent(QDragEnterEvent* event) override;
+    void dropEvent(QDropEvent* event) override;
 
 private slots:
     void rebuildList();
@@ -106,7 +113,6 @@ private:
     bool showAllCores_ = false;
     bool alwaysShowCommandLine_ = false;
 
-    QStackedWidget* pageStack_ = nullptr;
     QLineEdit* filterEdit_ = nullptr;
     QTreeWidget* gamesTree_ = nullptr;
     QLabel* countLabel_ = nullptr;

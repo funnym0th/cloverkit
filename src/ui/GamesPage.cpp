@@ -12,6 +12,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -19,6 +20,7 @@
 #include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMimeData>
 #include <QPainter>
 #include <QPalette>
 #include <QPixmap>
@@ -165,32 +167,12 @@ QColor kdeInfoTextColor(const QPalette& fallbackPal) {
 
 GamesPage::GamesPage(games::GameLibrary* library, QWidget* parent)
     : QWidget(parent), library_(library) {
+    setAcceptDrops(true);
+
     auto* rootLayout = new QVBoxLayout(this);
     rootLayout->setContentsMargins(0, 0, 0, 0);
 
-    pageStack_ = new QStackedWidget(this);
-
-    // Page 0: Offline empty state (shown when no console is connected)
-    auto* emptyPage = new QWidget(pageStack_);
-    auto* emptyLayout = new QVBoxLayout(emptyPage);
-    emptyLayout->addStretch(1);
-    auto* emptyIcon = new QLabel(emptyPage);
-    emptyIcon->setAlignment(Qt::AlignCenter);
-    emptyIcon->setPixmap(QIcon::fromTheme(QStringLiteral("network-disconnect-symbolic")).pixmap(48, 48));
-    auto* emptyTitle = new QLabel(QStringLiteral("No console connected"), emptyPage);
-    emptyTitle->setAlignment(Qt::AlignCenter);
-    QFont ef = emptyTitle->font();
-    ef.setBold(true);
-    ef.setPointSize(ef.pointSize() + 2);
-    emptyTitle->setFont(ef);
-    emptyTitle->setEnabled(false);
-    emptyLayout->addWidget(emptyIcon);
-    emptyLayout->addSpacing(8);
-    emptyLayout->addWidget(emptyTitle);
-    emptyLayout->addStretch(1);
-    pageStack_->addWidget(emptyPage);
-
-    auto* splitter = new QSplitter(Qt::Horizontal, pageStack_);
+    auto* splitter = new QSplitter(Qt::Horizontal, this);
 
     // Left master list (grouped into Original Games and Custom Games)
     auto* leftPane = new QWidget(splitter);
@@ -478,12 +460,44 @@ GamesPage::GamesPage(games::GameLibrary* library, QWidget* parent)
     splitter->setStretchFactor(0, 1);
     splitter->setStretchFactor(1, 1);
     splitter->setSizes({420, 420});
-    pageStack_->addWidget(splitter);
-    pageStack_->setCurrentIndex(0);
-    rootLayout->addWidget(pageStack_);
+    rootLayout->addWidget(splitter);
 
     connect(library_, &games::GameLibrary::libraryChanged, this, &GamesPage::rebuildList);
     rebuildList();
+}
+
+namespace {
+QStringList droppedFiles(const QDropEvent& event) {
+    QStringList paths;
+    if (!event.possibleActions().testFlag(Qt::CopyAction) || !event.mimeData()) return paths;
+    for (const auto& url : event.mimeData()->urls()) {
+        if (!url.isLocalFile()) continue;
+        const QString path = url.toLocalFile();
+        if (QFileInfo(path).isFile() && !paths.contains(path)) paths.append(path);
+    }
+    return paths;
+}
+} // namespace
+
+void GamesPage::dragEnterEvent(QDragEnterEvent* event) {
+    if (busy_ || droppedFiles(*event).isEmpty()) {
+        event->ignore();
+        return;
+    }
+    // Import is asynchronous. Never authorize the source to remove its files.
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
+}
+
+void GamesPage::dropEvent(QDropEvent* event) {
+    const QStringList paths = busy_ ? QStringList{} : droppedFiles(*event);
+    if (paths.isEmpty()) {
+        event->ignore();
+        return;
+    }
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
+    emit filesDropped(paths);
 }
 
 void GamesPage::setBusy(bool busy) {
@@ -608,18 +622,18 @@ void GamesPage::setConsoleOnline(bool online) {
         remoteGameFiles_.clear();
         remoteModifiedCodes_.clear();
     }
-    pageStack_->setCurrentIndex(consoleOnline_ ? 1 : 0);
     rebuildList();
 }
 
 void GamesPage::setRemoteSyncedCodes(const QSet<QString>& codes, bool consoleOnline) {
-    remoteSyncedCodes_ = codes;
     consoleOnline_ = consoleOnline;
     if (!consoleOnline_) {
+        remoteSyncedCodes_.clear();
         remoteGameFiles_.clear();
         remoteModifiedCodes_.clear();
+    } else {
+        remoteSyncedCodes_ = codes;
     }
-    pageStack_->setCurrentIndex(consoleOnline_ ? 1 : 0);
     rebuildList();
 }
 
@@ -759,9 +773,13 @@ void GamesPage::updateGroupCheckState(QTreeWidgetItem* groupItem) {
 }
 
 void GamesPage::updateCountLabel() {
+    const bool hideOriginals = !consoleOnline_ || origMode_ == OriginalGamesMode::Hidden;
+    int totalVisible = 0;
     int selectedCount = 0;
     int64_t selectedBytes = 0;
     for (const auto& g : library_->games()) {
+        if (hideOriginals && g.isOriginal) continue;
+        ++totalVisible;
         if (g.selected) {
             ++selectedCount;
             selectedBytes += g.totalSize;
@@ -770,7 +788,7 @@ void GamesPage::updateCountLabel() {
     countLabel_->setText(
         QStringLiteral("%1 / %2 selected (%3)")
             .arg(selectedCount)
-            .arg(library_->games().size())
+            .arg(totalVisible)
             .arg(formatSizeMb(selectedBytes)));
 }
 
@@ -783,7 +801,7 @@ void GamesPage::rebuildList() {
     QVector<const games::GameEntry*> filtered;
     filtered.reserve(library_->games().size());
     for (const auto& g : library_->games()) {
-        if (origMode_ == OriginalGamesMode::Hidden && g.isOriginal) {
+        if ((!consoleOnline_ || origMode_ == OriginalGamesMode::Hidden) && g.isOriginal) {
             continue;
         }
         if (!filter.isEmpty()
