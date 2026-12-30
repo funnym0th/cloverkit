@@ -50,14 +50,12 @@ public:
     // 1:1 with Hakchi2-CE SelectSnesButtonsForm.cs bitmask
     static uint16_t parseResetCombo(const QString& hexStr);
     static QString formatResetCombo(uint16_t mask);
-    static QString describeResetCombo(uint16_t mask);
 
 signals:
     void checkKernelUpdatesRequested();
 
 private slots:
     void onAcceptClicked();
-    void updateComboSummary();
 
 private:
     uint16_t currentResetComboMask() const;
@@ -80,7 +78,6 @@ private:
     // Console tab (p0000_config)
     QCheckBox* resetHackCheck_ = nullptr;
     QWidget* resetComboGrid_ = nullptr;
-    QLabel* resetComboSummary_ = nullptr;
     QVector<QPair<uint16_t, QCheckBox*>> buttonChecks_;
     QCheckBox* disableArmetCheck_ = nullptr;
     QCheckBox* autofireCheck_ = nullptr;

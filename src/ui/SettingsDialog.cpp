@@ -170,8 +170,8 @@ SettingsDialog::SettingsDialog(const AppSettings& current,
     cForm->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
 
     const QString homeCombo = consoleConfig.value(QStringLiteral("clovercon_home_combination"), QStringLiteral("0x0024"));
-    const bool resetEnabled = (homeCombo.compare(QStringLiteral("0x7FFF"), Qt::CaseInsensitive) != 0);
-    const uint16_t initialMask = resetEnabled ? parseResetCombo(homeCombo) : 0x0024u;
+    const bool resetEnabled = consoleOnline_ && (homeCombo.compare(QStringLiteral("0x7FFF"), Qt::CaseInsensitive) != 0);
+    const uint16_t initialMask = resetEnabled ? parseResetCombo(homeCombo) : 0u;
 
     resetHackCheck_ = new QCheckBox(QStringLiteral("Controller shortcut to return to menu"), consoleTab);
     resetHackCheck_->setChecked(resetEnabled);
@@ -192,16 +192,11 @@ SettingsDialog::SettingsDialog(const AppSettings& current,
     for (const auto& d : defs) {
         auto* cb = new QCheckBox(QString::fromLatin1(d.label), resetComboGrid_);
         cb->setChecked((initialMask & d.bit) != 0);
-        connect(cb, &QCheckBox::toggled, this, &SettingsDialog::updateComboSummary);
         grid->addWidget(cb, d.row, d.col);
         buttonChecks_.push_back({d.bit, cb});
     }
-    resetComboSummary_ = new QLabel(resetComboGrid_);
-    resetComboSummary_->setEnabled(false);
-    grid->addWidget(resetComboSummary_, 3, 0, 1, 4);
     resetComboGrid_->setEnabled(resetEnabled);
     connect(resetHackCheck_, &QCheckBox::toggled, resetComboGrid_, &QWidget::setEnabled);
-    updateComboSummary();
 
     disableArmetCheck_ = new QCheckBox(QStringLiteral("Disable epilepsy protection"), consoleTab);
     disableArmetCheck_->setChecked(consoleConfig.value(QStringLiteral("disable_armet")) == QStringLiteral("y"));
@@ -267,20 +262,6 @@ QString SettingsDialog::formatResetCombo(uint16_t mask) {
     return QStringLiteral("0x%1").arg(mask & 0x0FFFu, 4, 16, QLatin1Char('0')).toUpper();
 }
 
-QString SettingsDialog::describeResetCombo(uint16_t mask) {
-    struct NameBit { uint16_t bit; const char* name; };
-    const NameBit order[] = {
-        {0x0400, "L"}, {0x0800, "R"}, {0x0010, "Up"}, {0x0020, "Down"},
-        {0x0040, "Left"}, {0x0080, "Right"}, {0x0004, "Select"}, {0x0008, "Start"},
-        {0x0200, "Y"}, {0x0100, "X"}, {0x0002, "B"}, {0x0001, "A"},
-    };
-    QStringList parts;
-    for (const auto& nb : order) {
-        if ((mask & nb.bit) != 0) parts.append(QString::fromLatin1(nb.name));
-    }
-    return parts.isEmpty() ? QStringLiteral("None") : parts.join(QStringLiteral(" + "));
-}
-
 uint16_t SettingsDialog::currentResetComboMask() const {
     uint16_t mask = 0;
     for (const auto& pair : buttonChecks_) {
@@ -289,11 +270,6 @@ uint16_t SettingsDialog::currentResetComboMask() const {
         }
     }
     return mask;
-}
-
-void SettingsDialog::updateComboSummary() {
-    const uint16_t mask = currentResetComboMask();
-    resetComboSummary_->setText(QStringLiteral("%1 (%2)").arg(describeResetCombo(mask), formatResetCombo(mask)));
 }
 
 void SettingsDialog::onAcceptClicked() {
