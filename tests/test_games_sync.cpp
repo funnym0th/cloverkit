@@ -4804,6 +4804,32 @@ hakchi() {
         };
 
         // Syntax check + execute link script + step 4 empty-dir cleanup
+        // A missing later source must abort before even the first old entry is removed.
+        const QString src = squashDir + QLatin1Char('/') + keep2;
+        const QString base = src + QLatin1Char('/') + keep2;
+        for (const QString& path : {src, base + QStringLiteral(".desktop"), base + QStringLiteral(".sfrom")}) {
+            const QString hidden = path + QStringLiteral(".hidden");
+            QVERIFY(QDir().rename(path, hidden));
+            const int result = runSh({}, script.toUtf8());
+            QVERIFY(QDir().rename(hidden, path));
+            QVERIFY(result > 0);
+            QVERIFY(QFileInfo(eloopPath).isSymLink());
+            QVERIFY(QFileInfo(dupPath).isSymLink());
+            QVERIFY(QFileInfo(staleHakchiStub + QStringLiteral("/autoplay")).isSymLink());
+            QVERIFY(QDir(staleCloverStub).exists());
+        }
+
+        const QString rom = base + QStringLiteral(".sfrom");
+        const QString backup = rom + QStringLiteral(".backup");
+        QVERIFY(QFile::rename(rom, backup));
+        QFile emptyRom(rom);
+        QVERIFY(emptyRom.open(QIODevice::WriteOnly));
+        emptyRom.close();
+        QVERIFY(runSh({}, script.toUtf8()) > 0);
+        QVERIFY(QFileInfo(eloopPath).isSymLink());
+        QVERIFY(QFile::remove(rom));
+        QVERIFY(QFile::rename(backup, rom));
+
         QCOMPARE(runSh({QStringLiteral("-n")}, script.toUtf8()), 0);
         const QString fullScript = script
             + QStringLiteral("find %1 -mindepth 1 -depth -type d -exec rmdir {} + 2>/dev/null || true\n")
