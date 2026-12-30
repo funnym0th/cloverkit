@@ -180,7 +180,7 @@ private:
     LibraryRole role_ = LibraryRole::PcLibrary;
     QString libraryDir_;
     QString customPatchesDir_;
-    core::ConsoleType consoleType_ = core::ConsoleType::SNES_USA;
+    core::ConsoleType consoleType_ = core::ConsoleType::Unknown;
     QSet<QString> remoteBinaries_;
     QMap<QString, bool> pendingDeletes_;
     StateFileStatus pendingDeletesStatus_;

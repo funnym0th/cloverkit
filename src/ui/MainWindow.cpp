@@ -1,4 +1,5 @@
 #include "ui/MainWindow.h"
+#include "core/TargetConsole.h"
 #include "games/CartDatabase.h"
 #include "games/CoreRegistry.h"
 #include "games/FolderStructure.h"
@@ -21,6 +22,7 @@
 #include <QActionGroup>
 #include <QApplication>
 #include <QClipboard>
+#include <QComboBox>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDialog>
@@ -95,6 +97,7 @@ MainWindow::MainWindow(QWidget* parent)
       taskRunner_(new core::TaskRunner(this)),
       settings_(AppSettings::load()) {
     library_ = new games::GameLibrary(games::LibraryRole::PcLibrary, QString(), this);
+    library_->setConsoleType(settings_.targetConsole);
     library_->setCoverOptions({settings_.compressBoxArtPngs, settings_.centerBoxArtThumbnails});
     library_->setAutoPatchOnImport(settings_.autoPatchOnImport);
     setWindowTitle(QStringLiteral("CloverKit"));
@@ -505,7 +508,7 @@ void MainWindow::setupMenus() {
     toolsMenu->addSeparator();
     toolsMenu->addAction(settingsAction_);
 
-    sshOnlineActions_ << folderManagerAction_ << saveStateManagerAction_ << fetchMissingArtAction_
+    sshOnlineActions_ << saveStateManagerAction_ << fetchMissingArtAction_
                       << importFromConsoleAct << screenshotAction_
                       << controllerBridgeAction_ << switchFirmwareAction_;
     sshAnyActions_ << openShellAction_ << openFilesAction_ << saveDmesgAction_
@@ -904,7 +907,8 @@ void MainWindow::updateSyncActionBadge() {
 void MainWindow::updateActionStates() {
     const auto& info = manager_->info();
     const bool busy = taskRunner_->isRunning();
-    const bool online = (info.state == core::ConnectionState::Online);
+    const bool online = info.state == core::ConnectionState::Online
+        && (info.detectedConsole == core::ConsoleType::Unknown || core::isTargetConsole(info.detectedConsole));
     const bool recovery = (info.state == core::ConnectionState::RecoveryMemboot);
     const bool sshConnected = (online || recovery);
 
@@ -913,6 +917,7 @@ void MainWindow::updateActionStates() {
     usbDriveManagerAction_->setEnabled(!busy);
     linuxSetupAction_->setEnabled(!busy);
     settingsAction_->setEnabled(!busy);
+    folderManagerAction_->setEnabled(!busy);
     if (settingsToolbarAction_) {
         settingsToolbarAction_->setEnabled(!busy);
     }
@@ -941,6 +946,8 @@ void MainWindow::updateActionStates() {
     for (QAction* act : sshOnlineActions_) {
         act->setEnabled(!busy && online);
     }
+    const core::ConsoleSession session{info.sshSessionId, info.detectedConsole};
+    syncGamesAction_->setEnabled(!busy && session.matches(info, manager_->shell()->sessionId()));
     for (QMenu* menu : sshOnlineMenus_) {
         menu->setEnabled(online);
         menu->menuAction()->setEnabled(online);
@@ -1140,22 +1147,10 @@ void MainWindow::onTaskFinished(bool success, const QString& summary) {
         return;
     }
 
-    if (pendingRemoteConfigSync_.has_value() && !taskRunner_->isRunning()
-        && manager_->info().state == core::ConnectionState::Online) {
-        const auto cfg = *pendingRemoteConfigSync_;
+    if (pendingRemoteConfigSync_ && !taskRunner_->isRunning()) {
+        const auto update = *pendingRemoteConfigSync_;
         pendingRemoteConfigSync_.reset();
-        QTimer::singleShot(0, this, [this, cfg]() {
-            if (!taskRunner_->isRunning() && manager_->info().state == core::ConnectionState::Online) {
-                runAsyncTask(QStringLiteral("Syncing console configuration..."),
-                             [this, cfg](core::TaskContext& ctx) {
-                                 ctx.setStatus(QStringLiteral("Writing p0000_config to console..."));
-                                 manager_->syncRemoteConfig(cfg, false);
-                                 ctx.log(QStringLiteral("Synced console configuration (p0000_config)."));
-                                 return true;
-                             },
-                             TaskCancelPolicy::ReadOnly);
-            }
-        });
+        QTimer::singleShot(0, this, [this, update]() { submitRemoteConfig(update); });
         return;
     }
 
@@ -1218,12 +1213,15 @@ QSet<QString> queryRemoteBinaries(core::HakchiManager* manager) {
         return bins;
     }
     QByteArray outBytes;
-    if (manager->shell()->execute(QStringLiteral("ls -1 /bin 2>/dev/null"), {}, &outBytes) == 0) {
-        const QString out = QString::fromUtf8(outBytes);
-        for (const QString& line : out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
-            const QString trimmed = line.trimmed();
-            if (!trimmed.isEmpty()) bins.insert(trimmed);
-        }
+    try {
+        if (manager->shell()->execute(core::remoteBinaryProbeCommand(), {}, &outBytes) != 0) return {};
+    } catch (const shell::ShellException&) {
+        return {};
+    }
+    const QString out = QString::fromUtf8(outBytes);
+    for (const QString& line : out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+        const QString trimmed = line.trimmed();
+        if (!trimmed.isEmpty()) bins.insert(trimmed);
     }
     return bins;
 }
@@ -1381,6 +1379,79 @@ bool MainWindow::promptDamagedDeletionState(bool forcePrompt) {
     return !library_->isTombstoneStateDamaged() && !library_->isPendingDeleteStateDamaged();
 }
 
+bool MainWindow::ensureTargetConsoleSelected(const QString& actionLabel) {
+    const auto info = manager_->info();
+    const core::ConsoleType active = core::effectiveWorkspaceConsole(
+        info.state == core::ConnectionState::Online, info.detectedConsole, settings_.targetConsole);
+    if (info.state == core::ConnectionState::Online && info.detectedConsole != core::ConsoleType::Unknown
+        && !core::isTargetConsole(info.detectedConsole)) {
+        QMessageBox::warning(this, QStringLiteral("Unsupported Console"),
+                             QStringLiteral("Connect a supported Nintendo Classic console."));
+        return false;
+    }
+    if (active != core::ConsoleType::Unknown) {
+        if (library_->consoleType() != active) {
+            if (gamesPage_) {
+                gamesPage_->setConsoleType(active);
+            } else {
+                library_->setConsoleType(active);
+            }
+        }
+        return true;
+    }
+
+    QDialog dlg(this);
+    dlg.setWindowTitle(QStringLiteral("Select Target Console"));
+    dlg.setMinimumWidth(360);
+
+    auto* layout = new QVBoxLayout(&dlg);
+    layout->setContentsMargins(16, 14, 16, 14);
+    layout->setSpacing(12);
+
+    auto* prompt = new QLabel(
+        QStringLiteral("Select the target console for %1.").arg(actionLabel), &dlg);
+    prompt->setWordWrap(true);
+    layout->addWidget(prompt);
+
+    auto* combo = new QComboBox(&dlg);
+    for (core::ConsoleType c : core::selectableTargetConsoles()) {
+        combo->addItem(core::consoleTypeDisplayName(c), static_cast<int>(c));
+    }
+    combo->setPlaceholderText(QStringLiteral("Select a console"));
+    combo->setCurrentIndex(-1);
+    layout->addWidget(combo);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    auto* ok = buttons->button(QDialogButtonBox::Ok);
+    ok->setEnabled(false);
+    connect(combo, &QComboBox::currentIndexChanged, ok, [ok](int index) { ok->setEnabled(index >= 0); });
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    layout->addWidget(buttons);
+
+    if (dlg.exec() != QDialog::Accepted) {
+        return false;
+    }
+
+    // Detection may have completed while the modal dialog was open.
+    const auto current = manager_->info();
+    const auto chosen = core::effectiveWorkspaceConsole(
+        current.state == core::ConnectionState::Online, current.detectedConsole,
+        static_cast<core::ConsoleType>(combo->currentData().toInt()));
+    if (chosen == core::ConsoleType::Unknown) {
+        return false;
+    }
+
+    settings_.targetConsole = chosen;
+    core::saveTargetConsole(chosen);
+    if (gamesPage_) {
+        gamesPage_->setConsoleType(chosen);
+    } else {
+        library_->setConsoleType(chosen);
+    }
+    return true;
+}
+
 void MainWindow::startInitialConsoleLoad() {
     if (taskRunner_->isRunning() || manager_->info().state != core::ConnectionState::Online) {
         return;
@@ -1517,6 +1588,7 @@ void MainWindow::onConsoleInfoUpdated(const core::ConsoleInfo& info) {
     switch (info.state) {
         case core::ConnectionState::Disconnected:
             needsInitialSyncRefresh_ = false;
+            lastDetectedConsole_ = core::ConsoleType::Unknown;
             pendingConsoleImportPrompt_.reset();
             pendingRemoteConfigSync_.reset();
             statusIcon_->setPixmap(QIcon::fromTheme(QStringLiteral("network-disconnect-symbolic")).pixmap(32, 32));
@@ -1528,8 +1600,11 @@ void MainWindow::onConsoleInfoUpdated(const core::ConsoleInfo& info) {
             modsHintLabel_->setText(QStringLiteral("Press F5 to load installed modules"));
             library_->setRemoteBinaries({});
             if (gamesPage_) {
+                gamesPage_->setConsoleType(settings_.targetConsole);
                 gamesPage_->setRemoteSyncedCodes({}, false);
                 gamesPage_->setRemoteCoreEnvironment(false, {}, {});
+            } else {
+                library_->setConsoleType(settings_.targetConsole);
             }
             break;
         case core::ConnectionState::FelDetected:
@@ -1550,15 +1625,30 @@ void MainWindow::onConsoleInfoUpdated(const core::ConsoleInfo& info) {
             connectionStatusText_ = QStringLiteral("Recovery mode (%1)").arg(info.ipAddress);
             break;
         case core::ConnectionState::Online:
+            if (info.detectedConsole != core::ConsoleType::Unknown && !core::isTargetConsole(info.detectedConsole)) {
+                connectionStatusText_ = QStringLiteral("Unsupported console");
+                statusHeading_->setText(connectionStatusText_);
+                statusSubheading_->hide();
+                if (gamesPage_) gamesPage_->setConsoleOnline(false);
+                break;
+            }
             statusIcon_->setPixmap(QIcon::fromTheme(QStringLiteral("network-connect-symbolic")).pixmap(32, 32));
             statusHeading_->setText(core::consoleTypeDisplayName(info.detectedConsole));
             statusSubheading_->setText(info.ipAddress);
             statusSubheading_->show();
             connectionStatusText_ = QStringLiteral("Connected to %1 (%2)")
                                         .arg(core::consoleTypeDisplayName(info.detectedConsole), info.ipAddress);
+            if (core::isTargetConsole(info.detectedConsole)
+                && (enteredOnline || info.detectedConsole != lastDetectedConsole_)) {
+                lastDetectedConsole_ = info.detectedConsole;
+                settings_.targetConsole = info.detectedConsole;
+                core::saveTargetConsole(info.detectedConsole);
+            }
             if (gamesPage_) {
-                if (info.detectedConsole != core::ConsoleType::Unknown) {
-                    gamesPage_->setConsoleType(info.detectedConsole);
+                const auto activeConsole = core::effectiveWorkspaceConsole(
+                    true, info.detectedConsole, settings_.targetConsole);
+                if (activeConsole != core::ConsoleType::Unknown) {
+                    gamesPage_->setConsoleType(activeConsole);
                 }
                 gamesPage_->setConsoleOnline(true);
             }
@@ -1768,13 +1858,18 @@ void MainWindow::onAddGamesClicked() {
         && !promptDamagedDeletionState(true)) {
         return;
     }
+    if (!ensureTargetConsoleSelected(QStringLiteral("importing games"))) {
+        return;
+    }
     const QStringList files = QFileDialog::getOpenFileNames(
         this, QStringLiteral("Add Games"), QDir::homePath(), games::CoreRegistry::fileDialogFilter());
     if (files.isEmpty()) return;
 
     library_->saveSelectionState();
     const QString libDir = library_->libraryDir();
-    const auto consoleType = library_->consoleType();
+    const bool online = (manager_->info().state == core::ConnectionState::Online);
+    const auto consoleType = core::effectiveWorkspaceConsole(
+        online, manager_->info().detectedConsole, settings_.targetConsole);
     const auto remoteBins = library_->remoteBinaries();
     const auto coverOpts = library_->coverOptions();
     const bool autoPatch = settings_.autoPatchOnImport;
@@ -1936,6 +2031,22 @@ void MainWindow::onSyncGamesClicked() {
         return;
     }
 
+    if (!WaitingConsoleDialog::waitForConsole(manager_, WaitingConsoleDialog::Mode::SshOnline, this)) {
+        return;
+    }
+    const auto initial = manager_->info();
+    const core::ConsoleSession confirmation{initial.sshSessionId, initial.detectedConsole};
+    const auto stillConnected = [this, confirmation]() {
+        const auto* shell = manager_->shell();
+        return confirmation.matchesPreview(manager_->info(), shell->isOnline() ? shell->sessionId() : 0,
+                                           library_->consoleType());
+    };
+    if (!stillConnected()) {
+        QMessageBox::warning(this, QStringLiteral("Console Not Ready"),
+                             QStringLiteral("Wait for CloverKit to detect the console, then try again."));
+        return;
+    }
+
     int origCount = 0;
     int customCount = 0;
     int uncheckedOnConsoleCount = 0;
@@ -1963,10 +2074,11 @@ void MainWindow::onSyncGamesClicked() {
         : 0;
 
     QString summary = QStringLiteral(
-        "Synchronize %1 original and %2 custom game(s) (%3) to the console?")
+        "Synchronize %1 original and %2 custom game(s) (%3) to %4?")
         .arg(origCount)
         .arg(customCount)
-        .arg(formatBytes(customBytes));
+        .arg(formatBytes(customBytes))
+        .arg(core::consoleTypeDisplayName(confirmation.console));
     if (uncheckedOnConsoleCount > 0) {
         summary += QStringLiteral("\n\n%1 unchecked custom game(s) currently on the console will be removed.")
                        .arg(uncheckedOnConsoleCount);
@@ -1987,19 +2099,21 @@ void MainWindow::onSyncGamesClicked() {
         return;
     }
 
-    if (!WaitingConsoleDialog::waitForConsole(manager_, WaitingConsoleDialog::Mode::SshOnline, this)) {
+    if (!stillConnected()) {
+        QMessageBox::warning(this, QStringLiteral("Console Connection Changed"),
+                             QStringLiteral("Nothing was synchronized. Review the connected console and synchronize again."));
         return;
     }
+    const auto consoleType = confirmation.console;
 
     tasks::SyncOptions opts;
     opts.maxGamesPerFolder = settings_.maxGamesPerFolder;
     opts.separateGameStorage = true;
     opts.customFolders.load(
-        games::FolderStructure::pathForLibrary(library_->libraryDir(), library_->consoleType()));
+        games::FolderStructure::pathForLibrary(library_->libraryDir(), consoleType));
 
     library_->saveSelectionState();
     const QString libDir = library_->libraryDir();
-    const auto consoleType = library_->consoleType();
     const QStringList pendingDeletes = library_->pendingDeleteCodes();
     const bool canAutoImport = games::canRunAutomaticImport(
         library_->isTombstoneStateDamaged(),
@@ -2008,13 +2122,12 @@ void MainWindow::onSyncGamesClicked() {
     const QSet<QString> skipCodes = games::computeAutoImportSkipCodes(
         library_->tombstonedCodes(), library_->pendingDeleteCodeSet());
 
-    const auto syncSession = manager_->info().sshSessionId;
-    runAsyncTask(QStringLiteral("Synchronizing games..."), [this, syncSession, opts, libDir, consoleType, pendingDeletes, canAutoImport, skipCodes](core::TaskContext& ctx) {
-        if (!syncSession || manager_->shell()->sessionId() != syncSession) {
+    runAsyncTask(QStringLiteral("Synchronizing games..."), [this, confirmation, opts, libDir, consoleType, pendingDeletes, canAutoImport, skipCodes](core::TaskContext& ctx) {
+        if (!manager_->shell()->isOnline() || !confirmation.matches(manager_->info(), manager_->shell()->sessionId())) {
             ctx.log(QStringLiteral("Console connection changed. Please reconnect and retry."));
             return false;
         }
-        const auto pin = manager_->shell()->pinSession(syncSession);
+        const auto pin = manager_->shell()->pinSession(confirmation.sessionId);
         // Check quickly if the console has any custom games missing locally before pulling a full archive
         ctx.setStatus(QStringLiteral("Checking console for unimported games..."));
         bool preListOk = false;
@@ -2160,19 +2273,25 @@ void MainWindow::onExportGamesClicked() {
     if (!WaitingConsoleDialog::waitForConsole(manager_, WaitingConsoleDialog::Mode::SshOnline, this)) {
         return;
     }
+    if (!ensureTargetConsoleSelected(QStringLiteral("exporting games"))) {
+        return;
+    }
     QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("Export Games to Folder"), QDir::homePath());
     if (dir.isEmpty()) return;
+
+    const bool online = (manager_->info().state == core::ConnectionState::Online);
+    const auto consoleType = core::effectiveWorkspaceConsole(
+        online, manager_->info().detectedConsole, settings_.targetConsole);
 
     tasks::SyncOptions opts;
     opts.maxGamesPerFolder = settings_.maxGamesPerFolder;
     opts.separateGameStorage = true;
     opts.linkedExport = false;
     opts.customFolders.load(
-        games::FolderStructure::pathForLibrary(library_->libraryDir(), library_->consoleType()));
+        games::FolderStructure::pathForLibrary(library_->libraryDir(), consoleType));
 
     library_->saveSelectionState();
     const QString libDir = library_->libraryDir();
-    const auto consoleType = library_->consoleType();
 
     runAsyncTask(QStringLiteral("Exporting games..."), [dir, opts, libDir, consoleType](core::TaskContext& ctx) {
         games::GameLibrary exportLib(games::LibraryRole::PcLibrary, libDir);
@@ -2663,13 +2782,17 @@ void MainWindow::onOpenSaveStateManagerClicked() {
 }
 
 void MainWindow::onOpenFolderManagerClicked() {
+    if (!ensureTargetConsoleSelected(QStringLiteral("managing folders"))) {
+        return;
+    }
     const QString path = games::FolderStructure::pathForLibrary(library_->libraryDir(), library_->consoleType());
     games::FolderStructure structure;
     structure.load(path);
 
     FolderManagerDialog dlg(structure, library_->games(), this);
-    if (dlg.exec() == QDialog::Accepted) {
-        dlg.resultStructure().save(path);
+    if (dlg.exec() == QDialog::Accepted && !dlg.resultStructure().save(path)) {
+        QMessageBox::warning(this, QStringLiteral("Folder Manager"),
+                             QStringLiteral("Could not save the folder layout to %1.").arg(path));
     }
 }
 
@@ -3333,37 +3456,59 @@ void MainWindow::finishManualKernelUpdateCheck(const QPointer<QWidget>& parentGu
 }
 
 void MainWindow::onOpenSettings() {
-    const bool online = (manager_->info().state == core::ConnectionState::Online);
-    SettingsDialog dlg(settings_, online, manager_->info().configValues, this);
+    const auto initial = manager_->info();
+    const bool online = initial.state == core::ConnectionState::Online;
+    SettingsDialog dlg(settings_, online, initial.detectedConsole, initial.configValues, this);
+    connect(manager_, &core::HakchiManager::consoleInfoUpdated, &dlg, [&dlg](const core::ConsoleInfo& info) {
+        dlg.updateDetectedTarget(info.state == core::ConnectionState::Online
+                                     ? info.detectedConsole : core::ConsoleType::Unknown);
+    });
     connect(&dlg, &SettingsDialog::checkKernelUpdatesRequested, this, [this, &dlg]() {
         checkKernelPackageUpdatesManually(&dlg);
     });
     if (dlg.exec() == QDialog::Accepted) {
-        settings_ = dlg.settings();
+        const auto current = manager_->info();
+        const bool nowOnline = current.state == core::ConnectionState::Online;
+        auto updated = dlg.settings();
+        if (nowOnline && core::isTargetConsole(current.detectedConsole))
+            updated.targetConsole = current.detectedConsole;
+        settings_ = updated;
         settings_.save();
+        const auto activeConsole = settings_.targetConsole;
         library_->setCoverOptions({settings_.compressBoxArtPngs, settings_.centerBoxArtThumbnails});
         library_->setAutoPatchOnImport(settings_.autoPatchOnImport);
         if (gamesPage_) {
+            gamesPage_->setConsoleType(activeConsole);
             gamesPage_->setShowAllCores(settings_.showAllCores);
             gamesPage_->setAlwaysShowCommandLine(settings_.alwaysShowCommandLine);
+        } else {
+            library_->setConsoleType(activeConsole);
         }
-        if (online && dlg.consoleConfigModified()) {
-            const auto cfg = dlg.consoleConfig();
-            if (!taskRunner_->isRunning()) {
-                runAsyncTask(QStringLiteral("Syncing console configuration..."),
-                             [this, cfg](core::TaskContext& ctx) {
-                                 ctx.setStatus(QStringLiteral("Writing p0000_config to console..."));
-                                 manager_->syncRemoteConfig(cfg, false);
-                                 ctx.log(QStringLiteral("Synced console configuration (p0000_config)."));
-                                 return true;
-                             },
-                             TaskCancelPolicy::ReadOnly);
-            } else {
-                pendingRemoteConfigSync_ = cfg;
-                onLogMessage(QStringLiteral("Queued console configuration sync (p0000_config) until current operation finishes."));
-            }
+        if (dlg.consoleConfigModified()) {
+            submitRemoteConfig({{initial.sshSessionId, initial.detectedConsole}, dlg.consoleConfig()});
         }
     }
+}
+
+void MainWindow::submitRemoteConfig(const core::RemoteConfigUpdate& update) {
+    const auto* shell = manager_->shell();
+    if (!update.session.matches(manager_->info(), shell->isOnline() ? shell->sessionId() : 0)) {
+        onLogMessage(QStringLiteral("Console settings skipped because the connection changed or is not ready."));
+        return;
+    }
+    if (taskRunner_->isRunning()) {
+        pendingRemoteConfigSync_ = update;
+        onLogMessage(QStringLiteral("Queued console configuration sync (p0000_config) until current operation finishes."));
+        return;
+    }
+    runAsyncTask(QStringLiteral("Syncing console configuration..."),
+                 [this, update](core::TaskContext& ctx) {
+                     ctx.setStatus(QStringLiteral("Writing p0000_config to console..."));
+                     manager_->syncRemoteConfig(update);
+                     ctx.log(QStringLiteral("Synced console configuration (p0000_config)."));
+                     return true;
+                 },
+                 TaskCancelPolicy::ReadOnly);
 }
 
 void MainWindow::onOpenLinuxSetup() {

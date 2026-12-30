@@ -1740,7 +1740,7 @@ private slots:
                  (QStringList{QStringLiteral("fceumm"), QStringLiteral("nestopia")}));
         QCOMPARE(idsOf(CoreRegistry::compatibleCoresForGame(
                      nesOnSnes.code, nesOnSnes.directory, nesOnSnes.desktop.exec,
-                     ConsoleType::SNES_USA, {QStringLiteral("clover-kachikachi-wr")})),
+                     ConsoleType::SNES_USA, {QStringLiteral("kachikachi")})),
                  (QStringList{QStringLiteral("kachikachi"), QStringLiteral("fceumm"), QStringLiteral("nestopia")}));
 
         QCOMPARE(idsOf(CoreRegistry::compatibleCoresForGame(
@@ -1749,7 +1749,7 @@ private slots:
                               QStringLiteral("snes9x"), QStringLiteral("faust")}));
         QCOMPARE(idsOf(CoreRegistry::compatibleCoresForGame(
                      sfcOnNes.code, sfcOnNes.directory, sfcOnNes.desktop.exec,
-                     ConsoleType::NES, {QStringLiteral("clover-canoe-shvc-wr")})),
+                     ConsoleType::NES, {QStringLiteral("canoe-shvc")})),
                  (QStringList{QStringLiteral("canoe"), QStringLiteral("snes9x2010"),
                               QStringLiteral("snes9x2018"), QStringLiteral("snes9x"), QStringLiteral("faust")}));
 
@@ -1765,12 +1765,12 @@ private slots:
         QCOMPARE(CoreRegistry::missingCoreModuleReminder(kachiExec, {}, {}, ConsoleType::SNES_USA),
                  QStringLiteral("Kachikachi is not available on this console; select a RetroArch NES core instead."));
         QVERIFY(CoreRegistry::missingCoreModuleReminder(
-                    kachiExec, {QStringLiteral("clover-kachikachi-wr")}, {}, ConsoleType::SNES_USA)
+                    kachiExec, {QStringLiteral("kachikachi")}, {}, ConsoleType::SNES_USA)
                     .isEmpty());
         QCOMPARE(CoreRegistry::missingCoreModuleReminder(canoeExec, {}, {}, ConsoleType::NES),
                  QStringLiteral("Canoe is not available on this console; select a RetroArch SNES core instead."));
         QVERIFY(CoreRegistry::missingCoreModuleReminder(
-                    canoeExec, {QStringLiteral("clover-canoe-shvc-wr")}, {}, ConsoleType::NES)
+                    canoeExec, {QStringLiteral("canoe-shvc")}, {}, ConsoleType::NES)
                     .isEmpty());
 
         // 6. Multi-file .7z archive: compatibilityWarning extracts only the target ROM entry

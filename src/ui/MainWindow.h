@@ -114,8 +114,10 @@ private:
     void updateStatusDot();
     void updateConsoleMetricsUi(const core::ConsoleInfo& info);
     void startInitialConsoleLoad();
+    void submitRemoteConfig(const core::RemoteConfigUpdate& update);
     bool promptBusyDeletionState();
     bool promptDamagedDeletionState(bool forcePrompt = false);
+    bool ensureTargetConsoleSelected(const QString& actionLabel);
     void promptConsoleImportAndContinue(const QString& libDir,
                                         const QSet<QString>& remoteCodes,
                                         bool listedOk);
@@ -225,7 +227,7 @@ private:
     std::optional<PendingKernelPrompt> pendingKernelPrompt_;
     std::optional<PendingManualKernelCheck> pendingManualKernelCheck_;
     std::optional<PendingConsoleImportPrompt> pendingConsoleImportPrompt_;
-    std::optional<QMap<QString, QString>> pendingRemoteConfigSync_;
+    std::optional<core::RemoteConfigUpdate> pendingRemoteConfigSync_;
     std::optional<bool> pendingKernelFlashIsReset_;
     TaskCancelPolicy currentTaskPolicy_ = TaskCancelPolicy::ReadOnly;
     QString currentTaskTitle_;
@@ -235,6 +237,7 @@ private:
 
     AppSettings settings_;
     core::ConnectionState lastConsoleState_ = core::ConnectionState::Disconnected;
+    core::ConsoleType lastDetectedConsole_ = core::ConsoleType::Unknown;
     bool needsInitialSyncRefresh_ = false;
     bool damagedStatePrompted_ = false;
     bool busyStatePrompted_ = false;

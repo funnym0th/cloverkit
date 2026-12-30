@@ -1365,8 +1365,8 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
     }
 
     const auto info = mgr->info();
-    if (!info.sshSessionId || info.sshSessionId != mgr->shell()->sessionId()
-        || core::systemCodeToConsoleType(info.systemCode) == core::ConsoleType::Unknown) {
+    const core::ConsoleSession target{info.sshSessionId, library.consoleType()};
+    if (!target.matches(info, mgr->shell()->sessionId())) {
         ctx.log(QStringLiteral("Console session or system could not be verified."));
         return false;
     }

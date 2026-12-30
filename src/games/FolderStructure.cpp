@@ -2,6 +2,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QSaveFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -54,7 +55,11 @@ void FolderNode::collectCodes(QSet<QString>& out) const {
 }
 
 QString FolderStructure::pathForLibrary(const QString& libraryDir, core::ConsoleType type) {
-    return QDir(libraryDir).filePath(QStringLiteral("folders_%1.json").arg(core::consoleTypeToSystemCode(type)));
+    const QString sysCode = core::consoleTypeToSystemCode(type);
+    if (sysCode.isEmpty()) {
+        return {};
+    }
+    return QDir(libraryDir).filePath(QStringLiteral("folders_%1.json").arg(sysCode));
 }
 
 bool FolderStructure::load(const QString& jsonPath) {
@@ -80,17 +85,17 @@ bool FolderStructure::load(const QString& jsonPath) {
 }
 
 bool FolderStructure::save(const QString& jsonPath) const {
+    if (jsonPath.isEmpty()) {
+        return false;
+    }
     QDir().mkpath(QFileInfo(jsonPath).absolutePath());
     QJsonObject obj;
     obj.insert(QStringLiteral("enabled"), enabled);
     obj.insert(QStringLiteral("root"), root.toJson());
 
-    QFile f(jsonPath);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        return false;
-    }
-    f.write(QJsonDocument(obj).toJson(QJsonDocument::Indented));
-    return true;
+    QSaveFile f(jsonPath);
+    const auto data = QJsonDocument(obj).toJson(QJsonDocument::Indented);
+    return f.open(QIODevice::WriteOnly) && f.write(data) == data.size() && f.commit();
 }
 
 QSet<QString> FolderStructure::allAssignedCodes() const {
