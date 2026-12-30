@@ -12,9 +12,15 @@
 #include "tasks/SaveTasks.h"
 #include "tasks/SyncTasks.h"
 
+#include <QSemaphore>
+#include <future>
 #include <QLockFile>
+#include <QMutex>
+#include <QProcess>
 #include <QThread>
+#include <QWaitCondition>
 #include <QtTest/QtTest>
+#include <unistd.h>
 #include <zlib.h>
 
 using namespace hakchi::games;
@@ -137,21 +143,196 @@ private slots:
     }
 
     void testFolderSplittingLayout() {
-        QTemporaryDir tmpLib;
-        GameLibrary lib(LibraryRole::PcLibrary, tmpLib.path());
-        lib.setConsoleType(ConsoleType::SNES_USA);
-        lib.reload(); // 21 built-in games
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
 
-        SyncOptions opts;
-        opts.maxGamesPerFolder = 10; // Forces 3 pages (10 + 10 + 1)
-        auto syncSet = SyncTasks::buildLocalSyncSet(lib, opts);
+        auto createCustomGame = [&](GameLibrary& lib, const QString& name, char fill) -> QString {
+            const QString romPath = tmp.filePath(name + QStringLiteral(".sfc"));
+            QFile f(romPath);
+            if (!f.open(QIODevice::WriteOnly)) return {};
+            f.write(QByteArray(65536, fill));
+            f.close();
+            return lib.importRom(romPath, false).code;
+        };
 
-        // Expect 3 root page entries (000/CLV-S-00001..3) + 3 back entries (001..003/CLV-S-00000) = 6 folder desktop files
-        QCOMPARE(syncSet.size(), 6);
-        QVERIFY(syncSet[0].relativePath.contains(QStringLiteral("./000/CLV-S-00001/")));
-        QVERIFY(syncSet[0].inlineData.contains("Exec=/bin/chmenu 001"));
-        QVERIFY(syncSet[1].relativePath.contains(QStringLiteral("./001/CLV-S-00000/")));
-        QVERIFY(syncSet[1].inlineData.contains("Exec=/bin/chmenu 000"));
+        auto desktopEntriesOf = [](const QVector<SyncFileInfo>& set) {
+            QMap<QString, QByteArray> out;
+            for (const auto& entry : set) {
+                if (entry.relativePath.endsWith(QStringLiteral(".desktop")) && !entry.inlineData.isEmpty()) {
+                    out.insert(entry.relativePath, entry.inlineData);
+                }
+            }
+            return out;
+        };
+
+        auto hasRelativePath = [](const QVector<SyncFileInfo>& set, const QString& rel) {
+            for (const auto& entry : set) {
+                if (entry.relativePath == rel) return true;
+            }
+            return false;
+        };
+
+        auto customGameFolder = [](const QVector<SyncFileInfo>& set, const QString& code) -> QString {
+            const QString needle = QLatin1Char('/') + code + QLatin1Char('/');
+            for (const auto& entry : set) {
+                if (entry.relativePath.contains(needle)) {
+                    const QStringList parts = entry.relativePath.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+                    if (parts.size() >= 3) return parts[1];
+                }
+            }
+            return {};
+        };
+
+        // 1. Originals only (21 built-in SNES games, 0 custom): all originals stay in 000/, 0 CLV-S-* folders
+        {
+            GameLibrary lib(LibraryRole::PcLibrary, tmp.filePath(QStringLiteral("lib_orig_only")));
+            lib.setConsoleType(ConsoleType::SNES_USA);
+            lib.reload();
+            QCOMPARE(lib.games().size(), 21);
+
+            SyncOptions opts;
+            opts.maxGamesPerFolder = 10;
+            const auto syncSet = SyncTasks::buildLocalSyncSet(lib, opts);
+            QVERIFY(syncSet.isEmpty());
+
+            const QString linkScript = SyncTasks::buildOriginalGamesLinkScript(
+                QStringLiteral("/var/lib/hakchi/games/snes-usa"),
+                QStringLiteral("/var/squashfs/usr/share/games"), lib, opts);
+            QVERIFY(linkScript.contains(QStringLiteral("/000/CLV-P-")));
+            QVERIFY(!linkScript.contains(QStringLiteral("/001/CLV-P-")));
+        }
+
+        // 2. Originals + custom games (<= maxGamesPerFolder): originals stay in 000/, custom in 001/ ("More games...") with Back -> 000/
+        {
+            GameLibrary lib(LibraryRole::PcLibrary, tmp.filePath(QStringLiteral("lib_orig_plus_custom")));
+            lib.setConsoleType(ConsoleType::SNES_USA);
+            lib.reload();
+            const QString c1 = createCustomGame(lib, QStringLiteral("CustomA"), '\x11');
+            const QString c2 = createCustomGame(lib, QStringLiteral("CustomB"), '\x22');
+            const QString c3 = createCustomGame(lib, QStringLiteral("CustomC"), '\x33');
+            QVERIFY(!c1.isEmpty() && !c2.isEmpty() && !c3.isEmpty());
+
+            SyncOptions opts;
+            opts.maxGamesPerFolder = 30;
+            const auto syncSet = SyncTasks::buildLocalSyncSet(lib, opts);
+            const auto desktops = desktopEntriesOf(syncSet);
+            QCOMPARE(desktops.size(), 2);
+
+            QVERIFY(desktops.contains(QStringLiteral("./000/CLV-S-00001/CLV-S-00001.desktop")));
+            QVERIFY(desktops.value(QStringLiteral("./000/CLV-S-00001/CLV-S-00001.desktop")).contains("Name=More games..."));
+            QVERIFY(desktops.value(QStringLiteral("./000/CLV-S-00001/CLV-S-00001.desktop")).contains("Exec=/bin/chmenu 001"));
+            QVERIFY(desktops.value(QStringLiteral("./000/CLV-S-00001/CLV-S-00001.desktop")).contains("Icon=/var/games/CLV-S-00001/CLV-S-00001.png"));
+            QVERIFY(hasRelativePath(syncSet, QStringLiteral("./000/CLV-S-00001/CLV-S-00001.png")));
+            QVERIFY(hasRelativePath(syncSet, QStringLiteral("./000/CLV-S-00001/CLV-S-00001_small.png")));
+
+            QVERIFY(desktops.contains(QStringLiteral("./001/CLV-S-00000/CLV-S-00000.desktop")));
+            QVERIFY(desktops.value(QStringLiteral("./001/CLV-S-00000/CLV-S-00000.desktop")).contains("Name=Back"));
+            QVERIFY(desktops.value(QStringLiteral("./001/CLV-S-00000/CLV-S-00000.desktop")).contains("Exec=/bin/chmenu 000"));
+            QVERIFY(desktops.value(QStringLiteral("./001/CLV-S-00000/CLV-S-00000.desktop")).contains("Icon=/var/games/CLV-S-00000/CLV-S-00000.png"));
+            QVERIFY(hasRelativePath(syncSet, QStringLiteral("./001/CLV-S-00000/CLV-S-00000.png")));
+            QVERIFY(hasRelativePath(syncSet, QStringLiteral("./001/CLV-S-00000/CLV-S-00000_small.png")));
+
+            for (const auto& desktopBytes : desktops) {
+                QVERIFY(!desktopBytes.contains("/usr/share/games/nes/kachikachi/folder.png"));
+            }
+
+            // Custom games all live in 001/ (never mixed into 000/)
+            QCOMPARE(customGameFolder(syncSet, c1), QStringLiteral("001"));
+            QCOMPARE(customGameFolder(syncSet, c2), QStringLiteral("001"));
+            QCOMPARE(customGameFolder(syncSet, c3), QStringLiteral("001"));
+
+            // All originals stay in 000/
+            const QString linkScript = SyncTasks::buildOriginalGamesLinkScript(
+                QStringLiteral("/var/lib/hakchi/games/snes-usa"),
+                QStringLiteral("/var/squashfs/usr/share/games"), lib, opts);
+            QVERIFY(linkScript.contains(QStringLiteral("/000/CLV-P-")));
+            QVERIFY(!linkScript.contains(QStringLiteral("/001/CLV-P-")));
+        }
+
+        // 3. Originals + custom games (> maxGamesPerFolder): More games... (001/) splits equally into Page 1..N (002..004/) with Back -> 001/
+        {
+            GameLibrary lib(LibraryRole::PcLibrary, tmp.filePath(QStringLiteral("lib_orig_plus_many_custom")));
+            lib.setConsoleType(ConsoleType::SNES_USA);
+            lib.reload();
+            QStringList codes;
+            for (int i = 0; i < 5; ++i) {
+                codes << createCustomGame(lib, QStringLiteral("SplitGame_%1").arg(i), static_cast<char>(0x40 + i));
+            }
+
+            SyncOptions opts;
+            opts.maxGamesPerFolder = 2; // 5 custom -> partsCount=3, perPart=2 -> pages 002 (2), 003 (2), 004 (1)
+            const auto syncSet = SyncTasks::buildLocalSyncSet(lib, opts);
+            const auto desktops = desktopEntriesOf(syncSet);
+            // 000/More games..., 001/Back, 001/Page 1..3, 002..004/Back = 8 folder desktop files
+            QCOMPARE(desktops.size(), 8);
+            QVERIFY(desktops.value(QStringLiteral("./000/CLV-S-00001/CLV-S-00001.desktop")).contains("Name=More games..."));
+            QVERIFY(desktops.value(QStringLiteral("./000/CLV-S-00001/CLV-S-00001.desktop")).contains("Exec=/bin/chmenu 001"));
+            QVERIFY(desktops.value(QStringLiteral("./001/CLV-S-00000/CLV-S-00000.desktop")).contains("Exec=/bin/chmenu 000"));
+            QVERIFY(desktops.value(QStringLiteral("./001/CLV-S-00002/CLV-S-00002.desktop")).contains("Name=Page 1"));
+            QVERIFY(desktops.value(QStringLiteral("./001/CLV-S-00002/CLV-S-00002.desktop")).contains("Exec=/bin/chmenu 002"));
+            QVERIFY(desktops.value(QStringLiteral("./001/CLV-S-00003/CLV-S-00003.desktop")).contains("Name=Page 2"));
+            QVERIFY(desktops.value(QStringLiteral("./001/CLV-S-00003/CLV-S-00003.desktop")).contains("Exec=/bin/chmenu 003"));
+            QVERIFY(desktops.value(QStringLiteral("./001/CLV-S-00004/CLV-S-00004.desktop")).contains("Name=Page 3"));
+            QVERIFY(desktops.value(QStringLiteral("./001/CLV-S-00004/CLV-S-00004.desktop")).contains("Exec=/bin/chmenu 004"));
+            QVERIFY(desktops.value(QStringLiteral("./002/CLV-S-00000/CLV-S-00000.desktop")).contains("Exec=/bin/chmenu 001"));
+            QVERIFY(desktops.value(QStringLiteral("./003/CLV-S-00000/CLV-S-00000.desktop")).contains("Exec=/bin/chmenu 001"));
+            QVERIFY(desktops.value(QStringLiteral("./004/CLV-S-00000/CLV-S-00000.desktop")).contains("Exec=/bin/chmenu 001"));
+
+            QMap<QString, int> countPerPage;
+            for (const QString& code : codes) {
+                const QString folder = customGameFolder(syncSet, code);
+                QVERIFY(folder == QStringLiteral("002") || folder == QStringLiteral("003") || folder == QStringLiteral("004"));
+                countPerPage[folder]++;
+            }
+            QCOMPARE(countPerPage.value(QStringLiteral("002")), 2);
+            QCOMPARE(countPerPage.value(QStringLiteral("003")), 2);
+            QCOMPARE(countPerPage.value(QStringLiteral("004")), 1);
+            for (const auto& desktopBytes : desktops) {
+                QVERIFY(!desktopBytes.contains("/usr/share/games/nes/kachikachi/folder.png"));
+            }
+        }
+
+        // 4. No originals selected: custom games stay directly in 000/ (and split into 001..00N only when > maxGamesPerFolder)
+        {
+            GameLibrary lib(LibraryRole::PcLibrary, tmp.filePath(QStringLiteral("lib_custom_only")));
+            lib.setConsoleType(ConsoleType::SNES_USA);
+            lib.setIncludeOriginalGames(false);
+            lib.reload();
+            QStringList codes;
+            for (int i = 0; i < 4; ++i) {
+                codes << createCustomGame(lib, QStringLiteral("OnlyCustom_%1").arg(i), static_cast<char>(0x60 + i));
+            }
+
+            SyncOptions unsplitOpts;
+            unsplitOpts.maxGamesPerFolder = 30;
+            const auto unsplitSet = SyncTasks::buildLocalSyncSet(lib, unsplitOpts);
+            QVERIFY(desktopEntriesOf(unsplitSet).isEmpty());
+            for (const QString& code : codes) {
+                QCOMPARE(customGameFolder(unsplitSet, code), QStringLiteral("000"));
+            }
+
+            SyncOptions splitOpts;
+            splitOpts.maxGamesPerFolder = 3; // 4 custom -> partsCount=2, perPart=2 -> 001 (2), 002 (2)
+            const auto splitSet = SyncTasks::buildLocalSyncSet(lib, splitOpts);
+            const auto desktops = desktopEntriesOf(splitSet);
+            QCOMPARE(desktops.size(), 4);
+            QVERIFY(desktops.value(QStringLiteral("./000/CLV-S-00001/CLV-S-00001.desktop")).contains("Name=Page 1"));
+            QVERIFY(desktops.value(QStringLiteral("./000/CLV-S-00001/CLV-S-00001.desktop")).contains("Exec=/bin/chmenu 001"));
+            QVERIFY(desktops.value(QStringLiteral("./000/CLV-S-00002/CLV-S-00002.desktop")).contains("Name=Page 2"));
+            QVERIFY(desktops.value(QStringLiteral("./000/CLV-S-00002/CLV-S-00002.desktop")).contains("Exec=/bin/chmenu 002"));
+            QVERIFY(desktops.value(QStringLiteral("./001/CLV-S-00000/CLV-S-00000.desktop")).contains("Exec=/bin/chmenu 000"));
+            QVERIFY(desktops.value(QStringLiteral("./002/CLV-S-00000/CLV-S-00000.desktop")).contains("Exec=/bin/chmenu 000"));
+
+            QMap<QString, int> countPerPage;
+            for (const QString& code : codes) {
+                countPerPage[customGameFolder(splitSet, code)]++;
+            }
+            QCOMPARE(countPerPage.value(QStringLiteral("001")), 2);
+            QCOMPARE(countPerPage.value(QStringLiteral("002")), 2);
+            for (const auto& desktopBytes : desktops) {
+                QVERIFY(!desktopBytes.contains("/usr/share/games/nes/kachikachi/folder.png"));
+            }
+        }
     }
 
     void testCoreRegistryAndExecRewrite() {
@@ -241,16 +422,24 @@ private slots:
 
         // Expect: 000/CLV-S-00001 (RPGs -> 001), 001/CLV-S-00000 (Back -> 000),
         //         001/CLV-S-00002 (Action RPGs -> 002), 002/CLV-S-00000 (Back -> 001)
-        QCOMPARE(syncSet.size(), 4);
-        QVERIFY(syncSet[0].relativePath.contains(QStringLiteral("./000/CLV-S-00001/")));
-        QVERIFY(syncSet[0].inlineData.contains("Exec=/bin/chmenu 001"));
-        QVERIFY(syncSet[0].inlineData.contains("Name=RPGs"));
-        QVERIFY(syncSet[1].relativePath.contains(QStringLiteral("./001/CLV-S-00000/")));
-        QVERIFY(syncSet[1].inlineData.contains("Exec=/bin/chmenu 000"));
-        QVERIFY(syncSet[2].relativePath.contains(QStringLiteral("./001/CLV-S-00002/")));
-        QVERIFY(syncSet[2].inlineData.contains("Exec=/bin/chmenu 002"));
-        QVERIFY(syncSet[3].relativePath.contains(QStringLiteral("./002/CLV-S-00000/")));
-        QVERIFY(syncSet[3].inlineData.contains("Exec=/bin/chmenu 001"));
+        // plus stock folder/back PNG + _small.png icons for each folder.
+        QVector<SyncFileInfo> desktops;
+        for (const auto& entry : syncSet) {
+            if (entry.relativePath.endsWith(QStringLiteral(".desktop"))) {
+                desktops.push_back(entry);
+                QVERIFY(!entry.inlineData.contains("/usr/share/games/nes/kachikachi/folder.png"));
+            }
+        }
+        QCOMPARE(desktops.size(), 4);
+        QVERIFY(desktops[0].relativePath.contains(QStringLiteral("./000/CLV-S-00001/")));
+        QVERIFY(desktops[0].inlineData.contains("Exec=/bin/chmenu 001"));
+        QVERIFY(desktops[0].inlineData.contains("Name=RPGs"));
+        QVERIFY(desktops[1].relativePath.contains(QStringLiteral("./001/CLV-S-00000/")));
+        QVERIFY(desktops[1].inlineData.contains("Exec=/bin/chmenu 000"));
+        QVERIFY(desktops[2].relativePath.contains(QStringLiteral("./001/CLV-S-00002/")));
+        QVERIFY(desktops[2].inlineData.contains("Exec=/bin/chmenu 002"));
+        QVERIFY(desktops[3].relativePath.contains(QStringLiteral("./002/CLV-S-00000/")));
+        QVERIFY(desktops[3].inlineData.contains("Exec=/bin/chmenu 001"));
     }
 
     void testFramebufferDecodeAndBootSplash() {
@@ -1830,6 +2019,14 @@ private slots:
             QVERIFY(f.open(QIODevice::WriteOnly));
             f.write("[Desktop Entry]\nName=Patched Game\n");
         }
+        const QString mainPngPath = QDir(gameDir).filePath(QStringLiteral("CLV-U-PATCH.png"));
+        const QString smallPngPath = QDir(gameDir).filePath(QStringLiteral("CLV-U-PATCH_small.png"));
+        {
+            QImage cover(64, 64, QImage::Format_RGB32);
+            cover.fill(Qt::darkBlue);
+            QVERIFY(cover.save(mainPngPath, "PNG"));
+            QVERIFY(cover.scaled(40, 40).save(smallPngPath, "PNG"));
+        }
         // Hidden marker file written by GamesPage::onPatchRomClicked()
         const QString patchedPath = QDir(gameDir).filePath(QStringLiteral(".patched"));
         {
@@ -1854,6 +2051,8 @@ private slots:
         };
         addRemote(QStringLiteral("game.sfc"), romPath);
         addRemote(QStringLiteral("CLV-U-PATCH.desktop"), desktopPath);
+        addRemote(QStringLiteral("CLV-U-PATCH.png"), mainPngPath);
+        addRemote(QStringLiteral("CLV-U-PATCH_small.png"), smallPngPath);
 
         // Hidden .patched file is not uploaded, so game must not be flagged as Modified
         QVERIFY(!SyncTasks::isGameModifiedOnRemote(game, remoteFiles));
@@ -1924,6 +2123,56 @@ private slots:
         QVERIFY(!restarted.isPendingDelete(g2.code));
         QVERIFY(restarted.findByCode(g1.code) && restarted.findByCode(g1.code)->selected == true);
         QVERIFY(restarted.findByCode(g2.code) && restarted.findByCode(g2.code)->selected == false);
+    }
+
+    void testGameActivityLog() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        GameLibrary lib(LibraryRole::PcLibrary, tmp.filePath(QStringLiteral("lib")));
+        lib.setIncludeOriginalGames(false);
+        const auto add = [&](const QString& title, char fill) {
+            QFile rom(tmp.filePath(title + QStringLiteral(".sfc")));
+            if (!rom.open(QIODevice::WriteOnly)) return GameEntry{};
+            rom.write(QByteArray(65536, fill));
+            rom.close();
+            return lib.importRom(rom.fileName(), false);
+        };
+        const auto first = add(QStringLiteral("First Game"), 'A');
+        const auto second = add(QStringLiteral("Second Game"), 'B');
+        QVERIFY(!first.code.isEmpty() && !second.code.isEmpty() && first.code != second.code);
+        const auto file = [](const QString& code, const QString& suffix) {
+            SyncFileInfo info;
+            info.relativePath = QStringLiteral("./001/%1/%1%2").arg(code, suffix);
+            return info;
+        };
+        const QVector<SyncFileInfo> uploads = {
+            file(first.code, ".desktop"), file("CLV-S-00000", ".desktop"),
+            file(second.code, ".png"), file(first.code, ".sfrom"),
+            file("CLV-P-SAAAE", ".png"), file(second.code, "_small.png")
+        };
+        const QString firstLabel = first.desktop.name + " (" + first.code + ")";
+        const QString secondLabel = second.desktop.name + " (" + second.code + ")";
+        const QHash<QString, QString> previous{{second.code, QStringLiteral("000")}};
+        QCOMPARE(SyncTasks::uploadActivity(lib, uploads, previous),
+                 (QStringList{"Added to console: " + firstLabel, "Updated on console: " + secondLabel}));
+        QVERIFY(SyncTasks::uploadActivity(lib, {}, previous).isEmpty());
+
+        QStringList log;
+        connect(&lib, &GameLibrary::logMessage, this, [&](const QString& msg) { log.append(msg); });
+        lib.deleteGames({first.code, second.code}, {second.code});
+        QCOMPARE(log, (QStringList{"Deleted from PC library: " + firstLabel, "Pending deletion: " + secondLabel}));
+        QCOMPARE(lib.activityLabel(first.code), first.code);
+        QVERIFY(SyncTasks::removalActivity(lib, {}, true, {}).isEmpty());
+        QCOMPARE(SyncTasks::removalActivity(lib, {second.code}, true, {}),
+                 QStringList{"Removed from console: " + secondLabel});
+        QCOMPARE(SyncTasks::removalActivity(lib, {first.code}, true, {}),
+                 QStringList{"Removed from console: " + first.code});
+        const QStringList unconfirmed{"Console removal unconfirmed: " + secondLabel};
+        QCOMPARE(SyncTasks::removalActivity(lib, {second.code}, false, {}), unconfirmed);
+        QCOMPARE(SyncTasks::removalActivity(lib, {second.code}, true, {second.code}), unconfirmed);
+        QCOMPARE(lib.finalizePendingDeletes({second.code}), 1);
+        QCOMPARE(log.size(), 3);
+        QCOMPARE(log.last(), "Deleted from PC library: " + secondLabel);
     }
 
     void testNeverSeenGameRemovedAndTombstoned() {
@@ -2047,6 +2296,9 @@ private slots:
             df.name = title;
             df.exec = QStringLiteral("/bin/snes9x2010 /var/games/%1/%1.sfc").arg(code);
             QVERIFY(df.saveToFile(QDir(dir).filePath(code + QStringLiteral(".desktop")), true, false));
+            QFile rf(QDir(dir).filePath(code + QStringLiteral(".sfc")));
+            QVERIFY(rf.open(QIODevice::WriteOnly));
+            rf.write("ROM");
         };
         writeStagedGame(tombCode, QStringLiteral("Deleted On PC"));
         writeStagedGame(pendCode, QStringLiteral("Console Copy Should Not Overwrite Pending"));
@@ -2763,6 +3015,2147 @@ private slots:
         QVERIFY(busyLib.isPendingDelete(g2.code));
         QVERIFY(busyLib.isSeenCode(g2.code));
         QVERIFY(canRunAutomaticImport(busyLib.isTombstoneStateDamaged(), busyLib.isTombstoneStateBusy()));
+    }
+
+    // ---- Phase 1.1 hardening deterministic regression tests (findings #1-#8 + refinements 1-3) ----
+
+    void testPhase11_1_CorruptPendingBlocksAutoImportAndSeenOnlyDoesNot() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString libDir = tmp.filePath(QStringLiteral("lib"));
+        GameLibrary lib(LibraryRole::PcLibrary, libDir);
+        lib.setIncludeOriginalGames(false);
+
+        const QString rom1 = tmp.filePath(QStringLiteral("P11_1A.sfc"));
+        {
+            QFile f(rom1);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(QByteArray(65536, '\x12'));
+        }
+        const GameEntry g1 = lib.importRom(rom1, false);
+        lib.deleteGames({g1.code}, {}); // Valid .deleted.json
+        QVERIFY(lib.isTombstoned(g1.code));
+
+        // Corrupt .pending_delete.json while .deleted.json remains valid
+        const QByteArray corruptPending("{broken pending json!!!");
+        const QString pendingPath = DeletionStateStore::pendingDeletesFilePath(libDir);
+        {
+            QFile pf(pendingPath);
+            QVERIFY(pf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            pf.write(corruptPending);
+        }
+
+        GameLibrary reloaded(LibraryRole::PcLibrary, libDir);
+        reloaded.setIncludeOriginalGames(false);
+        reloaded.reload();
+        QVERIFY(!reloaded.isTombstoneStateDamaged());
+        QVERIFY(reloaded.isPendingDeleteStateDamaged());
+        QVERIFY(!canRunAutomaticImport(
+            reloaded.isTombstoneStateDamaged(),
+            reloaded.isDeletionStateBusy(),
+            reloaded.isPendingDeleteStateDamaged()));
+
+        // Staged auto-import also fails closed under lock and leaves damaged file untouched
+        const QString stagingDir = tmp.filePath(QStringLiteral("staging"));
+        const QString newCode = QStringLiteral("CLV-U-AUTO1");
+        const QString stagedDir = QDir(stagingDir).filePath(QStringLiteral("000/") + newCode);
+        QVERIFY(QDir().mkpath(stagedDir));
+        {
+            DesktopFile df;
+            df.code = newCode;
+            df.name = QStringLiteral("Auto Import Blocked");
+            df.exec = QStringLiteral("/bin/snes9x2010 /var/games/%1/%1.sfc").arg(newCode);
+            QVERIFY(df.saveToFile(QDir(stagedDir).filePath(newCode + QStringLiteral(".desktop")), true, false));
+            QFile rf(QDir(stagedDir).filePath(newCode + QStringLiteral(".sfc")));
+            QVERIFY(rf.open(QIODevice::WriteOnly));
+            rf.write("ROM");
+        }
+        StagedImportOptions stageOpts;
+        stageOpts.onlyMissing = true;
+        const StagedImportResult blockedRes =
+            SyncTasks::importStagedGamesDirectoryDetailed(stagingDir, libDir, stageOpts);
+        QVERIFY(!blockedRes.ok());
+        QVERIFY(blockedRes.stateUnavailable);
+        QCOMPARE(blockedRes.importedCount, 0);
+        QVERIFY(!QDir(QDir(libDir).filePath(newCode)).exists());
+
+        // Damaged .pending_delete.json bytes survive untouched
+        {
+            QFile rf(pendingPath);
+            QVERIFY(rf.open(QIODevice::ReadOnly));
+            QCOMPARE(rf.readAll(), corruptPending);
+        }
+
+        // Repeat with ONLY .seen_codes.json damaged (reset pending deletes so only seen_codes is damaged)
+        QVERIFY(reloaded.resetPendingDeleteState());
+        QVERIFY(!reloaded.isPendingDeleteStateDamaged());
+        const QByteArray corruptSeen("{broken seen json!!!");
+        const QString seenPath = DeletionStateStore::seenCodesFilePath(libDir);
+        {
+            QFile sf(seenPath);
+            QVERIFY(sf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            sf.write(corruptSeen);
+        }
+        reloaded.reload();
+        QVERIFY(reloaded.isSeenCodesStateDamaged());
+        QVERIFY(!reloaded.isTombstoneStateDamaged());
+        QVERIFY(!reloaded.isPendingDeleteStateDamaged());
+        // Seen history only controls undoability on Delete, not auto-import skip eligibility
+        QVERIFY(canRunAutomaticImport(
+            reloaded.isTombstoneStateDamaged(),
+            reloaded.isDeletionStateBusy(),
+            reloaded.isPendingDeleteStateDamaged()));
+        {
+            QFile rf(seenPath);
+            QVERIFY(rf.open(QIODevice::ReadOnly));
+            QCOMPARE(rf.readAll(), corruptSeen);
+        }
+    }
+
+    void testPhase11_2_DamagedStateBlocksImportRomBeforeFirstWriteAndUsbUnaffected() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        auto writeStoredZip = [](const QString& zipPath, const QString& entryName, const QByteArray& content) -> bool {
+            const QByteArray nameBytes = entryName.toUtf8();
+            const uint32_t crc = static_cast<uint32_t>(
+                ::crc32(0, reinterpret_cast<const Bytef*>(content.constData()), static_cast<uInt>(content.size())));
+            const uint32_t sz = static_cast<uint32_t>(content.size());
+            const uint16_t nameLen = static_cast<uint16_t>(nameBytes.size());
+            QByteArray zip;
+            auto put16 = [&](uint16_t v) {
+                zip.append(static_cast<char>(v & 0xFFu));
+                zip.append(static_cast<char>((v >> 8) & 0xFFu));
+            };
+            auto put32 = [&](uint32_t v) {
+                zip.append(static_cast<char>(v & 0xFFu));
+                zip.append(static_cast<char>((v >> 8) & 0xFFu));
+                zip.append(static_cast<char>((v >> 16) & 0xFFu));
+                zip.append(static_cast<char>((v >> 24) & 0xFFu));
+            };
+            put32(0x04034B50u); put16(20); put16(0); put16(0); put16(0); put16(0);
+            put32(crc); put32(sz); put32(sz); put16(nameLen); put16(0);
+            zip.append(nameBytes); zip.append(content);
+            const uint32_t cdOffset = static_cast<uint32_t>(zip.size());
+            put32(0x02014B50u); put16(20); put16(20); put16(0); put16(0); put16(0); put16(0);
+            put32(crc); put32(sz); put32(sz); put16(nameLen); put16(0); put16(0);
+            put16(0); put16(0); put32(0); put32(0);
+            zip.append(nameBytes);
+            const uint32_t cdSize = static_cast<uint32_t>(zip.size()) - cdOffset;
+            put32(0x06054B50u); put16(0); put16(0); put16(1); put16(1);
+            put32(cdSize); put32(cdOffset); put16(0);
+            QFile zf(zipPath);
+            return zf.open(QIODevice::WriteOnly) && zf.write(zip) == zip.size();
+        };
+
+        const QByteArray romBytes(65536, '\x23');
+        const QString romPath = tmp.filePath(QStringLiteral("DamagedImport.sfc"));
+        const QString zipPath = tmp.filePath(QStringLiteral("DamagedImport.zip"));
+        {
+            QFile rf(romPath);
+            QVERIFY(rf.open(QIODevice::WriteOnly));
+            rf.write(romBytes);
+        }
+        QVERIFY(writeStoredZip(zipPath, QStringLiteral("DamagedImport.sfc"), romBytes));
+        const QString expectedCode = DesktopFile::generateClvCode(DesktopFile::computeCrc32(romBytes), 'U');
+
+        const QString libDir = tmp.filePath(QStringLiteral("lib"));
+        GameLibrary lib(LibraryRole::PcLibrary, libDir);
+        lib.setIncludeOriginalGames(false);
+
+        // 1. Damaged .deleted.json blocks direct and .zip import BEFORE creating gameDir
+        const QByteArray corruptDeleted("{corrupt deleted!!!");
+        const QString deletedPath = DeletionStateStore::tombstonesFilePath(libDir);
+        {
+            QFile f(deletedPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(corruptDeleted);
+        }
+        bool threwDirectDeleted = false;
+        try { lib.importRom(romPath, false); } catch (const std::exception&) { threwDirectDeleted = true; }
+        QVERIFY(threwDirectDeleted);
+        QVERIFY(!QDir(QDir(libDir).filePath(expectedCode)).exists());
+
+        bool threwZipDeleted = false;
+        try { lib.importRomOrArchive(zipPath, false); } catch (const std::exception&) { threwZipDeleted = true; }
+        QVERIFY(threwZipDeleted);
+        QVERIFY(!QDir(QDir(libDir).filePath(expectedCode)).exists());
+        {
+            QFile rf(deletedPath);
+            QVERIFY(rf.open(QIODevice::ReadOnly));
+            QCOMPARE(rf.readAll(), corruptDeleted);
+        }
+        QVERIFY(lib.resetTombstoneState());
+
+        // 2. Damaged .pending_delete.json blocks direct and .zip import BEFORE writing
+        const QByteArray corruptPending("{corrupt pending!!!");
+        const QString pendingPath = DeletionStateStore::pendingDeletesFilePath(libDir);
+        {
+            QFile f(pendingPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(corruptPending);
+        }
+        bool threwDirectPending = false;
+        try { lib.importRom(romPath, false); } catch (const std::exception&) { threwDirectPending = true; }
+        QVERIFY(threwDirectPending);
+        QVERIFY(!QDir(QDir(libDir).filePath(expectedCode)).exists());
+
+        bool threwZipPending = false;
+        try { lib.importRomOrArchive(zipPath, false); } catch (const std::exception&) { threwZipPending = true; }
+        QVERIFY(threwZipPending);
+        QVERIFY(!QDir(QDir(libDir).filePath(expectedCode)).exists());
+        {
+            QFile rf(pendingPath);
+            QVERIFY(rf.open(QIODevice::ReadOnly));
+            QCOMPARE(rf.readAll(), corruptPending);
+        }
+
+        // 3. UsbLibrary is completely unaffected and creates no PC state files
+        const QString usbDir = tmp.filePath(QStringLiteral("usb_000"));
+        QVERIFY(QDir().mkpath(usbDir));
+        GameLibrary usbLib(LibraryRole::UsbLibrary, usbDir);
+        usbLib.setIncludeOriginalGames(false);
+        const GameEntry usbDirect = usbLib.importRom(romPath, false);
+        QCOMPARE(usbDirect.code, expectedCode);
+        const QVector<GameEntry> usbZip = usbLib.importRomOrArchive(zipPath, false);
+        QCOMPARE(usbZip.size(), 1);
+        QCOMPARE(usbZip.first().code, expectedCode);
+        const QStringList usbHidden = QDir(usbDir).entryList(QDir::Hidden | QDir::Files | QDir::NoDotAndDotDot);
+        QVERIFY(usbHidden.isEmpty());
+    }
+
+    void testPhase11_3_StagedImportRechecksFreshStateUnderSingleLockWithBarrier() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString libDir = tmp.filePath(QStringLiteral("lib"));
+        const QString stagingDir = tmp.filePath(QStringLiteral("staging"));
+        GameLibrary lib(LibraryRole::PcLibrary, libDir);
+        lib.setIncludeOriginalGames(false);
+
+        const QString romPath = tmp.filePath(QStringLiteral("RaceGame.sfc"));
+        {
+            QFile f(romPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(QByteArray(65536, '\x34'));
+        }
+        const GameEntry g = lib.importRom(romPath, false);
+        const QString code = g.code;
+
+        // Build staged console copy of `code`
+        const QString stagedGameDir = QDir(stagingDir).filePath(QStringLiteral("000/") + code);
+        QVERIFY(QDir().mkpath(stagedGameDir));
+        {
+            DesktopFile df;
+            df.code = code;
+            df.name = QStringLiteral("Console Copy");
+            df.exec = QStringLiteral("/bin/snes9x2010 /var/games/%1/%1.sfc").arg(code);
+            QVERIFY(df.saveToFile(QDir(stagedGameDir).filePath(code + QStringLiteral(".desktop")), true, false));
+            QFile rf(QDir(stagedGameDir).filePath(code + QStringLiteral(".sfc")));
+            QVERIFY(rf.open(QIODevice::WriteOnly));
+            rf.write("ROM");
+        }
+
+        // Deterministic barrier (zero sleeps): pause worker after initial empty skipCodes snapshot
+        // while a second GameLibrary instance deletes & tombstones `code`, then resume.
+        QMutex mtx;
+        QWaitCondition cv;
+        bool reachedBarrier = false;
+        bool allowResume = false;
+
+        StagedImportOptions opts;
+        opts.onlyMissing = false;
+        opts.skipCodes = {}; // Stale initial snapshot (taken before second instance deletes `code`)
+        opts.recheckPcDeletionState = true;
+        opts.beforePublishHook = [&](const QString& hookCode) {
+            if (hookCode != code) return;
+            QMutexLocker lock(&mtx);
+            reachedBarrier = true;
+            cv.wakeAll();
+            while (!allowResume) {
+                cv.wait(&mtx);
+            }
+        };
+
+        StagedImportResult workerRes;
+        QThread* importThread = QThread::create([&]() {
+            workerRes = SyncTasks::importStagedGamesDirectoryDetailed(stagingDir, libDir, opts);
+        });
+        importThread->start();
+
+        {
+            QMutexLocker lock(&mtx);
+            while (!reachedBarrier) {
+                QVERIFY(cv.wait(&mtx, 5000));
+            }
+        }
+
+        // Second instance deletes & tombstones `code` while worker is paused at barrier
+        GameLibrary lib2(LibraryRole::PcLibrary, libDir);
+        lib2.setIncludeOriginalGames(false);
+        lib2.reload();
+        const DeleteGamesResult delRes = lib2.deleteGames({code}, {});
+        QCOMPARE(delRes.deletedNow, QStringList{code});
+        QVERIFY(lib2.isTombstoned(code));
+        QVERIFY(!QDir(QDir(libDir).filePath(code)).exists());
+
+        // Release worker; single-lock fresh recheck must skip `code` without deadlocking
+        {
+            QMutexLocker lock(&mtx);
+            allowResume = true;
+            cv.wakeAll();
+        }
+        QVERIFY(importThread->wait(5000));
+        delete importThread;
+
+        QVERIFY(workerRes.ok());
+        QCOMPARE(workerRes.importedCount, 0);
+        QVERIFY(workerRes.skippedCodes.contains(code));
+
+        // Reload must confirm `code` stays absent and tombstoned, with no leftover staging dirs
+        GameLibrary finalLib(LibraryRole::PcLibrary, libDir);
+        finalLib.setIncludeOriginalGames(false);
+        finalLib.reload();
+        QVERIFY(finalLib.findByCode(code) == nullptr);
+        QVERIFY(finalLib.isTombstoned(code));
+        const QStringList leftoverStages = QDir(libDir).entryList(
+            {QStringLiteral(".import-stage-*")}, QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot);
+        QVERIFY(leftoverStages.isEmpty());
+
+        // Scoped allowedRestoreCodes restores ONLY explicitly approved codes while still skipping
+        // other tombstoned codes under the single .state.lock.
+        const QString romApproved = tmp.filePath(QStringLiteral("ApprovedRestore.sfc"));
+        {
+            QFile f(romApproved);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(QByteArray(65536, '\x35'));
+        }
+        const GameEntry gApproved = finalLib.importRom(romApproved, false);
+        const QString approvedCode = gApproved.code;
+        finalLib.deleteGames({approvedCode}, {});
+        QVERIFY(finalLib.isTombstoned(approvedCode));
+
+        const QString stagingScoped = tmp.filePath(QStringLiteral("staging_scoped"));
+        for (const QString& c : {code, approvedCode}) {
+            const QString d = QDir(stagingScoped).filePath(QStringLiteral("000/") + c);
+            QVERIFY(QDir().mkpath(d));
+            DesktopFile df;
+            df.code = c;
+            df.name = c;
+            df.exec = QStringLiteral("/bin/snes9x2010 /var/games/%1/%1.sfc").arg(c);
+            QVERIFY(df.saveToFile(QDir(d).filePath(c + QStringLiteral(".desktop")), true, false));
+            QFile rf(QDir(d).filePath(c + QStringLiteral(".sfc")));
+            QVERIFY(rf.open(QIODevice::WriteOnly));
+            rf.write("ROM");
+        }
+        StagedImportOptions scopedOpts;
+        scopedOpts.onlyMissing = false;
+        scopedOpts.recheckPcDeletionState = true;
+        scopedOpts.allowedRestoreCodes = {approvedCode};
+        const StagedImportResult scopedRes =
+            SyncTasks::importStagedGamesDirectoryDetailed(stagingScoped, libDir, scopedOpts);
+        QVERIFY(scopedRes.ok());
+        QCOMPARE(scopedRes.importedCodes, QStringList{approvedCode});
+        QVERIFY(scopedRes.skippedCodes.contains(code));
+        QVERIFY(!QDir(QDir(libDir).filePath(code)).exists());
+        QVERIFY(QDir(QDir(libDir).filePath(approvedCode)).exists());
+    }
+
+    void testPhase11_4_ConfirmedRemoteRemovalAndEmptyVsMissingUploadPath() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        // 1. resolveUploadPath respects separateGameStorage
+        ConsoleInfo info;
+        info.remoteGameSyncPath = QStringLiteral("/var/lib/hakchi/games");
+        info.systemCode = QStringLiteral("snes-usa");
+        SyncOptions sepOpts;
+        sepOpts.separateGameStorage = true;
+        QCOMPARE(SyncTasks::resolveUploadPath(info, sepOpts), QStringLiteral("/var/lib/hakchi/games/snes-usa"));
+        SyncOptions flatOpts;
+        flatOpts.separateGameStorage = false;
+        QCOMPARE(SyncTasks::resolveUploadPath(info, flatOpts), QStringLiteral("/var/lib/hakchi/games"));
+
+        // 2. parseRemoteGameCodesListing distinguishes empty existing dir from missing/unavailable dir
+        bool okMissing = true;
+        const QSet<QString> missingCodes = SyncTasks::parseRemoteGameCodesListing(2, true, QString(), &okMissing);
+        QVERIFY(!okMissing);
+        QVERIFY(missingCodes.isEmpty());
+
+        bool okEmpty = false;
+        const QSet<QString> emptyCodes = SyncTasks::parseRemoteGameCodesListing(0, true, QStringLiteral("CLOVERKIT_LIST_COMPLETE\n"), &okEmpty);
+        QVERIFY(okEmpty);
+        QVERIFY(emptyCodes.isEmpty());
+
+        bool okOffline = true;
+        SyncTasks::parseRemoteGameCodesListing(0, false, QStringLiteral("CLV-U-AAAAA\n"), &okOffline);
+        QVERIFY(!okOffline);
+
+        // 3. Setup 2 pending-delete games in a temp library
+        const QString libDir = tmp.filePath(QStringLiteral("lib"));
+        GameLibrary lib(LibraryRole::PcLibrary, libDir);
+        lib.setIncludeOriginalGames(false);
+
+        auto addRom = [&](const QString& name, char fill) -> QString {
+            const QString p = tmp.filePath(name);
+            QFile f(p);
+            if (!f.open(QIODevice::WriteOnly)) return {};
+            f.write(QByteArray(65536, fill));
+            return p;
+        };
+        const GameEntry g1 = lib.importRom(addRom(QStringLiteral("Rem1.sfc"), '\x41'), false);
+        const GameEntry g2 = lib.importRom(addRom(QStringLiteral("Rem2.sfc"), '\x42'), false);
+        QVERIFY(lib.recordSeenCodes({g1.code, g2.code}));
+        lib.deleteGames({g1.code, g2.code}, {});
+        QVERIFY(lib.isPendingDelete(g1.code));
+        QVERIFY(lib.isPendingDelete(g2.code));
+        const QStringList pending = {g1.code, g2.code};
+
+        // Case A: Failed removal (syncSucceeded == false) -> nothing finalized, files & pending preserved
+        const PendingFinalizationPlan failedPlan =
+            computeConfirmedPendingFinalizations(pending, false, true, {});
+        QVERIFY(failedPlan.confirmedAbsentCodes.isEmpty());
+        QCOMPARE(failedPlan.unconfirmedCodes.size(), 2);
+
+        // Case B: Unavailable/missing uploadPath post-sync listing (postSyncListingOk == false) -> nothing finalized
+        const PendingFinalizationPlan missingPlan =
+            computeConfirmedPendingFinalizations(pending, true, okMissing, missingCodes);
+        QVERIFY(missingPlan.confirmedAbsentCodes.isEmpty());
+        QCOMPARE(missingPlan.unconfirmedCodes.size(), 2);
+
+        // Case C: Partial removal (g2 still present on console, g1 absent) -> finalize ONLY g1; keep g2 files + cancellable pending
+        bool okPartial = false;
+        const QSet<QString> partialCodes =
+            SyncTasks::parseRemoteGameCodesListing(0, true, g2.code + QStringLiteral("\nCLOVERKIT_LIST_COMPLETE\n"), &okPartial);
+        QVERIFY(okPartial);
+        const PendingFinalizationPlan partialPlan =
+            computeConfirmedPendingFinalizations(pending, true, okPartial, partialCodes);
+        QCOMPARE(partialPlan.confirmedAbsentCodes, QStringList{g1.code});
+        QCOMPARE(partialPlan.unconfirmedCodes, QStringList{g2.code});
+
+        QCOMPARE(lib.finalizePendingDeletes(partialPlan.confirmedAbsentCodes), 1);
+        QVERIFY(!QDir(g1.directory).exists());
+        QVERIFY(lib.isTombstoned(g1.code));
+        QVERIFY(!lib.isPendingDelete(g1.code));
+        QVERIFY(QDir(g2.directory).exists());
+        QVERIFY(lib.isPendingDelete(g2.code));
+        QVERIFY(!lib.isTombstoned(g2.code));
+
+        // Case D: Retry succeeds on existing empty uploadPath -> g2 confirmed absent, finalized once, both tombstones kept
+        const PendingFinalizationPlan retryPlan =
+            computeConfirmedPendingFinalizations(lib.pendingDeleteCodes(), true, okEmpty, emptyCodes);
+        QCOMPARE(retryPlan.confirmedAbsentCodes, QStringList{g2.code});
+        QVERIFY(retryPlan.unconfirmedCodes.isEmpty());
+        QCOMPARE(lib.finalizePendingDeletes(retryPlan.confirmedAbsentCodes), 1);
+        QCOMPARE(lib.finalizePendingDeletes({g2.code}), 0); // Finalized once
+        QVERIFY(!QDir(g2.directory).exists());
+        QVERIFY(lib.isTombstoned(g1.code));
+        QVERIFY(lib.isTombstoned(g2.code));
+        QVERIFY(lib.pendingDeleteCodes().isEmpty());
+    }
+
+    void testPhase11_5_AtomicStagedSwapPreservesExistingGameOnCopyFailure() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString libDir = tmp.filePath(QStringLiteral("lib"));
+        const QString stagingDir = tmp.filePath(QStringLiteral("staging"));
+        QVERIFY(QDir().mkpath(libDir));
+
+        const QString existingCode = QStringLiteral("CLV-U-EXIST");
+        const QString existingDir = QDir(libDir).filePath(existingCode);
+        QVERIFY(QDir().mkpath(existingDir));
+        const QByteArray origDesktop("[Desktop Entry]\nName=Original Local Copy\nExec=/bin/snes9x2010 /var/games/CLV-U-EXIST/CLV-U-EXIST.sfc\n");
+        const QByteArray origRom("ORIGINAL-LOCAL-ROM-BYTES-DO-NOT-LOSE");
+        {
+            QFile d(QDir(existingDir).filePath(existingCode + QStringLiteral(".desktop")));
+            QVERIFY(d.open(QIODevice::WriteOnly));
+            d.write(origDesktop);
+            QFile r(QDir(existingDir).filePath(existingCode + QStringLiteral(".sfc")));
+            QVERIFY(r.open(QIODevice::WriteOnly));
+            r.write(origRom);
+        }
+
+        // Stage replacement for existingCode (2 files) + brand new game newCode (2 files)
+        const QString newCode = QStringLiteral("CLV-U-NEW05");
+        auto writeStagedPair = [&](const QString& code, const QByteArray& desktop, const QByteArray& rom) {
+            const QString dir = QDir(stagingDir).filePath(QStringLiteral("000/") + code);
+            QVERIFY(QDir().mkpath(dir));
+            QFile d(QDir(dir).filePath(code + QStringLiteral(".desktop")));
+            QVERIFY(d.open(QIODevice::WriteOnly));
+            d.write(desktop);
+            QFile r(QDir(dir).filePath(code + QStringLiteral(".sfc")));
+            QVERIFY(r.open(QIODevice::WriteOnly));
+            r.write(rom);
+        };
+        const QByteArray newExistingDesktop("[Desktop Entry]\nName=Replacement Copy\nExec=/bin/snes9x2010 /var/games/CLV-U-EXIST/CLV-U-EXIST.sfc\n");
+        const QByteArray newExistingRom("NEW-REPLACEMENT-ROM-BYTES");
+        writeStagedPair(existingCode, newExistingDesktop, newExistingRom);
+        writeStagedPair(newCode,
+                        QByteArray("[Desktop Entry]\nName=New Game\nExec=/bin/snes9x2010 /var/games/CLV-U-NEW05/CLV-U-NEW05.sfc\n"),
+                        QByteArray("NEW-GAME-BYTES"));
+
+        // Force rename failure + fail the 2nd file copy per game
+        QHash<QString, int> copyCountByParent;
+        StagedImportOptions failOpts;
+        failOpts.onlyMissing = false;
+        failOpts.recheckPcDeletionState = true;
+        failOpts.renameDirHook = [](const QString&, const QString&) { return false; };
+        failOpts.copyFileHook = [&](const QString& src, const QString& dst) {
+            const QString parent = QFileInfo(dst).absolutePath();
+            const int n = ++copyCountByParent[parent];
+            if (n >= 2) {
+                return false;
+            }
+            return QFile::copy(src, dst);
+        };
+
+        const StagedImportResult failRes =
+            SyncTasks::importStagedGamesDirectoryDetailed(stagingDir, libDir, failOpts);
+        QVERIFY(!failRes.ok());
+        QCOMPARE(failRes.importedCount, 0);
+        QCOMPARE(failRes.failedCount, 2);
+        QVERIFY(failRes.failedCodes.contains(existingCode));
+        QVERIFY(failRes.failedCodes.contains(newCode));
+
+        // Existing game MUST remain 100% byte-identical
+        {
+            QFile d(QDir(existingDir).filePath(existingCode + QStringLiteral(".desktop")));
+            QVERIFY(d.open(QIODevice::ReadOnly));
+            QCOMPARE(d.readAll(), origDesktop);
+            QFile r(QDir(existingDir).filePath(existingCode + QStringLiteral(".sfc")));
+            QVERIFY(r.open(QIODevice::ReadOnly));
+            QCOMPARE(r.readAll(), origRom);
+        }
+        // No partial new game directory and no leftover sibling stage/backup dirs
+        QVERIFY(!QDir(QDir(libDir).filePath(newCode)).exists());
+        const QStringList leftoverHidden = QDir(libDir).entryList(
+            {QStringLiteral(".import-stage-*"), QStringLiteral(".*.bak-*")},
+            QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot);
+        QVERIFY(leftoverHidden.isEmpty());
+
+        // Retry without injected failure succeeds cleanly (atomic swap replaces existing + adds new)
+        StagedImportOptions retryOpts;
+        retryOpts.onlyMissing = false;
+        retryOpts.recheckPcDeletionState = true;
+        const StagedImportResult okRes =
+            SyncTasks::importStagedGamesDirectoryDetailed(stagingDir, libDir, retryOpts);
+        QVERIFY(okRes.ok());
+        QCOMPARE(okRes.importedCount, 2);
+        QVERIFY(QDir(QDir(libDir).filePath(newCode)).exists());
+        {
+            QFile r(QDir(existingDir).filePath(existingCode + QStringLiteral(".sfc")));
+            QVERIFY(r.open(QIODevice::ReadOnly));
+            QCOMPARE(r.readAll(), newExistingRom);
+        }
+
+        // Symlink-only staged directory (e.g. Linked Sync 000/CLV-... pointing to .storage) must NOT
+        // wipe out an existing valid local game when copy fallback skips symlinks.
+        const QString symStaging = tmp.filePath(QStringLiteral("staging_sym"));
+        const QString symTarget = tmp.filePath(QStringLiteral("sym_target.desktop"));
+        {
+            QFile tf(symTarget);
+            QVERIFY(tf.open(QIODevice::WriteOnly));
+            tf.write(origDesktop);
+        }
+        const QString symGameDir = QDir(symStaging).filePath(QStringLiteral("000/") + existingCode);
+        QVERIFY(QDir().mkpath(symGameDir));
+        QVERIFY(QFile::link(symTarget, QDir(symGameDir).filePath(existingCode + QStringLiteral(".desktop"))));
+
+        StagedImportOptions symOpts;
+        symOpts.onlyMissing = false;
+        symOpts.recheckPcDeletionState = true;
+        symOpts.renameDirHook = [](const QString&, const QString&) { return false; };
+        const StagedImportResult symRes =
+            SyncTasks::importStagedGamesDirectoryDetailed(symStaging, libDir, symOpts);
+        QCOMPARE(symRes.importedCount, 0);
+        {
+            QFile r(QDir(existingDir).filePath(existingCode + QStringLiteral(".sfc")));
+            QVERIFY(r.open(QIODevice::ReadOnly));
+            QCOMPARE(r.readAll(), newExistingRom);
+        }
+    }
+
+    void testPhase11_6_StateWriteFailureAfterPreflightSurfacesErrorAndAllowsRetry() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        struct HookGuard {
+            ~HookGuard() { DeletionStateStore::setWriteHookForTesting({}); }
+        } guard;
+
+        const QString libDir = tmp.filePath(QStringLiteral("lib"));
+        GameLibrary lib(LibraryRole::PcLibrary, libDir);
+        lib.setIncludeOriginalGames(false);
+
+        auto writeRom = [&](const QString& name, char fill) -> QString {
+            const QString p = tmp.filePath(name);
+            QFile f(p);
+            if (!f.open(QIODevice::WriteOnly)) return {};
+            f.write(QByteArray(65536, fill));
+            return p;
+        };
+        const QString romPend = writeRom(QStringLiteral("WriteFailPend.sfc"), '\x51');
+        const QString romTomb = writeRom(QStringLiteral("WriteFailTomb.sfc"), '\x52');
+        const QString romSel = writeRom(QStringLiteral("WriteFailSel.sfc"), '\x53');
+        QVERIFY(!romPend.isEmpty() && !romTomb.isEmpty() && !romSel.isEmpty());
+
+        const GameEntry gPend = lib.importRom(romPend, false);
+        const GameEntry gTomb = lib.importRom(romTomb, false);
+        const GameEntry gSel = lib.importRom(romSel, false);
+
+        // Setup: gPend pending, gTomb tombstoned, gSel unselected
+        QVERIFY(lib.recordSeenCodes({gPend.code}));
+        lib.deleteGames({gPend.code}, {});
+        QVERIFY(lib.isPendingDelete(gPend.code));
+        lib.deleteGames({gTomb.code}, {});
+        QVERIFY(lib.isTombstoned(gTomb.code));
+        QVERIFY(lib.setSelected(gSel.code, false, true));
+
+        // 1. Write failure on .pending_delete.json after preflight -> throws & clearPendingDeletes returns false
+        const QString pendingPath = DeletionStateStore::pendingDeletesFilePath(libDir);
+        DeletionStateStore::setWriteHookForTesting([&](const QString& path) {
+            return path != pendingPath;
+        });
+        QVERIFY(!lib.clearPendingDeletes({gPend.code}));
+        bool pendThrew = false;
+        try { lib.importRom(romPend, false); } catch (const std::exception&) { pendThrew = true; }
+        QVERIFY(pendThrew);
+        {
+            GameLibrary check(LibraryRole::PcLibrary, libDir);
+            check.setIncludeOriginalGames(false);
+            check.reload();
+            QVERIFY(check.isPendingDelete(gPend.code));
+        }
+        // Retry after clearing fault succeeds and removes from console removal list
+        DeletionStateStore::setWriteHookForTesting({});
+        lib.importRom(romPend, false);
+        QVERIFY(!lib.isPendingDelete(gPend.code));
+        QVERIFY(lib.findByCode(gPend.code) && lib.findByCode(gPend.code)->selected);
+        QVERIFY(!computeConsoleRemovalCodes(lib.games(), lib.pendingDeleteCodeSet(), lib.tombstonedCodes()).contains(gPend.code));
+
+        // 2. Write failure on .deleted.json after preflight -> throws & clearTombstones returns false
+        const QString deletedPath = DeletionStateStore::tombstonesFilePath(libDir);
+        DeletionStateStore::setWriteHookForTesting([&](const QString& path) {
+            return path != deletedPath;
+        });
+        QVERIFY(!lib.clearTombstones({gTomb.code}));
+        bool tombThrew = false;
+        try { lib.importRom(romTomb, false); } catch (const std::exception&) { tombThrew = true; }
+        QVERIFY(tombThrew);
+        {
+            GameLibrary check(LibraryRole::PcLibrary, libDir);
+            check.setIncludeOriginalGames(false);
+            check.reload();
+            QVERIFY(check.isTombstoned(gTomb.code));
+        }
+        // Retry after clearing fault succeeds, clears tombstone, selects game
+        DeletionStateStore::setWriteHookForTesting({});
+        lib.importRom(romTomb, false);
+        QVERIFY(!lib.isTombstoned(gTomb.code));
+        QVERIFY(lib.findByCode(gTomb.code) && lib.findByCode(gTomb.code)->selected);
+        QVERIFY(!computeConsoleRemovalCodes(lib.games(), lib.pendingDeleteCodeSet(), lib.tombstonedCodes()).contains(gTomb.code));
+
+        // 3. Write failure on .selection.json after preflight for a pending game -> throws AND
+        // keeps pending record intact so retrying restoration re-enters and persists selected == true.
+        QVERIFY(lib.recordSeenCodes({gSel.code}));
+        lib.deleteGames({gSel.code}, {});
+        QVERIFY(lib.isPendingDelete(gSel.code));
+        const QString selectionPath = DeletionStateStore::selectionFilePath(libDir);
+        DeletionStateStore::setWriteHookForTesting([&](const QString& path) {
+            return path != selectionPath;
+        });
+        bool selThrew = false;
+        try { lib.importRom(romSel, false); } catch (const std::exception&) { selThrew = true; }
+        QVERIFY(selThrew);
+        {
+            GameLibrary check(LibraryRole::PcLibrary, libDir);
+            check.setIncludeOriginalGames(false);
+            check.reload();
+            QVERIFY(check.isPendingDelete(gSel.code));
+            QVERIFY(check.findByCode(gSel.code) && !check.findByCode(gSel.code)->selected);
+        }
+        DeletionStateStore::setWriteHookForTesting({});
+        lib.importRom(romSel, false);
+        {
+            GameLibrary check(LibraryRole::PcLibrary, libDir);
+            check.setIncludeOriginalGames(false);
+            check.reload();
+            QVERIFY(!check.isPendingDelete(gSel.code));
+            QVERIFY(check.findByCode(gSel.code) && check.findByCode(gSel.code)->selected);
+            QVERIFY(!computeConsoleRemovalCodes(check.games(), check.pendingDeleteCodeSet(), check.tombstonedCodes()).contains(gSel.code));
+        }
+    }
+
+    void testPhase11_7_FailedPreSyncImportAbortsSyncAndKeepsPendingDeletes() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        // Decision helper covers all 4 cases
+        QVERIFY(!SyncTasks::shouldProceedWithSyncAfterPreImport(true, false, false));  // failed without cancel -> ABORT
+        QVERIFY(!SyncTasks::shouldProceedWithSyncAfterPreImport(true, true, true));    // cancelled -> ABORT
+        QVERIFY(SyncTasks::shouldProceedWithSyncAfterPreImport(true, true, false));    // succeeded -> proceed
+        QVERIFY(SyncTasks::shouldProceedWithSyncAfterPreImport(false, false, false));  // no missing games -> proceed
+
+        // End-to-end with pending deletion preserved when pre-sync import fails
+        const QString libDir = tmp.filePath(QStringLiteral("lib"));
+        const QString stagingDir = tmp.filePath(QStringLiteral("staging"));
+        GameLibrary lib(LibraryRole::PcLibrary, libDir);
+        lib.setIncludeOriginalGames(false);
+
+        const QString romPath = tmp.filePath(QStringLiteral("PendKeep.sfc"));
+        {
+            QFile f(romPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(QByteArray(65536, '\x64'));
+        }
+        const GameEntry g = lib.importRom(romPath, false);
+        QVERIFY(lib.recordSeenCodes({g.code}));
+        lib.deleteGames({g.code}, {});
+        QVERIFY(lib.isPendingDelete(g.code));
+
+        // Stage a missing game whose copy fails during pre-sync import
+        const QString missingCode = QStringLiteral("CLV-U-MISS7");
+        const QString stagedDir = QDir(stagingDir).filePath(QStringLiteral("000/") + missingCode);
+        QVERIFY(QDir().mkpath(stagedDir));
+        {
+            DesktopFile df;
+            df.code = missingCode;
+            df.name = QStringLiteral("Missing Remote");
+            df.exec = QStringLiteral("/bin/snes9x2010 /var/games/%1/%1.sfc").arg(missingCode);
+            QVERIFY(df.saveToFile(QDir(stagedDir).filePath(missingCode + QStringLiteral(".desktop")), true, false));
+        }
+        StagedImportOptions failOpts;
+        failOpts.onlyMissing = true;
+        failOpts.renameDirHook = [](const QString&, const QString&) { return false; };
+        failOpts.copyFileHook = [](const QString&, const QString&) { return false; };
+        const StagedImportResult preRes =
+            SyncTasks::importStagedGamesDirectoryDetailed(stagingDir, libDir, failOpts);
+        QVERIFY(!preRes.ok());
+        QVERIFY(!SyncTasks::shouldProceedWithSyncAfterPreImport(true, preRes.ok(), false));
+
+        // Because sync did not proceed, pending deletion and local files stay intact
+        GameLibrary reloaded(LibraryRole::PcLibrary, libDir);
+        reloaded.setIncludeOriginalGames(false);
+        reloaded.reload();
+        QVERIFY(reloaded.isPendingDelete(g.code));
+        QVERIFY(QDir(g.directory).exists());
+        QVERIFY(!reloaded.isTombstoned(g.code));
+    }
+
+    void testPhase11_8_StaleInstancePreflightDoesNotPruneOtherInstancePendingRecord() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString libDir = tmp.filePath(QStringLiteral("lib"));
+
+        // Instance A loads empty library (becomes stale once B adds a game)
+        GameLibrary libA(LibraryRole::PcLibrary, libDir);
+        libA.setIncludeOriginalGames(false);
+        libA.reload();
+        QVERIFY(libA.games().isEmpty());
+
+        // Instance B imports gB, unchecks it, marks it seen, and deletes it -> pending with prevSelected = false
+        const QString romB = tmp.filePath(QStringLiteral("GameB.sfc"));
+        const QString romUnrelated = tmp.filePath(QStringLiteral("UnrelatedA.sfc"));
+        {
+            QFile fB(romB);
+            QVERIFY(fB.open(QIODevice::WriteOnly));
+            fB.write(QByteArray(65536, '\x75'));
+            QFile fA(romUnrelated);
+            QVERIFY(fA.open(QIODevice::WriteOnly));
+            fA.write(QByteArray(65536, '\x76'));
+        }
+        GameLibrary libB(LibraryRole::PcLibrary, libDir);
+        libB.setIncludeOriginalGames(false);
+        const GameEntry gB = libB.importRom(romB, false);
+        QVERIFY(libB.setSelected(gB.code, false, true));
+        QVERIFY(libB.recordSeenCodes({gB.code}));
+        libB.deleteGames({gB.code}, {});
+        QVERIFY(libB.isPendingDelete(gB.code));
+        QCOMPARE(libB.pendingDeletePreviousSelection(gB.code), false);
+
+        // Stale instance A imports an unrelated ROM (runs preflight loadPendingDeletes while A.games_ is stale!)
+        const GameEntry gA = libA.importRom(romUnrelated, false);
+        QVERIFY(gA.code != gB.code);
+
+        // Reopen library: B's pending record AND prevSelected == false MUST survive!
+        GameLibrary libC(LibraryRole::PcLibrary, libDir);
+        libC.setIncludeOriginalGames(false);
+        libC.reload();
+        QVERIFY(libC.isPendingDelete(gB.code));
+        QCOMPARE(libC.pendingDeletePreviousSelection(gB.code), false);
+
+        // Genuine orphan cleanup after a fresh reload() still prunes when directory is actually gone
+        QVERIFY(QDir(gB.directory).removeRecursively());
+        libC.reload();
+        QVERIFY(!libC.isPendingDelete(gB.code));
+    }
+
+    // ---- Phase 1.1 final surgical hardening regression tests (Codex items 1-6) ----
+
+    void testPhase11_Codex1_TombstoneOnlySelectionFailureSurvivesReloadOnBothPaths() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        struct HookGuard {
+            ~HookGuard() { DeletionStateStore::setWriteHookForTesting({}); }
+        } guard;
+
+        const QString libDir = tmp.filePath(QStringLiteral("lib"));
+        GameLibrary lib(LibraryRole::PcLibrary, libDir);
+        lib.setIncludeOriginalGames(false);
+
+        const QString rom1 = tmp.filePath(QStringLiteral("TombOnlyRom.sfc"));
+        const QString rom2 = tmp.filePath(QStringLiteral("TombOnlyConsole.sfc"));
+        {
+            QFile f1(rom1);
+            QVERIFY(f1.open(QIODevice::WriteOnly));
+            f1.write(QByteArray(65536, '\x81'));
+            QFile f2(rom2);
+            QVERIFY(f2.open(QIODevice::WriteOnly));
+            f2.write(QByteArray(65536, '\x82'));
+        }
+        const GameEntry g1 = lib.importRom(rom1, false);
+        const GameEntry g2 = lib.importRom(rom2, false);
+        // Never-seen -> deleteGames removes files & writes tombstones ONLY (no pending records)
+        lib.deleteGames({g1.code, g2.code}, {});
+        QVERIFY(lib.isTombstoned(g1.code) && !lib.isPendingDelete(g1.code));
+        QVERIFY(lib.isTombstoned(g2.code) && !lib.isPendingDelete(g2.code));
+
+        const QString selectionPath = DeletionStateStore::selectionFilePath(libDir);
+        DeletionStateStore::setWriteHookForTesting([&](const QString& path) {
+            return path != selectionPath;
+        });
+
+        // Path A: importRom() fails ONLY .selection.json -> tombstone survives fresh GameLibrary::reload()
+        bool romThrew = false;
+        try { lib.importRom(rom1, false); } catch (const std::exception&) { romThrew = true; }
+        QVERIFY(romThrew);
+        {
+            GameLibrary fresh(LibraryRole::PcLibrary, libDir);
+            fresh.setIncludeOriginalGames(false);
+            fresh.reload();
+            QVERIFY(fresh.findByCode(g1.code) == nullptr);
+            QVERIFY(fresh.isTombstoned(g1.code));
+        }
+
+        // Path B: console restore (selection and state commit inside publication)
+        // fails ONLY .selection.json -> tombstone survives fresh GameLibrary::reload()
+        const QString stagingDir = tmp.filePath(QStringLiteral("staging"));
+        const QString stagedG2 = QDir(stagingDir).filePath(QStringLiteral("000/") + g2.code);
+        QVERIFY(QDir().mkpath(stagedG2));
+        {
+            DesktopFile df;
+            df.code = g2.code;
+            df.name = QStringLiteral("Console Tombstone Game");
+            df.exec = QStringLiteral("/bin/snes9x2010 /var/games/%1/%1.sfc").arg(g2.code);
+            QVERIFY(df.saveToFile(QDir(stagedG2).filePath(g2.code + QStringLiteral(".desktop")), true, false));
+            QFile rf(QDir(stagedG2).filePath(g2.code + QStringLiteral(".sfc")));
+            QVERIFY(rf.open(QIODevice::WriteOnly));
+            rf.write("CONSOLE-ROM");
+        }
+        StagedImportOptions restoreOpts;
+        restoreOpts.onlyMissing = false;
+        restoreOpts.recheckPcDeletionState = true;
+        restoreOpts.allowedRestoreCodes = {g2.code};
+        restoreOpts.renameDirHook = [](const QString&, const QString&) { return false; };
+        const StagedImportResult failStageRes =
+            SyncTasks::importStagedGamesDirectoryDetailed(stagingDir, libDir, restoreOpts);
+        QVERIFY(!failStageRes.ok());
+        QVERIFY(failStageRes.publishedCodes.isEmpty());
+        {
+            GameLibrary fresh(LibraryRole::PcLibrary, libDir);
+            fresh.setIncludeOriginalGames(false);
+            fresh.reload();
+            QVERIFY(fresh.findByCode(g2.code) == nullptr);
+            QVERIFY(fresh.isTombstoned(g2.code));
+        }
+
+        // Fail the last state write after publication. A second selection write is no longer needed.
+        DeletionStateStore::setWriteHookForTesting({});
+        lib.importRom(rom1, false);
+        DeletionStateStore::setWriteHookForTesting([&](const QString& path) {
+            return path != DeletionStateStore::tombstonesFilePath(libDir);
+        });
+        const auto failedCommit = SyncTasks::importStagedGamesDirectoryDetailed(stagingDir, libDir, restoreOpts);
+        QVERIFY(!failedCommit.ok());
+        QVERIFY(failedCommit.publishedCodes.isEmpty());
+        {
+            GameLibrary fresh(LibraryRole::PcLibrary, libDir);
+            fresh.setIncludeOriginalGames(false);
+            fresh.reload();
+            QVERIFY(!fresh.findByCode(g2.code));
+            QVERIFY(fresh.isTombstoned(g2.code));
+        }
+        DeletionStateStore::setWriteHookForTesting({});
+        const auto retry = SyncTasks::importStagedGamesDirectoryDetailed(stagingDir, libDir, restoreOpts);
+        QVERIFY(retry.ok());
+        QCOMPARE(retry.publishedCodes, QSet<QString>{g2.code});
+
+        GameLibrary afterRetry(LibraryRole::PcLibrary, libDir);
+        afterRetry.setIncludeOriginalGames(false);
+        afterRetry.reload();
+        QVERIFY(afterRetry.findByCode(g1.code) && afterRetry.findByCode(g1.code)->selected);
+        QVERIFY(!afterRetry.isTombstoned(g1.code));
+        QVERIFY(afterRetry.findByCode(g2.code) && afterRetry.findByCode(g2.code)->selected);
+        QVERIFY(!afterRetry.isTombstoned(g2.code));
+    }
+
+    void testPhase11_Codex2_PublishedCodesIntersectionAndAllSkippedInitialImport() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString libDir = tmp.filePath(QStringLiteral("lib"));
+        GameLibrary lib(LibraryRole::PcLibrary, libDir);
+        lib.setIncludeOriginalGames(false);
+
+        const QString romA = tmp.filePath(QStringLiteral("PendA.sfc"));
+        const QString romB = tmp.filePath(QStringLiteral("PendB.sfc"));
+        const QByteArray romABytes(65536, '\x83');
+        const QByteArray romBBytes(65536, '\x84');
+        {
+            QFile fA(romA);
+            QVERIFY(fA.open(QIODevice::WriteOnly));
+            fA.write(romABytes);
+            QFile fB(romB);
+            QVERIFY(fB.open(QIODevice::WriteOnly));
+            fB.write(romBBytes);
+        }
+        const GameEntry gA = lib.importRom(romA, false);
+        const GameEntry gB = lib.importRom(romB, false);
+        // Set A unchecked before marking pending so we also verify prevSelected == false survives
+        QVERIFY(lib.setSelected(gA.code, false, true));
+        QVERIFY(lib.recordSeenCodes({gA.code, gB.code}));
+        lib.deleteGames({gA.code, gB.code}, {});
+        QVERIFY(lib.isPendingDelete(gA.code));
+        QCOMPARE(lib.pendingDeletePreviousSelection(gA.code), false);
+        QVERIFY(lib.isPendingDelete(gB.code));
+
+        const QString origARomPath = QDir(gA.directory).filePath(gA.code + QStringLiteral(".sfc"));
+        QByteArray origADiskBytes;
+        {
+            QFile f(origARomPath);
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            origADiskBytes = f.readAll();
+        }
+
+        // Stage A with symlinked .desktop (skipped!) and B with valid .desktop + ROM (published!)
+        const QString stagingDir = tmp.filePath(QStringLiteral("staging"));
+        const QString symTarget = tmp.filePath(QStringLiteral("real_a.desktop"));
+        {
+            QFile tf(symTarget);
+            QVERIFY(tf.open(QIODevice::WriteOnly));
+            tf.write("[Desktop Entry]\nName=SymA\nExec=/bin/sh\n");
+        }
+        const QString stagedA = QDir(stagingDir).filePath(QStringLiteral("000/") + gA.code);
+        const QString stagedB = QDir(stagingDir).filePath(QStringLiteral("000/") + gB.code);
+        QVERIFY(QDir().mkpath(stagedA));
+        QVERIFY(QDir().mkpath(stagedB));
+        QVERIFY(QFile::link(symTarget, QDir(stagedA).filePath(gA.code + QStringLiteral(".desktop"))));
+        {
+            DesktopFile dfB;
+            dfB.code = gB.code;
+            dfB.name = QStringLiteral("Restored B");
+            dfB.exec = QStringLiteral("/bin/snes9x2010 /var/games/%1/%1.sfc").arg(gB.code);
+            QVERIFY(dfB.saveToFile(QDir(stagedB).filePath(gB.code + QStringLiteral(".desktop")), true, false));
+            QFile rfB(QDir(stagedB).filePath(gB.code + QStringLiteral(".sfc")));
+            QVERIFY(rfB.open(QIODevice::WriteOnly));
+            rfB.write(romBBytes);
+        }
+
+        StagedImportOptions opts;
+        opts.onlyMissing = false;
+        opts.recheckPcDeletionState = true;
+        opts.allowedRestoreCodes = {gA.code, gB.code};
+        const StagedImportResult res =
+            SyncTasks::importStagedGamesDirectoryDetailed(stagingDir, libDir, opts);
+        QVERIFY(res.ok());
+        QCOMPARE(res.publishedCodes, QSet<QString>{gB.code});
+        QVERIFY(!res.publishedCodes.contains(gA.code));
+
+        // Publication finalized only B while holding the state lock.
+        GameLibrary restarted(LibraryRole::PcLibrary, libDir);
+        restarted.setIncludeOriginalGames(false);
+        restarted.reload();
+        // B restored & checked
+        QVERIFY(!restarted.isPendingDelete(gB.code));
+        QVERIFY(restarted.findByCode(gB.code) && restarted.findByCode(gB.code)->selected);
+        // A's local bytes, pending record, and prevSelected == false survive restart untouched
+        QVERIFY(restarted.isPendingDelete(gA.code));
+        QCOMPARE(restarted.pendingDeletePreviousSelection(gA.code), false);
+        {
+            QFile f(origARomPath);
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            QCOMPARE(f.readAll(), origADiskBytes);
+        }
+
+        // All-skipped/invalid archive must NOT mark initial import complete
+        StagedImportResult allSkippedInvalid;
+        allSkippedInvalid.skippedInvalidCodes.insert(gA.code);
+        QVERIFY(!SyncTasks::shouldMarkInitialImportComplete(true, true, false, allSkippedInvalid));
+        StagedImportResult allEmpty;
+        QVERIFY(!SyncTasks::shouldMarkInitialImportComplete(true, true, false, allEmpty));
+        // Linked-Sync case where same code was skipped as symlink AND published from .storage -> complete
+        StagedImportResult linkedOk;
+        linkedOk.skippedInvalidCodes.insert(gB.code);
+        linkedOk.publishedCodes.insert(gB.code);
+        linkedOk.importedCount = 1;
+        QVERIFY(SyncTasks::shouldMarkInitialImportComplete(true, true, false, linkedOk));
+    }
+
+    void testPhase11_Codex3_StagedCompletenessChecksExecPayloadAndAllowsLaunchers() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString libDir = tmp.filePath(QStringLiteral("lib"));
+        const QString stagingDir = tmp.filePath(QStringLiteral("staging"));
+        QVERIFY(QDir().mkpath(libDir));
+
+        const QString code = QStringLiteral("CLV-U-PAYLD");
+        const QString existingDir = QDir(libDir).filePath(code);
+        QVERIFY(QDir().mkpath(existingDir));
+        const QByteArray origRom("VALID-EXISTING-LOCAL-ROM");
+        {
+            DesktopFile df;
+            df.code = code;
+            df.name = QStringLiteral("Existing Valid");
+            df.exec = QStringLiteral("/bin/snes9x2010 /var/games/%1/%1.sfc").arg(code);
+            QVERIFY(df.saveToFile(QDir(existingDir).filePath(code + QStringLiteral(".desktop")), true, false));
+            QFile rf(QDir(existingDir).filePath(code + QStringLiteral(".sfc")));
+            QVERIFY(rf.open(QIODevice::WriteOnly));
+            rf.write(origRom);
+        }
+
+        // Stage ROM-backed entry whose .desktop is regular, but whose ROM payload is a symlink
+        const QString outsideRom = tmp.filePath(QStringLiteral("outside.sfc"));
+        {
+            QFile of(outsideRom);
+            QVERIFY(of.open(QIODevice::WriteOnly));
+            of.write("OUTSIDE-SYMLINK-ROM");
+        }
+        const QString stagedRomDir = QDir(stagingDir).filePath(QStringLiteral("000/") + code);
+        QVERIFY(QDir().mkpath(stagedRomDir));
+        {
+            DesktopFile df;
+            df.code = code;
+            df.name = QStringLiteral("Symlink Payload");
+            df.exec = QStringLiteral("/bin/snes9x2010 /var/games/%1/%1.sfc").arg(code);
+            QVERIFY(df.saveToFile(QDir(stagedRomDir).filePath(code + QStringLiteral(".desktop")), true, false));
+            QVERIFY(QFile::link(outsideRom, QDir(stagedRomDir).filePath(code + QStringLiteral(".sfc"))));
+        }
+
+        // Forced copy fallback skips the symlinked ROM -> completeness check rejects & preserves existing local copy
+        StagedImportOptions opts;
+        opts.onlyMissing = false;
+        opts.recheckPcDeletionState = true;
+        opts.renameDirHook = [](const QString&, const QString&) { return false; };
+        const StagedImportResult romRes =
+            SyncTasks::importStagedGamesDirectoryDetailed(stagingDir, libDir, opts);
+        QVERIFY(!romRes.ok());
+        QCOMPARE(romRes.importedCount, 0);
+        QVERIFY(romRes.failedCodes.contains(code));
+        {
+            QFile rf(QDir(existingDir).filePath(code + QStringLiteral(".sfc")));
+            QVERIFY(rf.open(QIODevice::ReadOnly));
+            QCOMPARE(rf.readAll(), origRom);
+        }
+
+        // Legitimate launcher-only custom app (no local ROM payload referenced in Exec=) is allowed
+        const QString launcherStaging = tmp.filePath(QStringLiteral("staging_launcher"));
+        const QString launcherCode = QStringLiteral("CLV-Z-LNCH1");
+        const QString stagedLauncher = QDir(launcherStaging).filePath(QStringLiteral("000/") + launcherCode);
+        QVERIFY(QDir().mkpath(stagedLauncher));
+        {
+            DesktopFile df;
+            df.code = launcherCode;
+            df.name = QStringLiteral("RetroArch Launcher");
+            df.exec = QStringLiteral("/bin/retroarch-clover --menu");
+            QVERIFY(df.saveToFile(QDir(stagedLauncher).filePath(launcherCode + QStringLiteral(".desktop")), false, false));
+        }
+        QVERIFY(validateStagedGameDirectory(stagedLauncher, launcherCode));
+        const StagedImportResult launcherRes =
+            SyncTasks::importStagedGamesDirectoryDetailed(launcherStaging, libDir, opts);
+        QVERIFY(launcherRes.ok());
+        QCOMPARE(launcherRes.publishedCodes, QSet<QString>{launcherCode});
+
+        // Valid Canoe game whose Exec= references /var/saves/<code>/cartridge.sram and rollback dirs
+        // (alongside /var/games/<code>/<code>.sfrom) MUST pass completeness validation.
+        const QString canoeCode = QStringLiteral("CLV-U-CANOE");
+        const QString canoeDir = tmp.filePath(QStringLiteral("canoe_valid/") + canoeCode);
+        QVERIFY(QDir().mkpath(canoeDir));
+        {
+            DesktopFile df;
+            df.code = canoeCode;
+            df.name = QStringLiteral("Canoe With Saves");
+            df.exec = QStringLiteral(
+                "/bin/clover-canoe-shvc-wr -rom /var/games/%1/%1.sfrom "
+                "-sram-file /var/saves/%1/cartridge.sram "
+                "-rollback-output-dir /var/saves/%1/rollback/").arg(canoeCode);
+            QVERIFY(df.saveToFile(QDir(canoeDir).filePath(canoeCode + QStringLiteral(".desktop")), true, false));
+            QFile sf(QDir(canoeDir).filePath(canoeCode + QStringLiteral(".sfrom")));
+            QVERIFY(sf.open(QIODevice::WriteOnly));
+            sf.write("SFROM-DATA");
+        }
+        QString canoeErr;
+        QVERIFY2(validateStagedGameDirectory(canoeDir, canoeCode, &canoeErr), qPrintable(canoeErr));
+    }
+
+    void testPhase11_Codex4_PinnedUploadPathAndPreRemountVerificationScript() {
+        // 1. Unknown separateGameStorage target (empty systemCode) is rejected
+        ConsoleInfo unknownSys;
+        unknownSys.remoteGameSyncPath = QStringLiteral("/var/lib/hakchi/games");
+        unknownSys.systemCode.clear();
+        SyncOptions sepOpts;
+        sepOpts.separateGameStorage = true;
+        QVERIFY(SyncTasks::resolveUploadPath(unknownSys, sepOpts).isEmpty());
+
+        ConsoleInfo snesSys = unknownSys;
+        snesSys.systemCode = QStringLiteral("snes-usa");
+        QCOMPARE(SyncTasks::resolveUploadPath(snesSys, sepOpts), QStringLiteral("/var/lib/hakchi/games/snes-usa"));
+
+        // 2. Verification script uses full recursive depth (NO -maxdepth) and exits 2 on missing uploadPath
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString uploadPath = tmp.filePath(QStringLiteral("upload_snes"));
+        const QString script = SyncTasks::buildPostRemovalVerificationScript(
+            escapeShellArg(uploadPath),
+            {QStringLiteral("CLV-U-DEEP1"), QStringLiteral("CLV-U-GONE2")});
+        QVERIFY(script.contains(QStringLiteral("-mindepth 1")));
+        QVERIFY(!script.contains(QStringLiteral("-maxdepth")));
+
+        // Missing uploadPath -> exit 2 -> okOut == false
+        {
+            QProcess p;
+            p.start(QStringLiteral("sh"), {});
+            QVERIFY(p.waitForStarted(3000));
+            p.write(script.toUtf8());
+            p.closeWriteChannel();
+            QVERIFY(p.waitForFinished(5000));
+            QCOMPARE(p.exitCode(), 2);
+            bool ok = true;
+            SyncTasks::parseRemoteGameCodesListing(p.exitCode(), true, QString::fromUtf8(p.readAllStandardOutput()), &ok);
+            QVERIFY(!ok);
+        }
+
+        // Deeply nested directory (> depth 2) is still detected by full recursive search
+        QVERIFY(QDir().mkpath(QDir(uploadPath).filePath(QStringLiteral("000/nested/deeper/CLV-U-DEEP1"))));
+        {
+            QProcess p;
+            p.start(QStringLiteral("sh"), {});
+            QVERIFY(p.waitForStarted(3000));
+            p.write(script.toUtf8());
+            p.closeWriteChannel();
+            QVERIFY(p.waitForFinished(5000));
+            QCOMPARE(p.exitCode(), 0);
+            bool ok = false;
+            QSet<QString> rem;
+            ok = SyncTasks::parseVerifiedListing(p.readAllStandardOutput(), rem);
+            QVERIFY(ok);
+            QCOMPARE(rem, QSet<QString>{QStringLiteral("CLV-U-DEEP1")});
+        }
+
+        // Empty existing uploadPath -> exit 0, empty set, okOut == true
+        QVERIFY(QDir(QDir(uploadPath).filePath(QStringLiteral("000"))).removeRecursively());
+        {
+            QProcess p;
+            p.start(QStringLiteral("sh"), {});
+            QVERIFY(p.waitForStarted(3000));
+            p.write(script.toUtf8());
+            p.closeWriteChannel();
+            QVERIFY(p.waitForFinished(5000));
+            QCOMPARE(p.exitCode(), 0);
+            bool ok = false;
+            const QSet<QString> rem = SyncTasks::parseRemoteGameCodesListing(
+                p.exitCode(), true, QString::fromUtf8(p.readAllStandardOutput()), &ok);
+            QVERIFY(ok);
+            QVERIFY(rem.isEmpty());
+        }
+    }
+
+    void testPhase11_Codex5_ImportSwapJournalRecovery() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString libDir = tmp.filePath(QStringLiteral("lib"));
+        QVERIFY(QDir().mkpath(libDir));
+
+        auto writeValidDir = [](const QString& dir, const QString& code, const QByteArray& romBytes) {
+            QVERIFY(QDir().mkpath(dir));
+            DesktopFile df;
+            df.code = code;
+            df.name = code;
+            df.exec = QStringLiteral("/bin/snes9x2010 /var/games/%1/%1.sfc").arg(code);
+            QVERIFY(df.saveToFile(QDir(dir).filePath(code + QStringLiteral(".desktop")), true, false));
+            QFile rf(QDir(dir).filePath(code + QStringLiteral(".sfc")));
+            QVERIFY(rf.open(QIODevice::WriteOnly));
+            rf.write(romBytes);
+        };
+
+        // Case 1: Crash after destDir -> backupDir (destDir missing, valid backupDir exists) -> reload restores backup
+        const QString code1 = QStringLiteral("CLV-U-JRN01");
+        const QString bak1Name = QStringLiteral(".CLV-U-JRN01.bak-test1");
+        const QString tx1Path = QDir(libDir).filePath(QStringLiteral(".import-tx-test1.json"));
+        writeValidDir(QDir(libDir).filePath(bak1Name), code1, QByteArray("RESTORED-FROM-BACKUP"));
+        QVERIFY(DeletionStateStore::writeImportSwapJournal(tx1Path, code1, bak1Name, code1));
+
+        // Case 2: Crash after stage -> destDir (both valid destDir and backupDir exist) -> reload retires backup
+        const QString code2 = QStringLiteral("CLV-U-JRN02");
+        const QString bak2Name = QStringLiteral(".CLV-U-JRN02.bak-test2");
+        const QString tx2Path = QDir(libDir).filePath(QStringLiteral(".import-tx-test2.json"));
+        writeValidDir(QDir(libDir).filePath(code2), code2, QByteArray("NEW-COMMITTED-COPY"));
+        writeValidDir(QDir(libDir).filePath(bak2Name), code2, QByteArray("OLD-BACKUP-COPY"));
+        QVERIFY(DeletionStateStore::writeImportSwapJournal(tx2Path, code2, bak2Name, code2));
+
+        // Case 3: Ambiguous (destDir incomplete/missing ROM + valid backupDir exists) -> preserve BOTH & warn
+        const QString code3 = QStringLiteral("CLV-U-JRN03");
+        const QString bak3Name = QStringLiteral(".CLV-U-JRN03.bak-test3");
+        const QString tx3Path = QDir(libDir).filePath(QStringLiteral(".import-tx-test3.json"));
+        QVERIFY(QDir().mkpath(QDir(libDir).filePath(code3)));
+        {
+            DesktopFile df;
+            df.code = code3;
+            df.name = code3;
+            df.exec = QStringLiteral("/bin/snes9x2010 /var/games/%1/%1.sfc").arg(code3);
+            QVERIFY(df.saveToFile(QDir(QDir(libDir).filePath(code3)).filePath(code3 + QStringLiteral(".desktop")), true, false));
+            // Intentionally missing .sfc so destDir fails completeness check
+        }
+        writeValidDir(QDir(libDir).filePath(bak3Name), code3, QByteArray("BACKUP-PRESERVED-AMBIGUOUS"));
+        QVERIFY(DeletionStateStore::writeImportSwapJournal(tx3Path, code3, bak3Name, code3));
+
+        QStringList warnings;
+        QCOMPARE(recoverInterruptedImports(libDir, &warnings), 2);
+        QVERIFY(!warnings.isEmpty());
+
+        // Case 1 restored and journal removed
+        QVERIFY(QDir(QDir(libDir).filePath(code1)).exists());
+        QVERIFY(!QDir(QDir(libDir).filePath(bak1Name)).exists());
+        QVERIFY(!QFile::exists(tx1Path));
+
+        // Case 2 backup retired, new destDir kept, journal removed
+        QVERIFY(QDir(QDir(libDir).filePath(code2)).exists());
+        QVERIFY(!QDir(QDir(libDir).filePath(bak2Name)).exists());
+        QVERIFY(!QFile::exists(tx2Path));
+
+        // Case 3 ambiguous -> both destDir and backupDir + journal preserved
+        QVERIFY(QDir(QDir(libDir).filePath(code3)).exists());
+        QVERIFY(QDir(QDir(libDir).filePath(bak3Name)).exists());
+        QVERIFY(QFile::exists(tx3Path));
+
+        // Also verify GameLibrary::reload() on PcLibrary automatically runs recovery
+        const QString code4 = QStringLiteral("CLV-U-JRN04");
+        const QString bak4Name = QStringLiteral(".CLV-U-JRN04.bak-test4");
+        const QString tx4Path = QDir(libDir).filePath(QStringLiteral(".import-tx-test4.json"));
+        writeValidDir(QDir(libDir).filePath(bak4Name), code4, QByteArray("AUTO-RECOVERED"));
+        QVERIFY(DeletionStateStore::writeImportSwapJournal(tx4Path, code4, bak4Name, code4));
+
+        GameLibrary lib(LibraryRole::PcLibrary, libDir);
+        lib.setIncludeOriginalGames(false);
+        lib.reload();
+        QVERIFY(lib.findByCode(code4) != nullptr);
+        QVERIFY(!QFile::exists(tx4Path));
+    }
+
+    void testPhase11_Codex6_PruneOrphanedPendingRechecksDesktopUnderLock() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString libDir = tmp.filePath(QStringLiteral("lib"));
+        QVERIFY(QDir().mkpath(libDir));
+
+        const QString codeMissing = QStringLiteral("CLV-U-ORPH1");
+        const QString codePresent = QStringLiteral("CLV-U-LIVE2");
+
+        // Seed both in .pending_delete.json
+        QMap<QString, bool> toAdd;
+        toAdd.insert(codeMissing, true);
+        toAdd.insert(codePresent, false);
+        QMap<QString, bool> mapOut;
+        StateFileStatus st;
+        QVERIFY(DeletionStateStore::mutatePendingDeletes(libDir, toAdd, {}, &mapOut, &st));
+
+        // Create codePresent/codePresent.desktop on disk (simulating another instance adding it
+        // between reload()'s directory scan and pruneOrphanedPendingDeletes() acquiring .state.lock)
+        const QString liveDir = QDir(libDir).filePath(codePresent);
+        QVERIFY(QDir().mkpath(liveDir));
+        {
+            DesktopFile df;
+            df.code = codePresent;
+            df.name = QStringLiteral("Added Concurrently");
+            df.exec = QStringLiteral("/bin/sh");
+            QVERIFY(df.saveToFile(QDir(liveDir).filePath(codePresent + QStringLiteral(".desktop")), false, false));
+        }
+
+        // Pass BOTH as candidate orphans -> under lock, ONLY codeMissing is pruned; codePresent survives!
+        QVERIFY(DeletionStateStore::prunePendingDeletesIfDirectoryMissing(
+            libDir, {codeMissing, codePresent}, &mapOut, &st));
+        QVERIFY(!mapOut.contains(codeMissing));
+        QVERIFY(mapOut.contains(codePresent));
+        QCOMPARE(mapOut.value(codePresent), false);
+    }
+
+    void testSyncStorageAndCommandFailures() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        ConsoleInfo info;
+        info.systemCode = QStringLiteral("snes-usa");
+        info.remoteGameSyncPath = tmp.filePath("games root");
+        const auto path = SyncTasks::resolveUploadPath(info);
+        const QString stub = QStringLiteral(
+            "hakchi() { case \"$1\" in findGameSyncStorage) echo %1;; eval) echo snes-usa;; esac; }\n")
+            .arg(escapeShellArg(info.remoteGameSyncPath));
+        auto run = [](const QString& script) {
+            QProcess shell;
+            shell.start(QStringLiteral("sh"), {QStringLiteral("-c"), script});
+            if (!shell.waitForFinished(5000) || shell.exitStatus() != QProcess::NormalExit) return -1;
+            return shell.exitCode();
+        };
+        const auto prepare = SyncTasks::prepareStorage(info, path);
+        const auto check = SyncTasks::storageCheck(info, path, true);
+        QCOMPARE(run(stub + check), 2);
+        QVERIFY(!QDir(info.remoteGameSyncPath).exists());
+        QVERIFY(QDir().mkpath(info.remoteGameSyncPath));
+        // Correct system and storage cannot compensate for a failed unmount.
+        QCOMPARE(run(stub + prepare), 2);
+        QVERIFY(!QDir(path).exists());
+        QCOMPARE(run(QString(stub).replace("snes-usa", "nes-jpn") + check), 2);
+        QVERIFY(!QDir(path).exists());
+        const auto success = QString(stub).replace("eval) echo snes-usa",
+            "eval) case \"$2\" in umount*) echo CLOVERKIT_UNMOUNTED;; *) echo snes-usa;; esac");
+        QCOMPARE(run(success + prepare), 0);
+        QVERIFY(QDir(path).exists());
+
+        QStringList codes;
+        for (int i = 0; i < 101; ++i) codes << QStringLiteral("CLV-U-%1").arg(i);
+        const auto batched = SyncTasks::removalScript(escapeShellArg(path), codes);
+        QCOMPARE(batched.count("find "), 2);
+        QCOMPARE(run("n=0\nfind() { n=$((n+1)); [ \"$n\" != 1 ] || return 17; }\n" + batched), 17);
+        QSet<QString> codesOut;
+        QVERIFY(!SyncTasks::parseVerifiedListing("/games/CLV-U-PART", codesOut));
+        QVERIFY(!SyncTasks::parseVerifiedListing("garbage\nCLOVERKIT_LIST_COMPLETE\n", codesOut));
+        QVERIFY(SyncTasks::parseVerifiedListing("CLOVERKIT_LIST_COMPLETE\n", codesOut));
+        QVERIFY(codesOut.isEmpty());
+
+        // Even before a channel is opened the pin rejects a different generation.
+        hakchi::shell::SshShell offline;
+        const auto pin = offline.pinSession(offline.sessionId() + 1);
+        try {
+            offline.executeSimple("true");
+            QFAIL("A changed session must abort the command");
+        } catch (const std::exception& ex) {
+            QVERIFY(QByteArray(ex.what()).contains("reconnected"));
+        }
+    }
+
+    void testAlreadyUnmountedRetry() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        ConsoleInfo info;
+        info.systemCode = "snes-usa";
+        info.remoteGameSyncPath = tmp.filePath("storage");
+        const auto game = tmp.filePath("game");
+        QVERIFY(QDir().mkpath(game));
+        QVERIFY(QDir().mkpath(info.remoteGameSyncPath));
+        const auto target = SyncTasks::resolveUploadPath(info);
+        const auto mounts = tmp.filePath("mounts");
+        const auto script = QStringLiteral(R"sh(
+hakchi() {
+    case "$1:$2" in
+        findGameSyncStorage:*) echo %1 ;;
+        eval:umount*) return 1 ;;
+        eval:*sftype*) echo snes-usa ;;
+        eval:*) echo %2 ;;
+    esac
+}
+)sh").arg(escapeShellArg(info.remoteGameSyncPath), escapeShellArg(game))
+            + SyncTasks::prepareStorage(info, target).replace("/proc/self/mounts", escapeShellArg(mounts));
+        auto run = [&]() { return QProcess::execute("sh", {"-c", script}); };
+        auto table = [&](const QByteArray& bytes) {
+            QFile f(mounts);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            QCOMPARE(f.write(bytes), bytes.size());
+        };
+        const QByteArray root("rootfs / rootfs rw 0 0\n");
+        QVERIFY(run() != 0); // inaccessible table
+        table({});
+        QVERIFY(run() != 0);
+        table(root + "incomplete\n");
+        QVERIFY(run() != 0);
+        table(root + "device " + game.toUtf8() + " ext4 rw 0 0\n");
+        QVERIFY(run() != 0);
+        QVERIFY(!QDir(target).exists());
+        table(root + "device " + game.toUtf8() + "-other ext4 rw 0 0\n");
+        QCOMPARE(run(), 0);
+        QVERIFY(QDir(target).exists());
+    }
+
+    void testInterruptedBackupCleanup_data() {
+        QTest::addColumn<QString>("phase");
+        QTest::newRow("before recursive cleanup") << QString("before");
+        QTest::newRow("after recursive cleanup") << QString("after");
+        QTest::newRow("replacement missing") << QString("missing");
+    }
+
+    void testInterruptedBackupCleanup() {
+        QFETCH(QString, phase);
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const auto root = tmp.path();
+        const QString code = "CLV-U-CLEAN";
+        const auto dest = tmp.filePath(code);
+        const auto stage = tmp.filePath(".stage");
+        QVERIFY(QDir().mkpath(dest));
+        QVERIFY(QDir().mkpath(stage));
+        DesktopFile df;
+        df.name = df.code = code;
+        df.exec = "/bin/sh";
+        QVERIFY(df.saveToFile(stage + "/" + code + ".desktop", false, false));
+        QVERIFY(DeletionStateStore::mutateTombstones(root, {code}, {}, nullptr, nullptr));
+        QString old, receipt, error;
+        QVERIFY(DeletionStateStore::withStateLockAndFreshDeletionState(root, [&](const FreshDeletionSnapshot& state) {
+            return DeletionStateStore::publishRestoreAlreadyLocked(root, code, stage, state, old, receipt, error);
+        }));
+        QVERIFY(!old.isEmpty() && QDir(old).exists());
+        QVERIFY(QFile::exists(receipt));
+        if (phase == "after") QVERIFY(QDir(old).removeRecursively());
+        if (phase == "missing") {
+            const auto away = tmp.filePath(".moved");
+            QVERIFY(QDir().rename(dest, away));
+            QStringList warnings;
+            QCOMPARE(recoverInterruptedImports(root, &warnings), 0);
+            QVERIFY(!warnings.isEmpty());
+            QVERIFY(QFile::exists(receipt));
+            QVERIFY(QDir(old).exists());
+            QVERIFY(QDir().rename(away, dest));
+        }
+        QCOMPARE(recoverInterruptedImports(root), 1);
+        QCOMPARE(recoverInterruptedImports(root), 0);
+        QVERIFY(!QFile::exists(receipt));
+        QVERIFY(!QDir(old).exists());
+        GameLibrary lib(LibraryRole::PcLibrary, root);
+        lib.reload();
+        QVERIFY(lib.findByCode(code));
+        QCOMPARE(lib.deleteGames({code}, {}).deletedNow, QStringList{code});
+    }
+
+    void testFailedRetirementDoesNotLeaveIntent() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const auto root = tmp.path();
+        const QString bad = "CLV-U-BAD", good = "CLV-U-GOOD", prior = "CLV-U-PRIOR";
+        for (const auto& code : {bad, good, prior}) QVERIFY(QDir().mkpath(tmp.filePath(code)));
+        const auto selection = DeletionStateStore::selectionFilePath(root);
+        QFile file(selection);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("invalid");
+        file.close();
+        StateFileStatus status;
+        QVERIFY(DeletionStateStore::retireGames(root, {bad}, false, status).isEmpty());
+        QVERIFY(!QFile::exists(DeletionStateStore::tombstonesFilePath(root)));
+        QVERIFY(file.remove());
+        QVERIFY(DeletionStateStore::mutateTombstones(root, {prior}, {}, nullptr, nullptr));
+        struct Reset {
+            ~Reset() { DeletionStateStore::setWriteHookForTesting({}); }
+        } reset;
+        DeletionStateStore::setWriteHookForTesting([&](const QString& path) {
+            return !path.startsWith(tmp.filePath(".deleted-" + bad + "-"))
+                && !path.startsWith(tmp.filePath(".deleted-" + prior + "-"));
+        });
+        QCOMPARE(DeletionStateStore::retireGames(root, {bad, good, prior}, false, status), QStringList{good});
+        QSet<QString> stored;
+        QVERIFY(DeletionStateStore::readTombstones(root, &stored, &status));
+        QCOMPARE(stored, (QSet<QString>{good, prior}));
+        QVERIFY(QDir(tmp.filePath(bad)).exists());
+        QVERIFY(QDir(tmp.filePath(prior)).exists());
+        QVERIFY(!QDir(tmp.filePath(good)).exists());
+    }
+
+    void testRestorePreservesReplacementAndSelection_data() {
+        QTest::addColumn<QString>("failure");
+        QTest::newRow("selection write") << QString("selection");
+        QTest::newRow("deletion write") << QString("deletion");
+        QTest::newRow("after backup rename") << QString("backup");
+        QTest::newRow("after publication") << QString("published");
+        QTest::newRow("before last state write") << QString("commit");
+        QTest::newRow("after last state write") << QString("committed");
+        QTest::newRow("pending cleanup failure") << QString("pending");
+        QTest::newRow("unrelated replacement") << QString("changed");
+    }
+
+    void testRestorePreservesReplacementAndSelection() {
+        QFETCH(QString, failure);
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString root = tmp.filePath("library");
+        const QString source = tmp.filePath("source");
+        const QString code = "CLV-U-PRIOR";
+        const QString dest = QDir(root).filePath(code);
+        const auto seed = [&](const QString& dir, const QByteArray& bytes) {
+            QVERIFY(QDir().mkpath(dir));
+            DesktopFile df;
+            df.code = df.name = code;
+            df.exec = QStringLiteral("/bin/game /var/games/%1/file.rom").arg(code);
+            QVERIFY(df.saveToFile(dir + "/" + code + ".desktop", false, false));
+            QFile rom(dir + "/file.rom");
+            QVERIFY(rom.open(QIODevice::WriteOnly));
+            QCOMPARE(rom.write(bytes), bytes.size());
+        };
+        seed(dest, "prior");
+        if (failure == "pending")
+            QVERIFY(DeletionStateStore::mutatePendingDeletes(root, {{code, true}}, {}, nullptr, nullptr));
+        seed(QDir(source).filePath(code), "replacement");
+        QVERIFY(DeletionStateStore::mutateTombstones(root, {code}, {}, nullptr, nullptr));
+        QVERIFY(DeletionStateStore::mutateUnselectedCodes(root, {code}, {}));
+        StagedImportOptions opts;
+        opts.allowedRestoreCodes = {code};
+        opts.renameDirHook = [](const QString&, const QString&) { return false; };
+        struct Interrupted {};
+        struct Reset {
+            ~Reset() { DeletionStateStore::setWriteHookForTesting({}); }
+        } reset;
+        DeletionStateStore::setWriteHookForTesting([&](const QString& path) {
+            const bool selection = path == DeletionStateStore::selectionFilePath(root);
+            const bool deletion = path == DeletionStateStore::tombstonesFilePath(root);
+            if (failure == "committed" && path == DeletionStateStore::tombstonesBackupPath(root))
+                throw Interrupted{};
+            if (failure == "pending" && path == DeletionStateStore::pendingDeletesFilePath(root)) return false;
+            if ((failure == "selection" && selection) || (failure == "deletion" && deletion)) return false;
+            if ((failure == "commit" && deletion)
+                || (selection && (failure == "backup" || failure == "published" || failure == "changed")))
+                throw Interrupted{};
+            return true;
+        });
+        bool interrupted = false;
+        try {
+            const auto result = SyncTasks::importStagedGamesDirectoryDetailed(source, root, opts);
+            QVERIFY(!result.ok());
+            QVERIFY(result.publishedCodes.isEmpty());
+        } catch (const Interrupted&) {
+            interrupted = true;
+        }
+        DeletionStateStore::setWriteHookForTesting({});
+        QCOMPARE(interrupted, failure != "selection" && failure != "deletion" && failure != "pending");
+        if (failure == "committed") {
+            GameLibrary restarted(LibraryRole::PcLibrary, root);
+            restarted.reload();
+            restarted.reload();
+            QVERIFY(!restarted.isTombstoned(code));
+            QVERIFY(restarted.findByCode(code) && restarted.findByCode(code)->selected);
+            QVERIFY(QDir(root).entryList({".*.bak-*", ".import-tx-*"}, QDir::Hidden | QDir::Dirs | QDir::Files).isEmpty());
+            QFile rom(dest + "/file.rom");
+            QVERIFY(rom.open(QIODevice::ReadOnly));
+            QCOMPARE(rom.readAll(), QByteArray("replacement"));
+            return;
+        }
+        if (failure == "backup" || failure == "changed") {
+            // Reconstruct the filesystem between renames using the actual durable journal.
+            QVERIFY(QDir().rename(dest, QDir(root).filePath(".interrupted-stage")));
+            if (failure == "changed") seed(dest, "unrelated");
+        }
+        for (int i = 0; i < 2; ++i) {
+            GameLibrary reopened(LibraryRole::PcLibrary, root);
+            reopened.setIncludeOriginalGames(false);
+            reopened.reload();
+            QVERIFY(reopened.isTombstoned(code));
+            QCOMPARE(reopened.isPendingDelete(code), failure == "pending");
+            if (failure == "pending") QVERIFY(reopened.pendingDeletePreviousSelection(code));
+            QFile rom(dest + "/file.rom");
+            QVERIFY(rom.open(QIODevice::ReadOnly));
+            QCOMPARE(rom.readAll(), failure == "changed" ? QByteArray("unrelated") : QByteArray("prior"));
+            QVERIFY(reopened.findByCode(code) && !reopened.findByCode(code)->selected);
+        }
+        if (failure == "changed") {
+            QVERIFY(!QDir(root).entryList({".*.bak-*"}, QDir::Hidden | QDir::Dirs).isEmpty());
+            QVERIFY(!SyncTasks::importStagedGamesDirectoryDetailed(source, root, opts).ok());
+            return;
+        }
+        const auto retry = SyncTasks::importStagedGamesDirectoryDetailed(source, root, opts);
+        QVERIFY2(retry.ok(), qPrintable(retry.error));
+        GameLibrary fresh(LibraryRole::PcLibrary, root);
+        fresh.reload();
+        QVERIFY(!fresh.isTombstoned(code));
+        QVERIFY(!fresh.isPendingDelete(code));
+        QVERIFY(fresh.findByCode(code) && fresh.findByCode(code)->selected);
+        QFile rom(dest + "/file.rom");
+        QVERIFY(rom.open(QIODevice::ReadOnly));
+        QCOMPARE(rom.readAll(), QByteArray("replacement"));
+    }
+
+    void testPendingDirectoryWithoutDesktopSurvives() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QMap<QString, bool> original{{"CLV-U-A", true}, {"CLV-U-B", false}};
+        for (const auto& code : original.keys()) QVERIFY(QDir().mkpath(tmp.filePath(code)));
+        QVERIFY(DeletionStateStore::mutatePendingDeletes(tmp.path(), original, {}, nullptr, nullptr));
+        GameLibrary lib(LibraryRole::PcLibrary, tmp.path());
+        lib.reload();
+        for (const auto& code : original.keys()) {
+            QVERIFY(lib.isPendingDelete(code));
+            QCOMPARE(lib.pendingDeletePreviousSelection(code), original.value(code));
+            QVERIFY(QDir().rmdir(tmp.filePath(code)));
+        }
+        lib.reload();
+        QVERIFY(lib.pendingDeleteCodes().isEmpty());
+    }
+
+    void testReconcileAfterConcurrentDeletion() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString root = tmp.path();
+        const QString code = "CLV-U-RACE";
+        QVERIFY(QDir().mkpath(tmp.filePath(code)));
+        DesktopFile df;
+        df.code = df.name = code;
+        df.exec = "/bin/sh";
+        QVERIFY(df.saveToFile(tmp.filePath(code + "/" + code + ".desktop"), false, false));
+        QSemaphore durable, resume;
+        struct Reset {
+            ~Reset() { DeletionStateStore::setWriteHookForTesting({}); }
+        } reset;
+        DeletionStateStore::setWriteHookForTesting([&](const QString& path) {
+            if (path == DeletionStateStore::tombstonesBackupPath(root)) {
+                durable.release();
+                return resume.tryAcquire(1, 5000);
+            }
+            return true;
+        });
+        auto deleting = std::async(std::launch::async, [&]() {
+            GameLibrary lib(LibraryRole::PcLibrary, root);
+            lib.setIncludeOriginalGames(false);
+            lib.reload();
+            return lib.deleteGames({code}, {}).deletedNow;
+        });
+        QVERIFY(durable.tryAcquire(1, 5000));
+        QLockFile competing(DeletionStateStore::lockFilePath(root));
+        const bool held = !competing.tryLock(0);
+        if (!held) competing.unlock();
+        const bool visible = QDir(tmp.filePath(code)).exists();
+        resume.release();
+        QCOMPARE(deleting.get(), QStringList{code});
+        QVERIFY(held && visible);
+        DeletionStateStore::setWriteHookForTesting({});
+        // Simulate a caller that completed its scan while the game was still visible.
+        QSet<QString> stale{code};
+        StateFileStatus status;
+        DeletionStateStore::reconcileExisting(root, {code}, stale, status);
+        QVERIFY(stale.contains(code));
+        GameLibrary reopened(LibraryRole::PcLibrary, root);
+        reopened.reload();
+        QVERIFY(reopened.isTombstoned(code));
+        QVERIFY(!reopened.findByCode(code));
+    }
+
+    void testResolveOriginalGamesSquashFsPath() {
+        // Online SNES Classic uses squashFsPath + originalGamesPath -> /var/squashfs/usr/share/games
+        ConsoleInfo snes;
+        snes.detectedConsole = ConsoleType::SNES_USA;
+        snes.canInteract = true;
+        snes.squashFsPath = QStringLiteral("/var/squashfs");
+        snes.originalGamesPath = QStringLiteral("/usr/share/games");
+        QCOMPARE(SyncTasks::resolveOriginalGamesSquashFsPath(snes),
+                 QStringLiteral("/var/squashfs/usr/share/games"));
+
+        // Online NES Classic -> /var/squashfs/usr/share/games/nes/kachikachi
+        ConsoleInfo nes;
+        nes.detectedConsole = ConsoleType::NES;
+        nes.canInteract = true;
+        nes.squashFsPath = QStringLiteral("/var/squashfs/");
+        nes.originalGamesPath = QStringLiteral("/usr/share/games/nes/kachikachi/");
+        QCOMPARE(SyncTasks::resolveOriginalGamesSquashFsPath(nes),
+                 QStringLiteral("/var/squashfs/usr/share/games/nes/kachikachi"));
+
+        // Custom squashfs mount point is honored cleanly
+        ConsoleInfo custom = snes;
+        custom.squashFsPath = QStringLiteral("/var/custom_squashfs");
+        QCOMPARE(SyncTasks::resolveOriginalGamesSquashFsPath(custom),
+                 QStringLiteral("/var/custom_squashfs/usr/share/games"));
+
+        // Empty or bare "/" squashFsPath must NEVER produce bare "/usr/share/games" (ELOOP)
+        ConsoleInfo bareRoot = snes;
+        bareRoot.squashFsPath = QStringLiteral("/");
+        QCOMPARE(SyncTasks::resolveOriginalGamesSquashFsPath(bareRoot),
+                 QStringLiteral("/var/squashfs/usr/share/games"));
+
+        ConsoleInfo emptySq = nes;
+        emptySq.squashFsPath.clear();
+        QCOMPARE(SyncTasks::resolveOriginalGamesSquashFsPath(emptySq),
+                 QStringLiteral("/var/squashfs/usr/share/games/nes/kachikachi"));
+
+        // Traversal segments fall back to canonical gamesSquashFsPath
+        ConsoleInfo traversal = snes;
+        traversal.originalGamesPath = QStringLiteral("/usr/share/../games");
+        QCOMPARE(SyncTasks::resolveOriginalGamesSquashFsPath(traversal),
+                 QStringLiteral("/var/squashfs/usr/share/games"));
+
+        // Offline/default ConsoleInfo (canInteract == false) uses detectedConsole default, not stale SNES default
+        ConsoleInfo offlineNes;
+        offlineNes.detectedConsole = ConsoleType::NES;
+        offlineNes.canInteract = false;
+        QCOMPARE(SyncTasks::resolveOriginalGamesSquashFsPath(offlineNes),
+                 QStringLiteral("/var/squashfs/usr/share/games/nes/kachikachi"));
+
+        // Mega Drive consoles have no Clover CLV-P-* squashfs path
+        ConsoleInfo md;
+        md.detectedConsole = ConsoleType::MD_USA;
+        md.canInteract = true;
+        QVERIFY(SyncTasks::resolveOriginalGamesSquashFsPath(md).isEmpty());
+    }
+
+    void testOriginalGamesLinkScriptCleansStaleAndLinksSquashFs() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString libDir = tmp.filePath(QStringLiteral("lib"));
+        const QString uploadDir = tmp.filePath(QStringLiteral("upload"));
+        const QString squashDir = tmp.filePath(QStringLiteral("var_squashfs/usr/share/games"));
+
+        GameLibrary lib(LibraryRole::PcLibrary, libDir);
+        lib.setConsoleType(ConsoleType::SNES_USA);
+        lib.setIncludeOriginalGames(true);
+        lib.reload();
+
+        QStringList origCodes;
+        for (const auto& g : lib.games()) {
+            if (g.isOriginal) origCodes.push_back(g.code);
+        }
+        QVERIFY(origCodes.size() >= 3);
+        const QString keep1 = origCodes[0];
+        const QString keep2 = origCodes[1];
+        const QString uncheckedOrig = origCodes[2];
+
+        // Select only keep1 and keep2; leave all other originals unchecked
+        for (const auto& g : lib.games()) {
+            if (g.isOriginal) {
+                lib.setSelected(g.code, g.code == keep1 || g.code == keep2);
+            }
+        }
+
+        // Populate mock read-only squashfs sources (with .desktop, .sfrom, .png, and autoplay/ dir)
+        for (const QString& code : {keep1, keep2, uncheckedOrig}) {
+            const QString srcGameDir = squashDir + QLatin1Char('/') + code;
+            QVERIFY(QDir().mkpath(srcGameDir + QStringLiteral("/autoplay")));
+            {
+                QFile f(srcGameDir + QLatin1Char('/') + code + QStringLiteral(".desktop"));
+                QVERIFY(f.open(QIODevice::WriteOnly));
+                f.write("[Desktop Entry]\nName=Original-" + code.toUtf8() + "\n");
+            }
+            {
+                QFile f(srcGameDir + QLatin1Char('/') + code + QStringLiteral(".sfrom"));
+                QVERIFY(f.open(QIODevice::WriteOnly));
+                f.write("SFROMDATA");
+            }
+            {
+                QFile f(srcGameDir + QLatin1Char('/') + code + QStringLiteral(".png"));
+                QVERIFY(f.open(QIODevice::WriteOnly));
+                f.write("PNGDATA");
+            }
+            {
+                QFile f(srcGameDir + QStringLiteral("/autoplay/demo.bin"));
+                QVERIFY(f.open(QIODevice::WriteOnly));
+                f.write("AUTOPLAY");
+            }
+        }
+
+        // Populate mock console uploadDir with:
+        // 1. Self-referencing ELOOP top-level symlink in 000/ for keep1
+        // 2. Duplicate top-level symlink in 001/ for keep1
+        // 3. Stale Hakchi symlink-only stub directory in 003/ for keep2
+        // 4. Stale CloverKit stub directory (copied .desktop + symlinks) in 019/ for uncheckedOrig
+        // 5. Real custom game directory CLV-U-KEEP1 (must survive)
+        // 6. Real non-symlink PS1 directory CLV-P-12345 + nested symlink (must survive)
+        // 7. Linked-export PS1 directory CLV-P-67890 pointing to ../.storage (must survive)
+        // 8. Mixed CLV-P-99999 dir with squashfs symlink AND regular non-.desktop file (must survive)
+        for (const QString& sub : {QStringLiteral("000"), QStringLiteral("001"),
+                                   QStringLiteral("003"), QStringLiteral("019")}) {
+            QVERIFY(QDir().mkpath(uploadDir + QLatin1Char('/') + sub));
+        }
+        const QString eloopPath = uploadDir + QStringLiteral("/000/") + keep1;
+        QCOMPARE(::symlink(eloopPath.toUtf8().constData(), eloopPath.toUtf8().constData()), 0);
+        const QString dupPath = uploadDir + QStringLiteral("/001/") + keep1;
+        QCOMPARE(::symlink((squashDir + QLatin1Char('/') + keep1).toUtf8().constData(),
+                           dupPath.toUtf8().constData()), 0);
+
+        // Stale Hakchi symlink-only stub dir in 003/
+        const QString staleHakchiStub = uploadDir + QStringLiteral("/003/") + keep2;
+        QVERIFY(QDir().mkpath(staleHakchiStub));
+        QCOMPARE(::symlink((squashDir + QLatin1Char('/') + keep2 + QStringLiteral("/autoplay")).toUtf8().constData(),
+                           (staleHakchiStub + QStringLiteral("/autoplay")).toUtf8().constData()), 0);
+        QCOMPARE(::symlink((squashDir + QLatin1Char('/') + keep2 + QLatin1Char('/') + keep2 + QStringLiteral(".desktop")).toUtf8().constData(),
+                           (staleHakchiStub + QLatin1Char('/') + keep2 + QStringLiteral(".desktop")).toUtf8().constData()), 0);
+
+        // Stale CloverKit stub dir (regular .desktop + symlinks) in 019/ for uncheckedOrig
+        const QString staleCloverStub = uploadDir + QStringLiteral("/019/") + uncheckedOrig;
+        QVERIFY(QDir().mkpath(staleCloverStub));
+        {
+            QFile f(staleCloverStub + QLatin1Char('/') + uncheckedOrig + QStringLiteral(".desktop"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("[Desktop Entry]\nName=Stale\n");
+        }
+        QCOMPARE(::symlink((squashDir + QLatin1Char('/') + uncheckedOrig + QLatin1Char('/') + uncheckedOrig + QStringLiteral(".sfrom")).toUtf8().constData(),
+                           (staleCloverStub + QLatin1Char('/') + uncheckedOrig + QStringLiteral(".sfrom")).toUtf8().constData()), 0);
+
+        const QString customDir = uploadDir + QStringLiteral("/000/CLV-U-KEEP1");
+        QVERIFY(QDir().mkpath(customDir));
+        {
+            QFile f(customDir + QStringLiteral("/CLV-U-KEEP1.desktop"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("[Desktop Entry]\nName=Custom\n");
+        }
+        const QString ps1Dir = uploadDir + QStringLiteral("/000/CLV-P-12345");
+        QVERIFY(QDir().mkpath(ps1Dir));
+        {
+            QFile f(ps1Dir + QStringLiteral("/CLV-P-12345.desktop"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("[Desktop Entry]\nName=PS1\n");
+        }
+        {
+            QFile f(ps1Dir + QStringLiteral("/CLV-P-12345.pbp"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("PBP");
+        }
+        const QString nestedPs1Link = ps1Dir + QStringLiteral("/CLV-P-12345.link.pbp");
+        QCOMPARE(::symlink("CLV-P-12345.pbp", nestedPs1Link.toUtf8().constData()), 0);
+
+        const QString linkedPs1Dir = uploadDir + QStringLiteral("/000/CLV-P-67890");
+        QVERIFY(QDir().mkpath(linkedPs1Dir));
+        {
+            QFile f(linkedPs1Dir + QStringLiteral("/CLV-P-67890.desktop"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("[Desktop Entry]\nName=LinkedPS1\n");
+        }
+        QCOMPARE(::symlink("../../.storage/CLV-P-67890/CLV-P-67890.pbp",
+                           (linkedPs1Dir + QStringLiteral("/CLV-P-67890.pbp")).toUtf8().constData()), 0);
+
+        const QString mixedDir = uploadDir + QStringLiteral("/000/CLV-P-99999");
+        QVERIFY(QDir().mkpath(mixedDir));
+        {
+            QFile f(mixedDir + QStringLiteral("/custom.sfrom"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("USERMOD");
+        }
+        QCOMPARE(::symlink((squashDir + QLatin1Char('/') + keep1 + QStringLiteral("/autoplay")).toUtf8().constData(),
+                           (mixedDir + QStringLiteral("/autoplay")).toUtf8().constData()), 0);
+
+        const QString script = SyncTasks::buildOriginalGamesLinkScript(uploadDir, squashDir, lib, {});
+        QVERIFY(!script.isEmpty());
+        QVERIFY(script.contains(QStringLiteral("link_orig ") + escapeShellArg(squashDir + QLatin1Char('/') + keep1)));
+        QVERIFY(script.contains(QStringLiteral("link_orig ") + escapeShellArg(squashDir + QLatin1Char('/') + keep2)));
+        QVERIFY(!script.contains(QStringLiteral("link_orig ") + escapeShellArg(squashDir + QLatin1Char('/') + uncheckedOrig)));
+
+        auto runSh = [](const QStringList& args, const QByteArray& input) -> int {
+            QProcess proc;
+            proc.start(QStringLiteral("sh"), args);
+            if (!proc.waitForStarted(5000)) return -1;
+            proc.write(input);
+            proc.closeWriteChannel();
+            if (!proc.waitForFinished(10000)) return -2;
+            return proc.exitStatus() == QProcess::NormalExit ? proc.exitCode() : -3;
+        };
+
+        // Syntax check + execute link script + step 4 empty-dir cleanup
+        // A missing later source must abort before even the first old entry is removed.
+        const QString src = squashDir + QLatin1Char('/') + keep2;
+        const QString base = src + QLatin1Char('/') + keep2;
+        for (const QString& path : {src, base + QStringLiteral(".desktop"), base + QStringLiteral(".sfrom")}) {
+            const QString hidden = path + QStringLiteral(".hidden");
+            QVERIFY(QDir().rename(path, hidden));
+            const int result = runSh({}, script.toUtf8());
+            QVERIFY(QDir().rename(hidden, path));
+            QVERIFY(result > 0);
+            QVERIFY(QFileInfo(eloopPath).isSymLink());
+            QVERIFY(QFileInfo(dupPath).isSymLink());
+            QVERIFY(QFileInfo(staleHakchiStub + QStringLiteral("/autoplay")).isSymLink());
+            QVERIFY(QDir(staleCloverStub).exists());
+        }
+
+        const QString rom = base + QStringLiteral(".sfrom");
+        const QString backup = rom + QStringLiteral(".backup");
+        QVERIFY(QFile::rename(rom, backup));
+        QFile emptyRom(rom);
+        QVERIFY(emptyRom.open(QIODevice::WriteOnly));
+        emptyRom.close();
+        QVERIFY(runSh({}, script.toUtf8()) > 0);
+        QVERIFY(QFileInfo(eloopPath).isSymLink());
+        QVERIFY(QFile::remove(rom));
+        QVERIFY(QFile::rename(backup, rom));
+
+        QCOMPARE(runSh({QStringLiteral("-n")}, script.toUtf8()), 0);
+        const QString fullScript = script
+            + QStringLiteral("find %1 -mindepth 1 -depth -type d -exec rmdir {} + 2>/dev/null || true\n")
+                  .arg(escapeShellArg(uploadDir));
+        QCOMPARE(runSh({}, fullScript.toUtf8()), 0);
+
+        // Selected originals are REAL directories (NOT symlinks), with copied .desktop and symlinked assets
+        for (const QString& code : {keep1, keep2}) {
+            const QString dstDir = uploadDir + QStringLiteral("/000/") + code;
+            const QString srcDir = squashDir + QLatin1Char('/') + code;
+            QFileInfo dirFi(dstDir);
+            QVERIFY(dirFi.exists());
+            QVERIFY(dirFi.isDir());
+            QVERIFY(!dirFi.isSymLink());
+
+            const QString desktopPath = dstDir + QLatin1Char('/') + code + QStringLiteral(".desktop");
+            QFileInfo desktopFi(desktopPath);
+            QVERIFY(desktopFi.exists());
+            QVERIFY(desktopFi.isFile());
+            QVERIFY(!desktopFi.isSymLink());
+            QFile df(desktopPath);
+            QVERIFY(df.open(QIODevice::ReadOnly));
+            QCOMPARE(df.readAll(), QByteArray("[Desktop Entry]\nName=Original-" + code.toUtf8() + "\n"));
+
+            for (const QString& asset : {code + QStringLiteral(".sfrom"),
+                                         code + QStringLiteral(".png"),
+                                         QStringLiteral("autoplay")}) {
+                QFileInfo assetFi(dstDir + QLatin1Char('/') + asset);
+                QVERIFY(assetFi.isSymLink());
+                QCOMPARE(assetFi.symLinkTarget(), srcDir + QLatin1Char('/') + asset);
+            }
+            QVERIFY(QFile::exists(dstDir + QStringLiteral("/autoplay/demo.bin")));
+        }
+
+        // Unchecked original and all stale top-level symlinks + stale stub dirs + emptied folders are gone
+        QVERIFY(!QFileInfo(uploadDir + QStringLiteral("/000/") + uncheckedOrig).exists());
+        QVERIFY(!QFileInfo(uploadDir + QStringLiteral("/000/") + uncheckedOrig).isSymLink());
+        QVERIFY(!QDir(uploadDir + QStringLiteral("/001")).exists());
+        QVERIFY(!QDir(uploadDir + QStringLiteral("/003")).exists());
+        QVERIFY(!QDir(uploadDir + QStringLiteral("/019")).exists());
+
+        // Mock squashfs sources and all non-stub custom/PS1/mixed directories are untouched
+        for (const QString& code : {keep1, keep2, uncheckedOrig}) {
+            QVERIFY(QFile::exists(squashDir + QLatin1Char('/') + code + QLatin1Char('/') + code + QStringLiteral(".desktop")));
+            QVERIFY(QFile::exists(squashDir + QLatin1Char('/') + code + QLatin1Char('/') + code + QStringLiteral(".sfrom")));
+            QVERIFY(QFile::exists(squashDir + QLatin1Char('/') + code + QStringLiteral("/autoplay/demo.bin")));
+        }
+        QVERIFY(QFile::exists(customDir + QStringLiteral("/CLV-U-KEEP1.desktop")));
+        QVERIFY(QFile::exists(ps1Dir + QStringLiteral("/CLV-P-12345.pbp")));
+        QVERIFY(QFileInfo(nestedPs1Link).isSymLink());
+        QVERIFY(QFile::exists(linkedPs1Dir + QStringLiteral("/CLV-P-67890.desktop")));
+        QVERIFY(QFileInfo(linkedPs1Dir + QStringLiteral("/CLV-P-67890.pbp")).isSymLink());
+        QVERIFY(QFile::exists(mixedDir + QStringLiteral("/custom.sfrom")));
+
+        // Unchecking all originals removes CloverKit-generated stub dirs without touching custom/PS1 dirs or squashfs
+        lib.setSelected(keep1, false);
+        lib.setSelected(keep2, false);
+        const QString clearScript = SyncTasks::buildOriginalGamesLinkScript(uploadDir, squashDir, lib, {});
+        QCOMPARE(runSh({QStringLiteral("-n")}, clearScript.toUtf8()), 0);
+        QCOMPARE(runSh({}, clearScript.toUtf8()), 0);
+        QVERIFY(!QDir(uploadDir + QStringLiteral("/000/") + keep1).exists());
+        QVERIFY(!QDir(uploadDir + QStringLiteral("/000/") + keep2).exists());
+        QVERIFY(QFile::exists(customDir + QStringLiteral("/CLV-U-KEEP1.desktop")));
+        QVERIFY(QFile::exists(ps1Dir + QStringLiteral("/CLV-P-12345.pbp")));
+        QVERIFY(QFile::exists(linkedPs1Dir + QStringLiteral("/CLV-P-67890.desktop")));
+        QVERIFY(QFile::exists(mixedDir + QStringLiteral("/custom.sfrom")));
+        QVERIFY(QFile::exists(squashDir + QLatin1Char('/') + keep1 + QLatin1Char('/') + keep1 + QStringLiteral(".desktop")));
+        QVERIFY(QFile::exists(squashDir + QLatin1Char('/') + keep1 + QStringLiteral("/autoplay/demo.bin")));
+    }
+
+    void testStaleFolderCleanupScriptRemovesOnlyObsoleteClvSFolders() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString uploadDir = tmp.filePath(QStringLiteral("upload"));
+
+        // Seed existing console folders: desired 000/CLV-S-00001 & 001/CLV-S-00000,
+        // obsolete 000/CLV-S-00002 ("Page 2") & 002/CLV-S-00000 ("Back") & 003/CLV-S-00000,
+        // plus real games 000/CLV-P-SAAAE & 001/CLV-U-KEEP1 (must survive).
+        const QStringList dirs = {
+            QStringLiteral("000/CLV-S-00001"),
+            QStringLiteral("000/CLV-S-00002"),
+            QStringLiteral("000/CLV-P-SAAAE"),
+            QStringLiteral("001/CLV-S-00000"),
+            QStringLiteral("001/CLV-U-KEEP1"),
+            QStringLiteral("002/CLV-S-00000"),
+            QStringLiteral("003/CLV-S-00000"),
+        };
+        for (const QString& rel : dirs) {
+            QVERIFY(QDir().mkpath(uploadDir + QLatin1Char('/') + rel));
+            const QString code = rel.section(QLatin1Char('/'), -1);
+            const QString base = uploadDir + QLatin1Char('/') + rel + QLatin1Char('/') + code;
+            QFile f(base + QStringLiteral(".desktop"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("[Desktop Entry]\nExec=/bin/chmenu 001\nCode=" + code.toUtf8() + "\n");
+            QFile icon(base + QStringLiteral(".png"));
+            QVERIFY(icon.open(QIODevice::WriteOnly));
+            icon.write("icon");
+        }
+
+        // Preserve unrelated names, mixed contents, foreign launchers and symlinked pages.
+        const QStringList protectedDirs = {
+            QStringLiteral("000/CLV-S-NOTES"), QStringLiteral("CLV-S-00003"),
+            QStringLiteral("other/CLV-S-00004"), QStringLiteral("000/CLV-S-00005"),
+            QStringLiteral("000/CLV-S-00006"), QStringLiteral("outside/CLV-S-00007")
+        };
+        QStringList protectedFiles;
+        for (const auto& rel : protectedDirs) {
+            const QString dir = uploadDir + QLatin1Char('/') + rel;
+            QVERIFY(QDir().mkpath(dir));
+            const QString code = rel.section(QLatin1Char('/'), -1);
+            QFile launcher(dir + QLatin1Char('/') + code + QStringLiteral(".desktop"));
+            QVERIFY(launcher.open(QIODevice::WriteOnly));
+            launcher.write(rel.endsWith(QStringLiteral("00006")) ? "Exec=/bin/custom\n" : "Exec=/bin/chmenu 001\n");
+            launcher.write("Code=" + code.toUtf8() + "\n");
+            protectedFiles << launcher.fileName();
+            if (rel.endsWith(QStringLiteral("00005"))) {
+                QFile extra(dir + QStringLiteral("/.keep"));
+                QVERIFY(extra.open(QIODevice::WriteOnly));
+                protectedFiles << extra.fileName();
+            }
+        }
+        QVERIFY(QFile::link(uploadDir + QStringLiteral("/outside"), uploadDir + QStringLiteral("/004")));
+
+        QVector<SyncFileInfo> desired;
+        SyncFileInfo f1;
+        f1.relativePath = QStringLiteral("./000/CLV-S-00001/CLV-S-00001.desktop");
+        desired.push_back(f1);
+        SyncFileInfo f2;
+        f2.relativePath = QStringLiteral("./001/CLV-S-00000/CLV-S-00000.desktop");
+        desired.push_back(f2);
+
+        auto runSh = [](const QStringList& args, const QByteArray& input) -> int {
+            QProcess proc;
+            proc.start(QStringLiteral("sh"), args);
+            if (!proc.waitForStarted(5000)) return -1;
+            proc.write(input);
+            proc.closeWriteChannel();
+            if (!proc.waitForFinished(10000)) return -2;
+            return proc.exitStatus() == QProcess::NormalExit ? proc.exitCode() : -3;
+        };
+
+        const QString script = SyncTasks::buildStaleFolderCleanupScript(uploadDir, desired);
+        QCOMPARE(runSh({QStringLiteral("-n")}, script.toUtf8()), 0);
+        const QString fullScript = script
+            + QStringLiteral("find %1 -mindepth 1 -depth -type d -exec rmdir {} + 2>/dev/null || true\n")
+                  .arg(escapeShellArg(uploadDir));
+        QCOMPARE(runSh({}, fullScript.toUtf8()), 0);
+
+        QVERIFY(QDir(uploadDir + QStringLiteral("/000/CLV-S-00001")).exists());
+        QVERIFY(QDir(uploadDir + QStringLiteral("/001/CLV-S-00000")).exists());
+        QVERIFY(QDir(uploadDir + QStringLiteral("/000/CLV-P-SAAAE")).exists());
+        QVERIFY(QDir(uploadDir + QStringLiteral("/001/CLV-U-KEEP1")).exists());
+        QVERIFY(!QDir(uploadDir + QStringLiteral("/000/CLV-S-00002")).exists());
+        QVERIFY(!QDir(uploadDir + QStringLiteral("/002")).exists());
+        QVERIFY(!QDir(uploadDir + QStringLiteral("/003")).exists());
+        for (const auto& file : protectedFiles) QVERIFY2(QFile::exists(file), qPrintable(file));
+
+        // Empty desired set removes all remaining CLV-S-* folders while leaving games untouched
+        const QString clearAll = SyncTasks::buildStaleFolderCleanupScript(uploadDir, {});
+        QCOMPARE(runSh({QStringLiteral("-n")}, clearAll.toUtf8()), 0);
+        QCOMPARE(runSh({}, clearAll.toUtf8()), 0);
+        for (const auto& file : protectedFiles) QVERIFY2(QFile::exists(file), qPrintable(file));
+        QVERIFY(!QDir(uploadDir + QStringLiteral("/000/CLV-S-00001")).exists());
+        QVERIFY(!QDir(uploadDir + QStringLiteral("/001/CLV-S-00000")).exists());
+        QVERIFY(QDir(uploadDir + QStringLiteral("/000/CLV-P-SAAAE")).exists());
+        QVERIFY(QDir(uploadDir + QStringLiteral("/001/CLV-U-KEEP1")).exists());
+    }
+
+    void testMissingGameCoverPngsEmitInlineFallbacksWithoutTouchingLibrary() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString libDir = tmp.filePath(QStringLiteral("lib"));
+        GameLibrary lib(LibraryRole::PcLibrary, libDir);
+        lib.setConsoleType(ConsoleType::SNES_USA);
+        lib.setIncludeOriginalGames(false);
+        lib.reload();
+
+        auto makeRom = [&](const QString& name, char fill) {
+            const QString p = tmp.filePath(name);
+            QFile f(p);
+            if (f.open(QIODevice::WriteOnly)) {
+                f.write(QByteArray(65536, fill));
+            }
+            return p;
+        };
+
+        // 1. Game with NO .png and NO _small.png in PC library
+        const GameEntry noArt = lib.importRom(makeRom(QStringLiteral("NoArt.sfc"), '\x31'), false);
+        QVERIFY(!QFile::exists(QDir(noArt.directory).filePath(noArt.code + QStringLiteral(".png"))));
+        QVERIFY(!QFile::exists(QDir(noArt.directory).filePath(noArt.code + QStringLiteral("_small.png"))));
+
+        // 2. Game with custom .png ONLY (missing _small.png)
+        const GameEntry mainOnly = lib.importRom(makeRom(QStringLiteral("MainOnly.sfc"), '\x32'), false);
+        const QString mainOnlyPng = QDir(mainOnly.directory).filePath(mainOnly.code + QStringLiteral(".png"));
+        {
+            QImage img(120, 120, QImage::Format_RGB32);
+            img.fill(QColor(0xCC, 0x22, 0x11));
+            QVERIFY(img.save(mainOnlyPng, "PNG"));
+        }
+
+        // 3. Game with BOTH custom .png and _small.png
+        const GameEntry fullArt = lib.importRom(makeRom(QStringLiteral("FullArt.sfc"), '\x33'), false);
+        const QString fullArtPng = QDir(fullArt.directory).filePath(fullArt.code + QStringLiteral(".png"));
+        const QString fullArtSmall = QDir(fullArt.directory).filePath(fullArt.code + QStringLiteral("_small.png"));
+        {
+            QImage img(100, 100, QImage::Format_RGB32);
+            img.fill(QColor(0x11, 0x88, 0x33));
+            QVERIFY(img.save(fullArtPng, "PNG"));
+            QVERIFY(img.scaled(40, 40).save(fullArtSmall, "PNG"));
+        }
+
+        const QStringList noArtFilesBefore = QDir(noArt.directory).entryList(QDir::AllEntries | QDir::NoDotAndDotDot);
+        const QStringList mainOnlyFilesBefore = QDir(mainOnly.directory).entryList(QDir::AllEntries | QDir::NoDotAndDotDot);
+
+        const auto syncSet = SyncTasks::buildLocalSyncSet(lib, {});
+        auto findEntry = [&](const QString& rel) -> const SyncFileInfo* {
+            for (const auto& e : syncSet) {
+                if (e.relativePath == rel) return &e;
+            }
+            return nullptr;
+        };
+
+        // 1. noArt gets inline fallback .png (204x204) and _small.png (40x40); PC dir is untouched
+        const SyncFileInfo* noArtMain = findEntry(QStringLiteral("./000/%1/%1.png").arg(noArt.code));
+        const SyncFileInfo* noArtSmall = findEntry(QStringLiteral("./000/%1/%1_small.png").arg(noArt.code));
+        QVERIFY(noArtMain != nullptr);
+        QVERIFY(noArtSmall != nullptr);
+        QVERIFY(noArtMain->localPath.isEmpty() && !noArtMain->inlineData.isEmpty());
+        QVERIFY(noArtSmall->localPath.isEmpty() && !noArtSmall->inlineData.isEmpty());
+        QImage decMain;
+        QImage decSmall;
+        QVERIFY(decMain.loadFromData(noArtMain->inlineData, "PNG"));
+        QVERIFY(decSmall.loadFromData(noArtSmall->inlineData, "PNG"));
+        QCOMPARE(decMain.size(), QSize(204, 204));
+        QCOMPARE(decSmall.size(), QSize(40, 40));
+        QCOMPARE(QDir(noArt.directory).entryList(QDir::AllEntries | QDir::NoDotAndDotDot), noArtFilesBefore);
+
+        // 2. mainOnly keeps its own disk .png and gets inline _small.png scaled from its own red cover; PC dir untouched
+        const SyncFileInfo* mainOnlyDisk = findEntry(QStringLiteral("./000/%1/%1.png").arg(mainOnly.code));
+        const SyncFileInfo* mainOnlySmall = findEntry(QStringLiteral("./000/%1/%1_small.png").arg(mainOnly.code));
+        QVERIFY(mainOnlyDisk != nullptr && mainOnlySmall != nullptr);
+        QCOMPARE(mainOnlyDisk->localPath, mainOnlyPng);
+        QVERIFY(mainOnlyDisk->inlineData.isEmpty());
+        QVERIFY(mainOnlySmall->localPath.isEmpty() && !mainOnlySmall->inlineData.isEmpty());
+        QImage scaledFromRed;
+        QVERIFY(scaledFromRed.loadFromData(mainOnlySmall->inlineData, "PNG"));
+        QCOMPARE(scaledFromRed.size(), QSize(40, 40));
+        QCOMPARE(scaledFromRed.pixelColor(20, 20), QColor(0xCC, 0x22, 0x11));
+        QCOMPARE(QDir(mainOnly.directory).entryList(QDir::AllEntries | QDir::NoDotAndDotDot), mainOnlyFilesBefore);
+
+        // 3. fullArt keeps BOTH disk files untouched (no inline override)
+        const SyncFileInfo* fullDiskMain = findEntry(QStringLiteral("./000/%1/%1.png").arg(fullArt.code));
+        const SyncFileInfo* fullDiskSmall = findEntry(QStringLiteral("./000/%1/%1_small.png").arg(fullArt.code));
+        QVERIFY(fullDiskMain != nullptr && fullDiskSmall != nullptr);
+        QCOMPARE(fullDiskMain->localPath, fullArtPng);
+        QVERIFY(fullDiskMain->inlineData.isEmpty());
+        QCOMPARE(fullDiskSmall->localPath, fullArtSmall);
+        QVERIFY(fullDiskSmall->inlineData.isEmpty());
+
+        // 4. isGameModifiedOnRemote aligns with buildLocalSyncSet:
+        //    - Missing fallback PNGs on console => Modified (true)
+        //    - Once console has the synced files (including fallback PNGs) => Installed (false, not stuck in Modified)
+        RemoteGameFiles remoteFiles;
+        const QString noArtPrefix = QStringLiteral("./000/%1/").arg(noArt.code);
+        for (const auto& e : syncSet) {
+            if (!e.relativePath.startsWith(noArtPrefix)) continue;
+            const QString relInside = e.relativePath.mid(noArtPrefix.size());
+            if (relInside.endsWith(QStringLiteral(".png"))) continue;
+            remoteFiles[noArt.code].insert(relInside, e);
+        }
+        QVERIFY(SyncTasks::isGameModifiedOnRemote(noArt, remoteFiles));
+
+        remoteFiles[noArt.code].insert(noArt.code + QStringLiteral(".png"), *noArtMain);
+        remoteFiles[noArt.code].insert(noArt.code + QStringLiteral("_small.png"), *noArtSmall);
+        QVERIFY(!SyncTasks::isGameModifiedOnRemote(noArt, remoteFiles));
     }
 };
 

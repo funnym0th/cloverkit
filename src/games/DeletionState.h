@@ -5,6 +5,7 @@
 #include <QString>
 #include <QStringList>
 #include <QVector>
+#include <functional>
 
 namespace hakchi::games {
 
@@ -34,6 +35,35 @@ struct DeletePlan {
     QStringList markPendingCodes;
 };
 
+struct PendingFinalizationPlan {
+    QStringList confirmedAbsentCodes;
+    QStringList unconfirmedCodes;
+};
+
+struct FreshDeletionSnapshot {
+    QSet<QString> tombstones;
+    StateFileStatus tombstonesStatus;
+    QMap<QString, bool> pendingDeletes;
+    StateFileStatus pendingDeletesStatus;
+
+    bool isUnavailable() const {
+        return tombstonesStatus.isUnavailable() || pendingDeletesStatus.isUnavailable();
+    }
+};
+
+// Validate that a staged or recovered game directory contains a regular non-symlink
+// <code>.desktop file and that any local payload referenced by Exec= under /var/games/<code>/
+// or <code>/ exists inside dirPath as a regular non-symlink file.
+// Legitimate launcher-only entries (no local payload referenced) pass.
+bool validateStagedGameDirectory(const QString& dirPath,
+                                 const QString& code,
+                                 QString* errorOut = nullptr);
+
+// Recover or retire any interrupted atomic import swap journals (.import-tx-*.json) in libraryDir.
+// Call only for PcLibrary before scanning games or pruning pending deletes.
+// Returns the number of journals resolved (restored or retired); ambiguous journals are preserved and logged in warningsOut.
+int recoverInterruptedImports(const QString& libraryDir, QStringList* warningsOut = nullptr);
+
 // Pure decision helpers (no I/O, no console dependency)
 
 bool isDeletionTrackableCode(const QString& code, bool isOriginal = false);
@@ -60,8 +90,18 @@ QStringList computeConsoleRemovalCodes(const QVector<GameEntry>& games,
 QSet<QString> computeAutoImportSkipCodes(const QSet<QString>& tombstones,
                                          const QSet<QString>& pendingDeletes);
 
-// Damaged or busy tombstones fail closed: skip automatic imports so deleted games cannot return.
-bool canRunAutomaticImport(bool tombstonesDamaged, bool tombstonesBusy = false);
+// Damaged tombstones/pending deletes or busy state fail closed: skip automatic imports so deleted games cannot return.
+bool canRunAutomaticImport(bool tombstonesDamaged,
+                           bool deletionStateBusy = false,
+                           bool pendingDeletesDamaged = false);
+
+// Partition pending deletions into those confirmed absent on the console after a successful sync
+// versus those that remain unconfirmed and must keep their local files + cancellable pending state.
+PendingFinalizationPlan computeConfirmedPendingFinalizations(
+    const QStringList& pendingDeletes,
+    bool syncSucceeded,
+    bool postSyncListingOk,
+    const QSet<QString>& postSyncRemoteCodes);
 
 // Filter a remote code listing to trackable custom games (excludes CLV-S-*, CLV-P-*, originals).
 QSet<QString> filterSeenCodes(const QSet<QString>& remoteCodes,
@@ -99,9 +139,48 @@ public:
     static int lockTimeoutMs();
     static void setLockTimeoutMs(int timeoutMs);
 
+    // Optional deterministic write-failure injection hook for unit tests (empty in production).
+    // When set, returning false simulates a write/remove failure for targetPath.
+    using WriteHook = std::function<bool(const QString& targetPath)>;
+    static void setWriteHookForTesting(WriteHook hook);
+
+    // Non-recursive short transaction: acquires .state.lock ONCE, parses .deleted.json and
+    // .pending_delete.json directly without nested locking, and invokes action(snapshot).
+    // Returns false and sets *outBusy = true if the lock cannot be acquired (action is not called).
+    static bool withStateLockAndFreshDeletionState(
+        const QString& libraryDir,
+        const std::function<bool(const FreshDeletionSnapshot&)>& action,
+        bool* outBusy = nullptr);
+
+    // Called only with the store lock held. Cleanup of returned paths happens after unlock.
+    static bool publishRestoreAlreadyLocked(const QString& libraryDir, const QString& code,
+                                            const QString& stage, const FreshDeletionSnapshot& state,
+                                            QString& retired, QString& cleanupJournal, QString& error);
+    static QStringList retireGames(const QString& libraryDir, const QStringList& codes,
+                                   bool pendingOnly, StateFileStatus& status);
+    static void reconcileExisting(const QString& libraryDir, const QSet<QString>& candidates,
+                                  QSet<QString>& tombstones, StateFileStatus& status);
+
+    // Write a durable QSaveFile swap journal (.import-tx-<id>.json) before moving destDir -> backupDir.
+    static bool writeImportSwapJournal(const QString& journalPath,
+                                       const QString& code,
+                                       const QString& backupDirName,
+                                       const QString& destDirName);
+
+    // Acquire .state.lock and prune only candidateOrphans whose directory is confirmed absent after recovery.
+    static bool prunePendingDeletesIfDirectoryMissing(const QString& libraryDir,
+                                                    const QSet<QString>& candidateOrphans,
+                                                    QMap<QString, bool>* outMap,
+                                                    StateFileStatus* outStatus);
+
     static bool readTombstones(const QString& libraryDir,
                                QSet<QString>* outCodes,
                                StateFileStatus* outStatus);
+    static bool mutateTombstonesAlreadyLocked(const QString& libraryDir,
+                                          const QSet<QString>& addCodes,
+                                          const QSet<QString>& removeCodes,
+                                          QSet<QString>* outCodes,
+                                          StateFileStatus* outStatus);
     static bool mutateTombstones(const QString& libraryDir,
                                  const QSet<QString>& addCodes,
                                  const QSet<QString>& removeCodes,
@@ -133,6 +212,11 @@ public:
     static bool readPendingDeletes(const QString& libraryDir,
                                    QMap<QString, bool>* outMap,
                                    StateFileStatus* outStatus);
+    static bool mutatePendingDeletesAlreadyLocked(const QString& libraryDir,
+                                              const QMap<QString, bool>& addIfMissing,
+                                              const QSet<QString>& removeCodes,
+                                              QMap<QString, bool>* outMap,
+                                              StateFileStatus* outStatus);
     static bool mutatePendingDeletes(const QString& libraryDir,
                                      const QMap<QString, bool>& addIfMissing,
                                      const QSet<QString>& removeCodes,

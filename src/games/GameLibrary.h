@@ -68,9 +68,11 @@ public:
     static QStringList findPatchesForCrc32(uint32_t crc32, const QStringList& extraDirs = {});
 
     void reload();
+    void reloadWithoutTombstoneReconcile();
     const QVector<GameEntry>& games() const { return games_; }
     GameEntry* findByCode(const QString& code);
     const GameEntry* findByCode(const QString& code) const;
+    QString activityLabel(const QString& code) const;
 
     // Import NES (.nes), SNES (.sfc, .smc, .sfrom), or archive (.zip, .7z) containing ROMs
     QVector<GameEntry> importRomOrArchive(const QString& filePath,
@@ -106,7 +108,7 @@ public:
     bool removeGame(const QString& code);
     int removeGames(const QStringList& codes);
 
-    void setSelected(const QString& code, bool selected, bool persist = true);
+    bool setSelected(const QString& code, bool selected, bool persist = true);
     void saveSelectionState() const;
 
     bool isPendingDelete(const QString& code) const;
@@ -115,7 +117,7 @@ public:
     bool pendingDeletePreviousSelection(const QString& code, bool fallback = true) const;
     void setPendingDelete(const QString& code, bool pending, bool prevSelected = true);
     bool cancelPendingDelete(const QString& code);
-    void clearPendingDeletes(const QStringList& codes);
+    bool clearPendingDeletes(const QStringList& codes);
     bool isPendingDeleteStateDamaged() const { return pendingDeletesStatus_.damaged; }
     bool isPendingDeleteStateBusy() const { return pendingDeletesStatus_.busy; }
     bool hasPendingDeleteBackup() const;
@@ -160,14 +162,17 @@ public:
 
 signals:
     void libraryChanged();
+    void logMessage(const QString& message);
 
 private:
     static int64_t directorySize(const QString& dirPath);
     static QString cleanGameTitleFromFilename(const QString& filePath);
     QString resolveDesktopEntriesDir() const;
+    void reloadInternal(bool reconcileTombstones);
     void loadOriginalGames();
     void loadSelectionState();
     void loadPendingDeletes();
+    void pruneOrphanedPendingDeletes();
     void loadTombstones();
     void loadSeenCodes();
     void reconcileTombstoneInvariant();

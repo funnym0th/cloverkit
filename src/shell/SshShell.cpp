@@ -163,6 +163,7 @@ bool SshShell::connectToHost(const QString& host, uint16_t port) {
             return false;
         }
 
+        ++sessionId_;
         session_ = s;
         host_ = host;
         port_ = port;
@@ -298,6 +299,9 @@ int SshShell::executeStream(const QString& command,
                             ProgressCallback stdinProgress,
                             CancelCheck isCancelled) {
     QMutexLocker locker(&sessionMutex_);
+    if (requiredSession_ && sessionId() != requiredSession_) {
+        throw ShellException("Console reconnected during synchronization");
+    }
     if (!session_ || !ssh_is_connected(session_)) {
         online_.store(false);
         throw ShellException("SSH shell is not connected");
