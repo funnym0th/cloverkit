@@ -3,6 +3,7 @@
 #include "games/FolderStructure.h"
 #include "games/GameLibrary.h"
 #include "ui/SettingsDialog.h"
+#include "ui/MainWindow.h"
 #include "core/HakchiManager.h"
 
 #include <QBuffer>
@@ -157,6 +158,26 @@ private slots:
         info.canInteract = true;
         info.minimalMemboot = true;
         QVERIFY(!session.matches(info, 41));
+    }
+
+    void restorePromptRetainsScannedSessionAcrossModalLoop() {
+        ConsoleInfo info;
+        info.state = ConnectionState::Online;
+        info.sshSessionId = 27;
+        info.detectedConsole = ConsoleType::SNES_USA;
+        info.systemCode = "snes-usa";
+        info.canInteract = info.canSync = true;
+        std::optional<PendingConsoleImportPrompt> pending = PendingConsoleImportPrompt{
+            {info.sshSessionId, info.detectedConsole}, temp.path(), {"CLV-U-CHECK"}};
+        const auto prompt = *pending;
+        pending.reset(); // The timer already owns a copy when the disconnect arrives.
+        QVERIFY(prompt.matches(info, 27, temp.path()));
+        QVERIFY(!prompt.matches(info, 27, temp.filePath("other")));
+        QVERIFY(!prompt.matches(info, 0, temp.path()));
+        QVERIFY(!prompt.matches(info, 28, temp.path()));
+        info.sshSessionId = 28;
+        QVERIFY(!prompt.matches(info, 28, temp.path()));
+        QVERIFY(!prompt.session.matches(info, 28)); // worker check after dispatch
     }
 
     void queuedSettingsRetainOriginalConnection() {

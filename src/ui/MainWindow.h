@@ -29,6 +29,16 @@ namespace hakchi::tasks { struct UsbExportPlan; }
 
 namespace hakchi::ui {
 
+struct PendingConsoleImportPrompt {
+    core::ConsoleSession session;
+    QString libDir;
+    QSet<QString> remoteCodes;
+
+    bool matches(const core::ConsoleInfo& info, quint64 onlineSessionId, const QString& library) const {
+        return libDir == library && session.matches(info, onlineSessionId);
+    }
+};
+
 class MainWindow : public QMainWindow {
     Q_OBJECT
 
@@ -121,9 +131,8 @@ private:
     bool promptBusyDeletionState();
     bool promptDamagedDeletionState(bool forcePrompt = false);
     bool ensureTargetConsoleSelected(const QString& actionLabel);
-    void promptConsoleImportAndContinue(const QString& libDir,
-                                        const QSet<QString>& remoteCodes,
-                                        bool listedOk);
+    bool sessionCurrent(const core::ConsoleSession& session) const;
+    void promptConsoleImportAndContinue(const PendingConsoleImportPrompt& prompt);
     void startKernelInstallOrReset(bool isReset);
     void launchKernelFlashTask(bool isReset);
     void promptKernelUpdateAndContinue(bool isReset, const core::HmodUpdateCheck& upd);
@@ -223,11 +232,6 @@ private:
     struct PendingManualKernelCheck {
         QPointer<QWidget> parentGuard;
         core::HmodUpdateCheck check;
-    };
-    struct PendingConsoleImportPrompt {
-        QString libDir;
-        QSet<QString> remoteCodes;
-        bool listedOk = false;
     };
     std::shared_ptr<const tasks::UsbExportPlan> pendingUsbExport_;
     std::optional<PendingKernelPrompt> pendingKernelPrompt_;

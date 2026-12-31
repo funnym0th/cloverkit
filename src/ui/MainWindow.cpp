@@ -1091,7 +1091,7 @@ void MainWindow::onTaskFinished(bool success, const QString& summary, quint64 ta
         pendingConsoleImportPrompt_.reset();
         if (success) {
             QTimer::singleShot(0, this, [this, prompt]() {
-                promptConsoleImportAndContinue(prompt.libDir, prompt.remoteCodes, prompt.listedOk);
+                promptConsoleImportAndContinue(prompt);
             });
             return;
         }
@@ -1454,11 +1454,19 @@ bool MainWindow::ensureTargetConsoleSelected(const QString& actionLabel) {
     return true;
 }
 
+bool MainWindow::sessionCurrent(const core::ConsoleSession& session) const {
+    const auto* shell = manager_->shell();
+    return session.matches(manager_->info(), shell->isOnline() ? shell->sessionId() : 0);
+}
+
 void MainWindow::startInitialConsoleLoad() {
     if (taskRunner_->isRunning() || manager_->info().state != core::ConnectionState::Online) {
         return;
     }
 
+    const auto info = manager_->info();
+    const core::ConsoleSession session{info.sshSessionId, info.detectedConsole};
+    if (!sessionCurrent(session)) return;
     bool missingOriginalArt = false;
     for (const auto& g : library_->games()) {
         if (g.isOriginal && g.coverPath.isEmpty()) {
@@ -1484,8 +1492,10 @@ void MainWindow::startInitialConsoleLoad() {
     const QString libDir = library_->libraryDir();
 
     runAsyncTask(QStringLiteral("Loading games from console..."),
-                 [this, missingOriginalArt, shouldCheckInitialImport, canAutoImport, modelAlreadyImported,
+                 [this, session, missingOriginalArt, shouldCheckInitialImport, canAutoImport, modelAlreadyImported,
                   modelKey, skipCodes, libDir](core::TaskContext& ctx) {
+                     const auto pin = manager_->shell()->pinSession(session.sessionId);
+                     if (!sessionCurrent(session)) return false;
                      bool ok = true;
                      if (missingOriginalArt) {
                          ok = tasks::SyncTasks::cacheOriginalBoxArt(manager_, library_, ctx) && ok;
@@ -1527,9 +1537,13 @@ void MainWindow::startInitialConsoleLoad() {
                      const bool online = manager_->shell()->isOnline();
                      QMetaObject::invokeMethod(
                          this,
-                         [this, codes, listedCodesOk, remoteFiles, mods, remoteBins, online,
+                         [this, session, codes, listedCodesOk, remoteFiles, mods, remoteBins, online,
                           missingOriginalArt, didInitialImport, markModelImported, modelKey,
                           canAutoImport, modelAlreadyImported]() {
+                             if (!sessionCurrent(session)) {
+                                 if (didInitialImport) library_->reload();
+                                 return;
+                             }
                              if (listedCodesOk) {
                                  library_->recordSeenCodes(codes);
                              }
@@ -1718,7 +1732,12 @@ void MainWindow::onRefreshClicked() {
         return;
     }
 
-    runAsyncTask(QStringLiteral("Refreshing console status..."), [this](core::TaskContext& ctx) {
+    const auto info = manager_->info();
+    const core::ConsoleSession session{info.sshSessionId, info.detectedConsole};
+    if (!sessionCurrent(session)) return;
+    runAsyncTask(QStringLiteral("Refreshing console status..."), [this, session](core::TaskContext& ctx) {
+        const auto pin = manager_->shell()->pinSession(session.sessionId);
+        if (!sessionCurrent(session)) return false;
         ctx.setStatus(QStringLiteral("Refreshing console storage and games..."));
         manager_->refreshMemoryStats();
         bool listedCodesOk = false;
@@ -1729,7 +1748,8 @@ void MainWindow::onRefreshClicked() {
         const QSet<QString> remoteBins = queryRemoteBinaries(manager_);
         const auto snap = manager_->info();
         const bool online = manager_->shell()->isOnline();
-        QMetaObject::invokeMethod(this, [this, snap, codes, listedCodesOk, remoteFiles, online, mods, remoteBins]() {
+        QMetaObject::invokeMethod(this, [this, session, snap, codes, listedCodesOk, remoteFiles, online, mods, remoteBins]() {
+            if (!sessionCurrent(session)) return;
             updateConsoleMetricsUi(snap);
             if (listedCodesOk) {
                 library_->recordSeenCodes(codes);
@@ -2293,7 +2313,7 @@ void MainWindow::onSyncGamesClicked() {
 
             QMetaObject::invokeMethod(
                 this,
-                [this, preRemoteCodes, preListOk, codes, postListOk, remoteFiles, snap, toFinalize, unconfirmed, incompleteRemoval]() {
+                [this, confirmation, preRemoteCodes, preListOk, codes, postListOk, remoteFiles, snap, toFinalize, unconfirmed, incompleteRemoval]() {
                     bool localFinalizeFailed = false;
                     int finalizedCount = 0;
                     if (!toFinalize.isEmpty()) {
@@ -2306,12 +2326,12 @@ void MainWindow::onSyncGamesClicked() {
                     if (postListOk) {
                         library_->recordSeenCodes(codes);
                     }
-                    if (gamesPage_) {
+                    if (sessionCurrent(confirmation) && gamesPage_) {
                         gamesPage_->setRemoteSyncedCodes(codes, true);
                         gamesPage_->setRemoteGameFiles(remoteFiles);
                     }
                     updateSyncActionBadge();
-                    updateConsoleMetricsUi(snap);
+                    if (sessionCurrent(confirmation)) updateConsoleMetricsUi(snap);
                     if (localFinalizeFailed) {
                         const QString msg = QStringLiteral(
                             "Games were removed from the console, but only %1 of %2 pending deletion(s) could be finalized locally. "
@@ -2470,12 +2490,17 @@ void MainWindow::showUsbExportPreview(quint64 taskId, std::shared_ptr<const task
     QStringLiteral("Completed files will remain on the drive. Export again to finish."));
 }
 
-void MainWindow::promptConsoleImportAndContinue(const QString& libDir,
-                                                const QSet<QString>& remoteCodes,
-                                                bool listedOk) {
-    if (!listedOk) {
-        return;
-    }
+void MainWindow::promptConsoleImportAndContinue(const PendingConsoleImportPrompt& prompt) {
+    const auto stillCurrent = [&] {
+        const auto* shell = manager_->shell();
+        if (prompt.matches(manager_->info(), shell->isOnline() ? shell->sessionId() : 0,
+                           library_->libraryDir())) return true;
+        QMessageBox::warning(this, QStringLiteral("Import Stopped"),
+            QStringLiteral("The console connection or library changed. Scan the console again."));
+        return false;
+    };
+    if (!stillCurrent()) return;
+    const auto& remoteCodes = prompt.remoteCodes;
     if (library_->isDeletionStateBusy() && !promptBusyDeletionState()) {
         return;
     }
@@ -2483,6 +2508,7 @@ void MainWindow::promptConsoleImportAndContinue(const QString& libDir,
         && !promptDamagedDeletionState(true)) {
         return;
     }
+    if (!stillCurrent()) return;
     library_->recordSeenCodes(remoteCodes);
     QSet<QString> deletedOnConsole = games::computeRestorableDeletedCodes(
         remoteCodes, library_->tombstonedCodes());
@@ -2523,13 +2549,19 @@ void MainWindow::promptConsoleImportAndContinue(const QString& libDir,
             library_->tombstonedCodes(), library_->pendingDeleteCodeSet());
     }
 
+    if (!stillCurrent()) return;
     const QSet<QString> allowedRestoreCodes = restoreDeleted ? deletedOnConsole : QSet<QString>{};
     runAsyncTask(
         QStringLiteral("Importing games from console..."),
-        [this, libDir, skipCodes, allowedRestoreCodes](core::TaskContext& importCtx) {
+        [this, prompt, skipCodes, allowedRestoreCodes](core::TaskContext& importCtx) {
+            const auto pin = manager_->shell()->pinSession(prompt.session.sessionId);
+            if (!sessionCurrent(prompt.session)) {
+                importCtx.log("Connection changed. Scan the console again.");
+                return false;
+            }
             tasks::StagedImportResult importRes;
             bool ok = tasks::SyncTasks::importGamesFromConsole(
-                manager_, libDir, importCtx, false, skipCodes, allowedRestoreCodes, &importRes);
+                manager_, prompt.libDir, importCtx, false, skipCodes, allowedRestoreCodes, &importRes);
             const QSet<QString> publishedCodes = importRes.publishedCodes;
             if (ok || !publishedCodes.isEmpty()) {
                 QMetaObject::invokeMethod(
@@ -2558,10 +2590,17 @@ void MainWindow::onImportFromConsoleClicked() {
         return;
     }
 
+    const auto info = manager_->info();
+    const core::ConsoleSession session{info.sshSessionId, info.detectedConsole};
     const QString libDir = library_->libraryDir();
     runAsyncTask(
         QStringLiteral("Checking console games..."),
-        [this, libDir](core::TaskContext& ctx) {
+        [this, session, libDir](core::TaskContext& ctx) {
+            const auto pin = manager_->shell()->pinSession(session.sessionId);
+            if (!sessionCurrent(session)) {
+                ctx.log("Console not ready. Scan the console again.");
+                return false;
+            }
             ctx.setStatus(QStringLiteral("Reading games on console..."));
             bool listedOk = false;
             const QSet<QString> remoteCodes = tasks::SyncTasks::listRemoteGameCodes(manager_, &listedOk);
@@ -2572,8 +2611,8 @@ void MainWindow::onImportFromConsoleClicked() {
             }
             QMetaObject::invokeMethod(
                 this,
-                [this, libDir, remoteCodes, listedOk]() {
-                    pendingConsoleImportPrompt_ = PendingConsoleImportPrompt{libDir, remoteCodes, listedOk};
+                [this, session, libDir, remoteCodes]() {
+                    pendingConsoleImportPrompt_ = PendingConsoleImportPrompt{session, libDir, remoteCodes};
                 },
                 Qt::QueuedConnection);
             return true;
