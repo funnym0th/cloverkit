@@ -368,7 +368,7 @@ bool mutateUnselectedCodesUnlocked(const QString& libraryDir,
 
 bool validateStagedGameDirectory(const QString& dirPath,
                                  const QString& code,
-                                 QString* errorOut) {
+                                 QString* errorOut, const QSet<QString>* plannedFiles) {
     if (!isDeletionTrackableCode(code)) {
         if (errorOut) *errorOut = QStringLiteral("Invalid game code %1.").arg(code);
         return false;
@@ -393,6 +393,14 @@ bool validateStagedGameDirectory(const QString& dirPath,
         return false;
     }
 
+    const auto tokens = tokenizeExecCommand(df.exec);
+    if (tokens.isEmpty() || tokens.first().trimmed().isEmpty()
+        || tokens.first().startsWith("/bin/chmenu")
+        || (!df.code.isEmpty() && df.code != code)
+        || (plannedFiles && !plannedFiles->contains(code + ".desktop"))) {
+        if (errorOut) *errorOut = QStringLiteral("Missing or invalid launcher for %1.").arg(code);
+        return false;
+    }
     const QString canonicalRoot = QFileInfo(dirPath).canonicalFilePath();
     if (canonicalRoot.isEmpty()) {
         if (errorOut) *errorOut = QStringLiteral("Cannot resolve canonical path for %1.").arg(code);
@@ -407,7 +415,6 @@ bool validateStagedGameDirectory(const QString& dirPath,
     const QString dotRelCodePrefix = QStringLiteral("./") + relCodePrefix;
     const QString slashCodePrefix = QLatin1Char('/') + relCodePrefix;
 
-    const QStringList tokens = tokenizeExecCommand(df.exec);
     for (const QString& tok : tokens) {
         QString relPayload;
         if (tok.startsWith(varGamesPrefix)) {
@@ -433,9 +440,10 @@ bool validateStagedGameDirectory(const QString& dirPath,
         }
         const QString payloadPath = QDir(dirPath).filePath(relPayload);
         const QFileInfo payloadFi(payloadPath);
-        if (!payloadFi.exists() || payloadFi.isSymLink() || !payloadFi.isFile()) {
+        if (!payloadFi.exists() || payloadFi.isSymLink() || !payloadFi.isFile() || payloadFi.size() <= 0
+            || (plannedFiles && !plannedFiles->contains(QDir::cleanPath(relPayload)))) {
             if (errorOut) {
-                *errorOut = QStringLiteral("Referenced payload '%1' is missing or a symlink for %2.")
+                *errorOut = QStringLiteral("Referenced payload '%1' is missing, empty, linked or excluded for %2.")
                                 .arg(relPayload, code);
             }
             return false;

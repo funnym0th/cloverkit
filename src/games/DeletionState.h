@@ -57,7 +57,8 @@ struct FreshDeletionSnapshot {
 // Legitimate launcher-only entries (no local payload referenced) pass.
 bool validateStagedGameDirectory(const QString& dirPath,
                                  const QString& code,
-                                 QString* errorOut = nullptr);
+                                 QString* errorOut = nullptr,
+                                 const QSet<QString>* plannedFiles = nullptr);
 
 // Recover or retire any interrupted atomic import swap journals (.import-tx-*.json) in libraryDir.
 // Call only for PcLibrary before scanning games or pruning pending deletes.

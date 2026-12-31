@@ -1821,6 +1821,50 @@ private slots:
         }
     }
 
+    void incompleteReplacementPreservesGame_data() {
+        QTest::addColumn<QByteArray>("desktop");
+        QTest::addColumn<bool>("restore");
+        const QByteArray valid = "[Desktop Entry]\nExec=/bin/test /var/games/CLV-U-CHECK/game.sfc\n";
+        QTest::newRow("empty-launcher") << QByteArray{} << false;
+        QTest::newRow("empty-rom") << valid << false;
+        QTest::newRow("restore-empty-rom") << valid << true;
+        QTest::newRow("wrong-code") << QByteArray("[Desktop Entry]\nExec=/bin/test\nCode=CLV-U-OTHER\n") << true;
+    }
+
+    void incompleteReplacementPreservesGame() {
+        QFETCH(QByteArray, desktop);
+        QFETCH(bool, restore);
+        QTemporaryDir pc, stage;
+        QVERIFY(pc.isValid() && stage.isValid());
+        const QString code = "CLV-U-CHECK";
+        const auto dest = pc.filePath(code);
+        const auto src = stage.filePath(code);
+        QVERIFY(QDir().mkpath(dest) && QDir().mkpath(src));
+        auto put = [](const QString& path, const QByteArray& data) {
+            QFile f(path);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QCOMPARE(f.write(data), data.size());
+        };
+        put(dest + "/" + code + ".desktop", "[Desktop Entry]\nExec=/bin/test /var/games/CLV-U-CHECK/game.sfc\n");
+        put(dest + "/game.sfc", "good");
+        put(src + "/" + code + ".desktop", desktop);
+        put(src + "/game.sfc", {});
+        StagedImportOptions opts;
+        if (restore) {
+            QVERIFY(DeletionStateStore::mutatePendingDeletes(pc.path(), {{code, true}}, {}, nullptr, nullptr));
+            opts.allowedRestoreCodes.insert(code);
+        }
+        auto result = SyncTasks::importStagedGamesDirectoryDetailed(stage.path(), pc.path(), opts);
+        QCOMPARE(result.failedCount, 1);
+        QCOMPARE(result.importedCount, 0);
+        QFile rom(dest + "/game.sfc");
+        QVERIFY(rom.open(QIODevice::ReadOnly));
+        QCOMPARE(rom.readAll(), QByteArray("good"));
+        QMap<QString, bool> pending;
+        QVERIFY(DeletionStateStore::readPendingDeletes(pc.path(), &pending, nullptr));
+        QCOMPARE(pending.contains(code), restore);
+    }
+
     void testUpgradeFrom013PendingDeletes() {
         QTemporaryDir tmp;
         QVERIFY(tmp.isValid());
@@ -4259,8 +4303,16 @@ private slots:
         writeValidDir(QDir(libDir).filePath(bak3Name), code3, QByteArray("BACKUP-PRESERVED-AMBIGUOUS"));
         QVERIFY(DeletionStateStore::writeImportSwapJournal(tx3Path, code3, bak3Name, code3));
 
+        const QString empty = "CLV-U-EMPTY";
+        const QString backup = ".CLV-U-EMPTY.bak-old";
+        const QString journal = QDir(libDir).filePath(".import-tx-empty.json");
+        writeValidDir(QDir(libDir).filePath(empty), empty, {});
+        writeValidDir(QDir(libDir).filePath(backup), empty, "good");
+        QVERIFY(DeletionStateStore::writeImportSwapJournal(journal, empty, backup, empty));
         QStringList warnings;
         QCOMPARE(recoverInterruptedImports(libDir, &warnings), 2);
+        QVERIFY(QFile::exists(journal));
+        QCOMPARE(QFileInfo(QDir(libDir).filePath(backup + "/" + empty + ".sfc")).size(), 4);
         QVERIFY(!warnings.isEmpty());
 
         // Case 1 restored and journal removed

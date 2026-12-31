@@ -120,6 +120,22 @@ private slots:
         QCOMPARE(snapshot(drive.path()), before);
     }
 
+    void emptyPayloadCannotRestoreDeletedGame() {
+        QTemporaryDir drive, pc;
+        QVERIFY(drive.isValid() && pc.isValid());
+        const QString code = "CLV-U-EMPTY";
+        const auto source = drive.filePath("hakchi/games/000/" + code);
+        writeGame(source);
+        QVERIFY(QFile::resize(source + "/game.sfc", 0));
+        QVERIFY(Store::mutateTombstones(pc.path(), {code}, {}, nullptr, nullptr));
+        const auto before = snapshot(pc.path());
+        TaskRunner runner;
+        TaskContext ctx(&runner);
+        const auto result = importUsbGames(drive.path(), target, pc.path(), ctx);
+        QCOMPARE(result.failed, QStringList{code});
+        QCOMPARE(snapshot(pc.path()), before);
+    }
+
     void restoreTombstoneAndPendingWithoutLosingPcCopy() {
         QTemporaryDir drive, pc;
         QVERIFY(drive.isValid() && pc.isValid());

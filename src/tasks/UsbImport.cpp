@@ -2,7 +2,6 @@
 #include "tasks/UsbLayout.h"
 #include "core/TargetConsole.h"
 #include "games/DeletionState.h"
-#include "games/DesktopFile.h"
 
 #include <QDir>
 #include <QFile>
@@ -17,18 +16,6 @@
 
 namespace hakchi::tasks {
 namespace {
-bool validGame(const QString& path, const QString& code) {
-    if (!games::validateStagedGameDirectory(path, code)) return false;
-    games::DesktopFile metadata;
-    try {
-        metadata = games::DesktopFile::loadFromFile(QDir(path).filePath(code + ".desktop"));
-    } catch (const std::exception&) {
-        return false;
-    }
-    return (metadata.code.isEmpty() || metadata.code == code) && !metadata.exec.trimmed().isEmpty()
-        && !metadata.exec.trimmed().startsWith("/bin/chmenu");
-}
-
 void scanPage(const QDir& page, UsbImportScan& result, core::TaskContext* ctx) {
     if (!page.isReadable()) throw std::runtime_error("Unreadable USB game folder.");
     const auto entries = page.entryInfoList({"CLV-*"}, QDir::Dirs | QDir::NoDotAndDotDot
@@ -38,7 +25,7 @@ void scanPage(const QDir& page, UsbImportScan& result, core::TaskContext* ctx) {
         if (!games::isDeletionTrackableCode(code)) continue;
         const QString path = entry.absoluteFilePath();
         if (ctx && ctx->isCancelled()) return;
-        if (!validGame(path, code)) {
+        if (!games::validateStagedGameDirectory(path, code)) {
             result.invalid.append(path);
             continue;
         }
@@ -173,7 +160,7 @@ UsbImportResult importUsbGames(const QString& root, core::ConsoleType target,
                 check(QDir().mkdir(stagedGame), "Cannot stage the game directory.");
                 copyGame(it.value(), stagedGame, ctx);
                 if (ctx.isCancelled()) break;
-                check(validGame(stagedGame, code), "Invalid staged game.");
+                check(games::validateStagedGameDirectory(stagedGame, code), "Invalid staged game.");
             }
             QString error = "Library state unavailable or an import needs recovery.";
             bool busy = false;
@@ -184,7 +171,7 @@ UsbImportResult importUsbGames(const QString& root, core::ConsoleType target,
                 if (journal.exists() || journal.isSymLink() || existing.isSymLink()) return false;
                 const bool restore = state.pendingDeletes.contains(code) || state.tombstones.contains(code);
                 if (existing.exists()) {
-                    if (!existing.isDir() || !validGame(dest, code)) {
+                    if (!existing.isDir() || !games::validateStagedGameDirectory(dest, code)) {
                         error = "The existing PC copy is incomplete. Resolve it before importing.";
                         return false;
                     }
