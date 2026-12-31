@@ -72,6 +72,7 @@ add_library(hakchi_core STATIC
     src/tasks/UsbLayout.h
     src/tasks/UsbExport.cpp
     src/tasks/UsbExport.h
+    src/tasks/UsbExportError_p.h
     src/tasks/SyncTasks.h
     src/tasks/SyncTasks.cpp
     src/fel/FelProtocol.h

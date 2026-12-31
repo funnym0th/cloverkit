@@ -1,11 +1,15 @@
 #include "tasks/UsbExport.h"
+#include "tasks/UsbExportError_p.h"
 #include "tasks/UsbLayout.h"
 #include "tasks/UsbVolume.h"
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTemporaryDir>
+#include <QScopeGuard>
 #include <QtTest/QtTest>
+#include <csignal>
+#include <sys/resource.h>
 
 using namespace hakchi::core;
 using namespace hakchi::tasks;
@@ -379,6 +383,76 @@ printf '%s\n' '{"blockdevices":[{"fstype":"ntfs","parttype":"0x7","label":"Probe
         applyUsbExport(resume, false, ctx);
         QCOMPARE(get(d.path(rom)), QByteArray("data"));
         QCOMPARE(get(d.path(extra)), QByteArray("data"));
+        QVERIFY(!QFileInfo::exists(d.path(journal)));
+    }
+
+    void lowSpaceDiagnostics() {
+        // FAT32 returned a short write with no useful Qt error. Only the
+        // unwritten portion of the 256 KiB chunk still needs free space.
+        const auto missing = 262144 - 114688;
+        for (auto available : {0, missing - 1}) {
+            const auto message = detail::usbExportError(rom, 0, available, "Unknown error", missing);
+            QVERIFY(message.contains("Insufficient space"));
+            QVERIFY(message.contains(rom));
+            QVERIFY(message.contains("retry"));
+            QVERIFY(!message.contains("Unknown error"));
+        }
+        for (int error : {ENOSPC, EDQUOT})
+            QVERIFY(detail::usbExportError(meta, error, -1, {}).contains("Insufficient space"));
+        for (int available : {-1, missing}) {
+            const auto message = detail::usbExportError(rom, EIO, available, "I/O error", missing);
+            QVERIFY(message.contains("I/O error"));
+            QVERIFY(!message.contains("Insufficient space"));
+        }
+    }
+
+    void interruptedWritePreservesPreviousExport_data() {
+        QTest::addColumn<bool>("streamed");
+        QTest::newRow("inline") << false;
+        QTest::newRow("streamed") << true;
+    }
+
+    void interruptedWritePreservesPreviousExport() {
+        QFETCH(bool, streamed);
+        Drive d;
+        d.seed();
+        const auto original = get(d.path(meta));
+        const QByteArray payload(512 * 1024, 'x');
+        auto source = entry(rom, payload);
+        if (streamed) {
+            source.localPath = d.dir.filePath("source");
+            put(source.localPath, payload);
+            source.inlineData.clear();
+        }
+        const auto plan = d.preview({source});
+        QString message;
+        {
+            // Force a real partial write without exhausting the host filesystem.
+            // The small progress journal fits, the replacement game does not.
+            struct rlimit previous{};
+            QVERIFY(getrlimit(RLIMIT_FSIZE, &previous) == 0);
+            const auto handler = std::signal(SIGXFSZ, SIG_IGN);
+            QVERIFY(handler != SIG_ERR);
+            const auto restore = qScopeGuard([&] {
+                setrlimit(RLIMIT_FSIZE, &previous);
+                std::signal(SIGXFSZ, handler);
+            });
+            const struct rlimit limit{64 * 1024, previous.rlim_max};
+            QVERIFY(setrlimit(RLIMIT_FSIZE, &limit) == 0);
+            try {
+                applyUsbExport(plan, false, d.ctx);
+            } catch (const std::runtime_error& error) {
+                message = QString::fromUtf8(error.what());
+            }
+        }
+        QVERIFY2(message.contains(rom), qPrintable(message));
+        QVERIFY(!message.contains("Unknown error"));
+        QVERIFY(!message.contains("Insufficient space"));
+        QCOMPARE(get(d.path(rom)), QByteArray("data"));
+        QCOMPARE(get(d.path(meta)), original);
+        QVERIFY(QFileInfo::exists(d.path(journal)));
+        applyUsbExport(d.preview({source}), false, d.ctx);
+        QCOMPARE(get(d.path(rom)), payload);
         QVERIFY(!QFileInfo::exists(d.path(journal)));
     }
 

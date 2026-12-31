@@ -1,4 +1,5 @@
 #include "tasks/UsbExport.h"
+#include "tasks/UsbExportError_p.h"
 #include "tasks/UsbLayout.h"
 #include "tasks/UsbVolume.h"
 #include "core/TargetConsole.h"
@@ -69,7 +70,39 @@ void checkPath(const UsbExportPlan& plan, const QString& path, bool directory = 
     }
 }
 
-QByteArray transfer(const QString& path, core::TaskContext& ctx, QIODevice* output = nullptr) {
+// Inspect the volume only on failure, while the temporary file still occupies space.
+[[noreturn]] void writeFailed(const QSaveFile& file, int error, qint64 missing = 1) {
+    const auto path = file.fileName();
+    const auto available = QStorageInfo(QFileInfo(path).absolutePath()).bytesAvailable();
+    throw std::runtime_error(detail::usbExportError(path, error, available, file.errorString(), missing).toStdString());
+}
+
+void makeDirectory(const QString& root, const QString& path) {
+    errno = 0;
+    if (!QDir().mkpath(path)) {
+        const int error = errno;
+        throw std::runtime_error(detail::usbExportError(path, error, QStorageInfo(root).bytesAvailable(),
+                                                       "Cannot create the USB directory.").toStdString());
+    }
+}
+
+void openOutput(QSaveFile& file) {
+    errno = 0;
+    if (!file.open(QIODevice::WriteOnly)) writeFailed(file, errno);
+}
+
+void writeBytes(QSaveFile& file, const char* data, qint64 size) {
+    errno = 0;
+    const auto written = file.write(data, size);
+    if (written != size) writeFailed(file, errno, written < 0 ? size : size - written);
+}
+
+void commitOutput(QSaveFile& file) {
+    errno = 0;
+    if (!file.commit()) writeFailed(file, errno);
+}
+
+QByteArray transfer(const QString& path, core::TaskContext& ctx, QSaveFile* output = nullptr) {
     QFile file(path);
     const auto error = QStringLiteral("Cannot read %1").arg(path);
     require(QFileInfo(path).isFile() && !QFileInfo(path).isSymLink() && file.open(QIODevice::ReadOnly), error);
@@ -85,7 +118,7 @@ QByteArray transfer(const QString& path, core::TaskContext& ctx, QIODevice* outp
 #else
         hash.addData(QByteArrayView(buffer.constData(), n));
 #endif
-        if (output) require(output->write(buffer.constData(), n) == n, output->errorString());
+        if (output) writeBytes(*output, buffer.constData(), n);
     }
     return hash.result().toHex();
 }
@@ -131,8 +164,9 @@ QMap<QString, QByteArray> parseState(const QByteArray& bytes, const QString& sys
 
 void saveState(const QString& path, const QByteArray& bytes) {
     QSaveFile file(path);
-    require(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit(),
-            QStringLiteral("Cannot save USB export metadata: %1").arg(path));
+    openOutput(file);
+    writeBytes(file, bytes.constData(), bytes.size());
+    commitOutput(file);
 }
 template<class Files>
 qint64 largestSourceSize(const Files& files) {
@@ -281,10 +315,13 @@ void applyUsbExport(const UsbExportPlan& plan, bool approveConflicts, core::Task
         ctx.log("USB games are already up to date.");
         return;
     }
-    require(QStorageInfo(plan.root).bytesAvailable() >= plan.bytesToCopy + 2 * plan.manifest.size(),
-            "Insufficient space for USB export.");
+    const auto available = QStorageInfo(plan.root).bytesAvailable();
+    require(available >= 0, "Cannot check free space on the USB destination.");
+    const auto needed = plan.bytesToCopy + 2 * plan.manifest.size();
+    if (available < needed)
+        throw std::runtime_error(detail::usbExportError(plan.root, 0, available, {}, needed).toStdString());
     checkPath(plan, plan.base, true);
-    require(QDir().mkpath(plan.base), "Cannot create USB games directory.");
+    makeDirectory(plan.root, plan.base);
     auto journal = QJsonDocument::fromJson(plan.manifest).object();
     journal.insert("pending", true);
     const auto pendingBytes = QJsonDocument(journal).toJson(QJsonDocument::Compact);
@@ -297,20 +334,22 @@ void applyUsbExport(const UsbExportPlan& plan, bool approveConflicts, core::Task
         const auto source = plan.sources.value(rel);
         const QString path = base.filePath(rel);
         checkPath(plan, path);
-        require(QDir().mkpath(QFileInfo(path).absolutePath()), "Cannot create USB game directory.");
+        makeDirectory(plan.root, QFileInfo(path).absolutePath());
         checkPath(plan, path);
         QSaveFile out(path);
-        require(out.open(QIODevice::WriteOnly), out.errorString());
+        openOutput(out);
         if (!source.inlineData.isEmpty()) {
-            require(out.write(source.inlineData) == source.inlineData.size(), out.errorString());
+            writeBytes(out, source.inlineData.constData(), source.inlineData.size());
         } else {
             require(transfer(source.localPath, ctx, &out) == plan.desired.value(rel),
                     QStringLiteral("Source changed during export: %1").arg(rel));
         }
-        require(out.flush() && out.setFileTime(QDateTime::fromSecsSinceEpoch(source.mtimeUnixSec),
-                                              QFileDevice::FileModificationTime), out.errorString());
+        errno = 0;
+        if (!out.flush()) writeFailed(out, errno);
+        if (!out.setFileTime(QDateTime::fromSecsSinceEpoch(source.mtimeUnixSec), QFileDevice::FileModificationTime))
+            throw std::runtime_error(QStringLiteral("Cannot set the USB file timestamp for %1.").arg(path).toStdString());
         checkUnchanged(rel);
-        require(out.commit(), QStringLiteral("Cannot replace %1").arg(path));
+        commitOutput(out);
         copied += source.fileSize;
         ctx.setProgress(copied, plan.bytesToCopy);
         ctx.log(QStringLiteral("Exported %1").arg(rel));
