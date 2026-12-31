@@ -142,8 +142,6 @@ add_library(cloverkit_ui STATIC
     src/ui/SfromEditorDialog.cpp
     src/ui/SettingsDialog.h
     src/ui/SettingsDialog.cpp
-    src/ui/UsbDriveDialog.h
-    src/ui/UsbDriveDialog.cpp
     src/ui/ConsoleNetwork.h
     src/ui/ConsoleNetwork.cpp
     src/ui/LinuxSetupDialog.h

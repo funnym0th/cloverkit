@@ -33,10 +33,13 @@ formats and specifications.
   Canoe `.sfrom`), edits Canoe SFROM headers and presets, manages Game Genie
   cheats, and warns about unsupported chips, mappers, PAL/60 Hz mismatches, or
   missing RetroArch core modules.
-- USB Drive Manager: prepares USB-HOST drives without a console connected, with
-  a mounted volume picker, drag-and-drop import, multi-folder (`000`, `001`,
-  …) splitting, `.7z` compression and decompression, cover art and metadata
-  editing, a platform column, and RetroArch/core reminders.
+- Manage games offline in the Games tab. Choose a target console in Settings,
+  then drag games into the library or use **Add More Games**.
+- **File → Import Games from USB** copies custom games from a trusted drive
+  without modifying it. Existing PC copies are kept. Matching deleted games
+  are restored and selected.
+- **Export to USB** previews changes before writing to the selected drive.
+  Use the root of the data partition. FAT32 is recommended for console playback.
 - Kernel and backups: installs, repairs, resets, and uninstalls the custom
   kernel with optional update checks; dumps the stock kernel, partitions, or
   full NAND; boots the recovery kernel from RAM over FEL; flashes U-Boot or

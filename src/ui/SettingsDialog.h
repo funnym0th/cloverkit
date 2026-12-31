@@ -25,8 +25,6 @@ struct AppSettings {
     bool showAllCores = false;
     bool alwaysShowCommandLine = false;
     bool checkKernelUpdates = true;
-    // 0 = Show all, 1 = Hide Canoe, 2 = Hide Kachikachi, 3 = Hide both
-    int usbBuiltInNoteMode = 0;
 
     static AppSettings load();
     void save() const;
@@ -73,7 +71,6 @@ private:
     QCheckBox* showAllCoresCheck_ = nullptr;
     QCheckBox* alwaysShowCommandLineCheck_ = nullptr;
     QCheckBox* checkKernelUpdatesCheck_ = nullptr;
-    QComboBox* usbBuiltInNoteCombo_ = nullptr;
 
     // Console tab (p0000_config)
     QCheckBox* resetHackCheck_ = nullptr;

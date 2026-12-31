@@ -126,7 +126,7 @@ private slots:
         QVERIFY(lib.games().first().isOriginal);
         QVERIFY(lib.games().first().code.startsWith(QStringLiteral("CLV-P-")));
 
-        // Disabling original games (used by USB Drive Manager) shows 0 stock games
+        // Disabling original games shows 0 stock games
         lib.setIncludeOriginalGames(false);
         QCOMPARE(lib.games().size(), 0);
     }

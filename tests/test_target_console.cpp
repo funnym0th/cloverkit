@@ -29,6 +29,22 @@ private slots:
 
     void init() { QSettings().clear(); }
 
+    void retiredUsbNotePreferenceIsIgnored() {
+        QSettings old;
+        old.setValue("usb/builtInNoteMode", 3);
+        old.setValue("sync/maxGamesPerFolder", 25);
+        SettingsDialog dialog(AppSettings::load(), false, ConsoleType::Unknown, {});
+        for (auto* label : dialog.findChildren<QLabel*>())
+            QVERIFY(!label->text().contains("USB Drive Manager"));
+        for (auto* combo : dialog.findChildren<QComboBox*>())
+            QCOMPARE(combo->findText("Hide Canoe"), -1);
+        QCOMPARE(dialog.settings().maxGamesPerFolder, 25);
+        old.remove("usb/builtInNoteMode");
+        dialog.settings().save();
+        QVERIFY(!old.contains("usb/builtInNoteMode"));
+        QCOMPARE(old.value("sync/maxGamesPerFolder").toInt(), 25);
+    }
+
     void unsetAndInvalidTargets() {
         QCOMPARE(AppSettings::load().targetConsole, ConsoleType::Unknown);
         QSettings().setValue(QLatin1String(kTargetConsoleSettingsKey), QStringLiteral("invalid"));

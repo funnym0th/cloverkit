@@ -19,7 +19,6 @@
 #include "ui/ModHubDialog.h"
 #include "ui/SaveStateDialog.h"
 #include "ui/ScreenshotDialog.h"
-#include "ui/UsbDriveDialog.h"
 #include "ui/WaitingConsoleDialog.h"
 
 #include <QActionGroup>
@@ -237,11 +236,6 @@ void MainWindow::setupActions() {
                                                         QIcon::fromTheme(QStringLiteral("folder"))),
                                        QStringLiteral("Custom &Folder Manager..."), this);
     connect(folderManagerAction_, &QAction::triggered, this, &MainWindow::onOpenFolderManagerClicked);
-
-    usbDriveManagerAction_ = new QAction(QIcon::fromTheme(QStringLiteral("drive-removable-media-usb-symbolic"),
-                                                          QIcon::fromTheme(QStringLiteral("drive-removable-media"))),
-                                         QStringLiteral("&USB Drive Manager"), this);
-    connect(usbDriveManagerAction_, &QAction::triggered, this, &MainWindow::onOpenUsbDriveManagerClicked);
 
     screenshotAction_ = new QAction(QIcon::fromTheme(QStringLiteral("camera-photo-symbolic"),
                                                      QIcon::fromTheme(QStringLiteral("camera-photo"))),
@@ -492,8 +486,6 @@ void MainWindow::setupMenus() {
     viewMenu->addSeparator();
 
     auto* toolsMenu = menuBar()->addMenu(QStringLiteral("&Tools"));
-    toolsMenu->addAction(usbDriveManagerAction_);
-    toolsMenu->addSeparator();
     toolsMenu->addAction(folderManagerAction_);
     toolsMenu->addAction(saveStateManagerAction_);
     toolsMenu->addAction(fetchMissingArtAction_);
@@ -884,7 +876,6 @@ void MainWindow::updateActionStates() {
     addCustomAppAction_->setEnabled(!busy);
     fetchMissingArtAction_->setEnabled(!busy);
     quitAction_->setEnabled(!busy);
-    usbDriveManagerAction_->setEnabled(!busy);
     linuxSetupAction_->setEnabled(!busy);
     settingsAction_->setEnabled(!busy);
     folderManagerAction_->setEnabled(!busy);
@@ -2957,18 +2948,6 @@ void MainWindow::onOpenFolderManagerClicked() {
         QMessageBox::warning(this, QStringLiteral("Folder Manager"),
                              QStringLiteral("Could not save the folder layout to %1.").arg(path));
     }
-}
-
-void MainWindow::onOpenUsbDriveManagerClicked() {
-    UsbDriveDialog dlg(settings_.compressRomsOnImport,
-                       {settings_.compressBoxArtPngs, settings_.centerBoxArtThumbnails},
-                       settings_.autoPatchOnImport,
-                       settings_.maxGamesPerFolder,
-                       settings_.showAllCores,
-                       settings_.alwaysShowCommandLine,
-                       settings_.usbBuiltInNoteMode,
-                       this);
-    dlg.exec();
 }
 
 void MainWindow::onOpenControllerBridgeClicked() {
