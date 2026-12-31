@@ -195,16 +195,12 @@ UsbExportPlan previewLibraryExport(const QString& root, core::ConsoleType target
         const bool selected = checked.contains(game.code);
         worker.setSelected(game.code, selected, false);
         if (!selected) continue;
+        missing.remove(game.code);
         require(!QFileInfo(game.directory).isSymLink() && QFileInfo(game.directory).isReadable()
                 && !worker.isPendingDelete(game.code), "Selected game unavailable. Preview USB export again.");
     }
-    const auto files = SyncTasks::buildLocalSyncSet(worker, opts);
-    for (const auto& file : files) {
-        if (file.localPath.isEmpty()) continue;
-        const QString code = file.relativePath.section('/', 2, 2);
-        if (file.relativePath.section('/', 3) == code + ".desktop") missing.remove(code);
-    }
     require(missing.isEmpty(), "Library changed. Preview USB export again.");
+    const auto files = SyncTasks::verifiedTransferFiles(worker, opts);
     return previewUsbExport(root, target, files, ctx);
 }
 

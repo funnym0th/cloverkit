@@ -188,6 +188,48 @@ printf '%s\n' '{"blockdevices":[{"fstype":"ntfs","parttype":"0x7","label":"Probe
         QVERIFY(QDir(drive.dir.path()).isEmpty());
     }
 
+    void checkedGameCannotLoseItsLaunchTarget() {
+        Drive d;
+        QTemporaryDir pc;
+        QVERIFY(pc.isValid() && d.dir.isValid());
+        const QString code = "CLV-U-CHECK";
+        const QString folder = pc.filePath(code + "/");
+        auto launcher = [&](const QString& name) {
+            put(folder + code + ".desktop",
+                QString("[Desktop Entry]\nExec=/bin/test /var/games/%1/%2\n").arg(code, name).toUtf8());
+        };
+        auto preview = [&] {
+            return previewLibraryExport(d.dir.path(), target, pc.path(), {code}, {}, d.ctx);
+        };
+        launcher("game.sfc");
+        put(folder + "game.sfc", "working");
+        const auto original = preview();
+        applyUsbExport(original, false, d.ctx);
+        const auto usbRom = d.path("001/" + code + "/game.sfc");
+        const auto manifest = get(d.path(meta));
+        QCOMPARE(get(usbRom), QByteArray("working"));
+        QVERIFY(QFile::remove(folder + "game.sfc"));
+        QVERIFY(rejected(preview));
+        put(folder + "game.sfc", {});
+        QVERIFY(rejected(preview));
+        // The source exists, but hidden subdirectories are excluded from transfers.
+        launcher(".hidden/game.sfc");
+        put(folder + ".hidden/game.sfc", "hidden");
+        QVERIFY(rejected(preview));
+        QCOMPARE(get(usbRom), QByteArray("working"));
+        QCOMPARE(get(d.path(meta)), manifest);
+        QVERIFY(!QFileInfo::exists(d.path(journal)));
+        QVERIFY(QFile::remove(folder + "game.sfc"));
+        launcher("sub/game.sfc.7z");
+        put(folder + "sub/game.sfc.7z", "compressed");
+        const auto replacement = preview();
+        QVERIFY(replacement.removals.contains("001/" + code + "/game.sfc"));
+        applyUsbExport(replacement, false, d.ctx);
+        QCOMPARE(get(d.path("001/" + code + "/sub/game.sfc.7z")), QByteArray("compressed"));
+        const auto deselected = previewLibraryExport(d.dir.path(), target, pc.path(), {}, {}, d.ctx);
+        QVERIFY(deselected.removals.contains("001/" + code + "/sub/game.sfc.7z"));
+    }
+
     void exportFollowsCheckedGamesAndOriginalPages() {
         Drive d;
         QTemporaryDir pc;

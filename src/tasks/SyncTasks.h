@@ -136,6 +136,10 @@ public:
     static QVector<SyncFileInfo> buildLocalSyncSet(const games::GameLibrary& library,
                                                    const SyncOptions& opts = {});
 
+    // Validate before either transfer can modify or remove existing games.
+    static QVector<SyncFileInfo> verifiedTransferFiles(const games::GameLibrary& library,
+                                                       const SyncOptions& opts);
+
     // 100% read-only: list CLV-* game codes currently installed on the console (fast .desktop scan).
     // When okOut is non-null, sets *okOut = true only after a complete, successful remote listing.
     static QSet<QString> listRemoteGameCodes(core::HakchiManager* mgr, bool* okOut = nullptr);

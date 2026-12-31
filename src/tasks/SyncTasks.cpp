@@ -18,6 +18,7 @@
 #include <QTimeZone>
 #include <QUuid>
 #include <cmath>
+#include <stdexcept>
 
 namespace hakchi::tasks {
 
@@ -386,6 +387,23 @@ QVector<SyncFileInfo> SyncTasks::buildLocalSyncSet(const games::GameLibrary& lib
         appendGameFiles(set, folder, *selectedCustom[idx]);
     }
     return set;
+}
+
+QVector<SyncFileInfo> SyncTasks::verifiedTransferFiles(const games::GameLibrary& library,
+                                                       const SyncOptions& opts) {
+    auto files = buildLocalSyncSet(library, opts);
+    QHash<QString, QSet<QString>> planned;
+    for (const auto& file : files) {
+        if (!file.localPath.isEmpty() && file.fileSize > 0)
+            planned[file.relativePath.section('/', 2, 2)].insert(file.relativePath.section('/', 3));
+    }
+    for (const auto& game : library.games()) {
+        if (game.isOriginal || !game.selected || library.isPendingDelete(game.code)) continue;
+        QString error;
+        if (!games::validateStagedGameDirectory(game.directory, game.code, &error, &planned[game.code]))
+            throw std::runtime_error(error.toStdString());
+    }
+    return files;
 }
 
 QString SyncTasks::resolveUploadPath(const core::ConsoleInfo& info, const SyncOptions& opts) {
@@ -1328,7 +1346,7 @@ bool SyncTasks::syncToConsole(core::HakchiManager* mgr,
         return false;
     }
 
-    const QVector<SyncFileInfo> localSet = buildLocalSyncSet(library, opts);
+    const QVector<SyncFileInfo> localSet = verifiedTransferFiles(library, opts);
     int64_t totalLocalBytes = 0;
     for (const auto& f : localSet) {
         totalLocalBytes += f.fileSize;
