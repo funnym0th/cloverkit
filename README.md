@@ -39,7 +39,11 @@ formats and specifications.
   without modifying it. Existing PC copies are kept. Matching deleted games
   are restored and selected.
 - **Export to USB** previews changes before writing to the selected drive.
-  Use the root of the data partition. FAT32 is recommended for console playback.
+  Select the root of the USB data partition. FAT32 is recommended.
+
+**USB testing status.** Import and export have been tested on a PC.
+Loading the exported menu and launching games from an external USB drive
+on a console are **untested**.
 - Kernel and backups: installs, repairs, resets, and uninstalls the custom
   kernel with optional update checks; dumps the stock kernel, partitions, or
   full NAND; boots the recovery kernel from RAM over FEL; flashes U-Boot or
@@ -97,13 +101,16 @@ cmake --build build
 ./build/cloverkit
 ```
 
-USB FEL and RNDIS access require the bundled udev rules. Install them from
-Tools → Connection Troubleshooting, or manually:
+Only FEL bootloader mode needs direct USB access. The bundled rule grants
+access to the active local user on systems with udev and logind. Normal
+console connections use networking.
 
-```sh
-sudo cp udev/99-hakchi.rules /etc/udev/rules.d/
-sudo udevadm control --reload-rules
-```
+After upgrading, check **Tools → Connection Troubleshooting**. If you see
+**Update Permissions**, use it to disable the old broad USB rules and install
+the FEL rule. A recognized local copy is preserved as
+`/etc/udev/rules.d/99-hakchi.rules.disabled`. Review custom rules manually.
+For a fresh portable install use **Install Rule**. Reconnect the device
+after applying changes.
 
 ### USB networking and phone tethering
 

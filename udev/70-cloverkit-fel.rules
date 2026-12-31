@@ -1,0 +1,3 @@
+# Give the active local user access to the Allwinner FEL bootloader.
+# Tag before 73-seat-late.rules. Normal console operation uses networking.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1f3a", ATTR{idProduct}=="efe8", TAG+="uaccess"
