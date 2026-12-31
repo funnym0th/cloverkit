@@ -125,11 +125,13 @@ temporary link-local connection. It expires when the console disconnects.
 Saved profiles stay unchanged. If automatic setup fails, check the Activity
 Log and use **Tools → Connection Troubleshooting → Configure** to retry.
 
-Older versions could change a shared wired profile to link-local IPv4. If USB
-tethering stopped working, check which profile NetworkManager uses with the
-phone attached. In your network settings, change **only that profile** from
-**Link-Local** to **Automatic (DHCP)** if it previously used DHCP. Save and
-reconnect the phone. Leave intentional link-local profiles unchanged.
+Older versions of Connection Troubleshooting could change a saved wired
+profile to link-local IPv4. This can affect any device that reuses the
+profile and needs DHCP, including a tethered phone or USB Ethernet adapter.
+Connect the affected device and check its active profile. If it previously
+used DHCP and now shows **Link-Local**, restore **Automatic (DHCP)** on that
+profile only, then reconnect the device. Leave intentional link-local
+profiles unchanged.
 
 ## Install
 
