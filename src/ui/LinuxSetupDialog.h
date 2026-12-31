@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ui/ConsoleNetwork.h"
 #include <QDialog>
 #include <QLabel>
 #include <QPushButton>
@@ -13,16 +14,21 @@ class LinuxSetupDialog : public QDialog {
 public:
     explicit LinuxSetupDialog(QWidget* parent = nullptr);
 
+    enum class RuleState { Missing, Incomplete, Installed };
+    static RuleState networkRuleState(const QString& prefix);
+
 private slots:
     void refreshStatus();
     void onInstallUdevRule();
     void onConfigureLinkLocal();
 
 private:
-    QString findRulesSourcePath() const;
-    QString detectUnconfiguredUsbConnection(QString* outDevice = nullptr) const;
-    bool hasActiveLinkLocalInterface() const;
-
+    void changeNetworkRules();
+    void runSetup(const QString& script, const QString& action);
+    QLabel* rulesStatus_ = nullptr;
+    QPushButton* rulesButton_ = nullptr;
+    bool setupRunning_ = false;
+    bool removeRules_ = false;
     QLabel* udevIcon_ = nullptr;
     QLabel* udevTitle_ = nullptr;
     QLabel* udevDetail_ = nullptr;
@@ -33,7 +39,7 @@ private:
     QLabel* netDetail_ = nullptr;
     QPushButton* netActionBtn_ = nullptr;
 
-    QString pendingNmConnection_;
+    network::ConsoleLink pendingLink_;
 };
 
 } // namespace hakchi::ui

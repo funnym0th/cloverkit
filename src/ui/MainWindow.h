@@ -35,7 +35,7 @@ class MainWindow : public QMainWindow {
 public:
     explicit MainWindow(QWidget* parent = nullptr);
     ~MainWindow() override;
-    void startMonitoring() { manager_->startMonitoring(); }
+    void startMonitoring();
 
 protected:
     void closeEvent(QCloseEvent* event) override;

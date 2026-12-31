@@ -15,6 +15,7 @@
 #include "ui/DesktopNotify.h"
 #include "ui/FolderManagerDialog.h"
 #include "ui/LinuxSetupDialog.h"
+#include "ui/ConsoleNetwork.h"
 #include "ui/ModHubDialog.h"
 #include "ui/SaveStateDialog.h"
 #include "ui/ScreenshotDialog.h"
@@ -132,6 +133,13 @@ MainWindow::MainWindow(QWidget* parent)
     if (library_->isDeletionStateBusy() || library_->isDeletionStateDamaged()) {
         QTimer::singleShot(0, this, [this]() { promptDamagedDeletionState(false); });
     }
+}
+
+void MainWindow::startMonitoring() {
+    auto& usb = network::ConsoleNetwork::instance();
+    connect(&usb, &network::ConsoleNetwork::logMessage, this, &MainWindow::onLogMessage, Qt::UniqueConnection);
+    usb.start();
+    manager_->startMonitoring();
 }
 
 MainWindow::~MainWindow() {

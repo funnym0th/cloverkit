@@ -1,17 +1,16 @@
 #include "ui/LinuxSetupDialog.h"
-#include "core/ConsoleTypes.h"
 
-#include <QCoreApplication>
+#include "LinuxRules.h"
+#include <QApplication>
 #include <QDialogButtonBox>
-#include <QDir>
+#include <QFileInfo>
 #include <QFile>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QMessageBox>
-#include <QNetworkInterface>
 #include <QProcess>
-#include <QStandardPaths>
+
 #include <QVBoxLayout>
 
 namespace hakchi::ui {
@@ -59,6 +58,7 @@ LinuxSetupDialog::LinuxSetupDialog(QWidget* parent)
     udevText->addWidget(udevDetail_);
 
     udevActionBtn_ = new QPushButton(this);
+    udevActionBtn_->setObjectName("installPermissions");
     connect(udevActionBtn_, &QPushButton::clicked, this, &LinuxSetupDialog::onInstallUdevRule);
 
     udevRow->addWidget(udevIcon_);
@@ -68,7 +68,18 @@ LinuxSetupDialog::LinuxSetupDialog(QWidget* parent)
 
     layout->addWidget(makeHLine(this));
 
-    // Row 2: NetworkManager Link-Local USB Ethernet
+    auto* rulesRow = new QHBoxLayout();
+    rulesStatus_ = new QLabel(this);
+    rulesStatus_->setWordWrap(true);
+    rulesButton_ = new QPushButton(this);
+    rulesButton_->setObjectName("networkRules");
+    connect(rulesButton_, &QPushButton::clicked, this, &LinuxSetupDialog::changeNetworkRules);
+    rulesRow->addWidget(rulesStatus_, 1);
+    rulesRow->addWidget(rulesButton_);
+    layout->addLayout(rulesRow);
+    layout->addWidget(makeHLine(this));
+
+    // NetworkManager Link-Local USB Ethernet
     auto* netRow = new QHBoxLayout();
     netRow->setSpacing(12);
     netIcon_ = new QLabel(this);
@@ -111,69 +122,9 @@ LinuxSetupDialog::LinuxSetupDialog(QWidget* parent)
     footer->addWidget(buttons);
     layout->addLayout(footer);
 
+    connect(&network::ConsoleNetwork::instance(), &network::ConsoleNetwork::changed,
+            this, &LinuxSetupDialog::refreshStatus);
     refreshStatus();
-}
-
-QString LinuxSetupDialog::findRulesSourcePath() const {
-    QStringList candidates;
-    const QString appDir = QCoreApplication::applicationDirPath();
-    if (!appDir.isEmpty()) {
-        candidates << QDir(appDir).filePath(QStringLiteral("udev/99-hakchi.rules"))
-                   << QDir(appDir).filePath(QStringLiteral("../udev/99-hakchi.rules"))
-                   << QDir(appDir).filePath(QStringLiteral("../share/cloverkit/udev/99-hakchi.rules"));
-    }
-    for (const QString& dataDir : QStandardPaths::standardLocations(QStandardPaths::GenericDataLocation)) {
-        candidates << QDir(dataDir).filePath(QStringLiteral("cloverkit/udev/99-hakchi.rules"))
-                   << QDir(dataDir).filePath(QStringLiteral("cloverkit/99-hakchi.rules"));
-    }
-    for (const QString& p : candidates) {
-        if (QFile::exists(p)) return QDir::cleanPath(p);
-    }
-    return {};
-}
-
-bool LinuxSetupDialog::hasActiveLinkLocalInterface() const {
-    for (const auto& iface : QNetworkInterface::allInterfaces()) {
-        if (!(iface.flags() & QNetworkInterface::IsUp) || (iface.flags() & QNetworkInterface::IsLoopBack)) {
-            continue;
-        }
-        for (const auto& entry : iface.addressEntries()) {
-            if (entry.ip().protocol() == QAbstractSocket::IPv4Protocol
-                && entry.ip().toString().startsWith(QStringLiteral("169.254."))) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-QString LinuxSetupDialog::detectUnconfiguredUsbConnection(QString* outDevice) const {
-    QProcess proc;
-    proc.start(QStringLiteral("nmcli"), {QStringLiteral("-t"), QStringLiteral("-f"),
-                                         QStringLiteral("DEVICE,TYPE,STATE,CONNECTION"),
-                                         QStringLiteral("device"), QStringLiteral("status")});
-    if (!proc.waitForFinished(2000) || proc.exitCode() != 0) {
-        return {};
-    }
-
-    const QString output = QString::fromUtf8(proc.readAllStandardOutput());
-    for (const QString& line : output.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
-        const QStringList parts = core::splitNmcliFields(line);
-        if (parts.size() < 4) continue;
-        const QString& dev = parts[0];
-        const QString& type = parts[1];
-        const QString& state = parts[2];
-        const QString& conn = parts[3];
-
-        // USB RNDIS gadgets on Linux typically appear as enp*u* or usb* with ethernet type
-        const bool isUsbNic = dev.contains(QStringLiteral("u")) || dev.startsWith(QStringLiteral("usb"));
-        if (type == QStringLiteral("ethernet") && isUsbNic && !conn.isEmpty() && conn != QStringLiteral("--")
-            && state.contains(QStringLiteral("connecting"), Qt::CaseInsensitive)) {
-            if (outDevice) *outDevice = dev;
-            return conn;
-        }
-    }
-    return {};
 }
 
 void LinuxSetupDialog::refreshStatus() {
@@ -198,21 +149,51 @@ void LinuxSetupDialog::refreshStatus() {
         udevActionBtn_->setText(QStringLiteral("Install Rule"));
     }
 
-    // 2. Check USB link-local networking
-    QString usbDev;
-    pendingNmConnection_ = detectUnconfiguredUsbConnection(&usbDev);
+    const auto local = networkRuleState("/etc");
+    const auto vendor = networkRuleState("/usr/lib");
+    removeRules_ = local != RuleState::Missing;
+    const bool packaged = vendor != RuleState::Missing;
+    udevActionBtn_->setEnabled(!setupRunning_);
+    rulesButton_->setEnabled(!setupRunning_);
+    rulesButton_->setVisible(removeRules_ || !packaged);
+    rulesButton_->setText(removeRules_ ? "Remove Network Rules" : "Install Network Rules");
+    if (removeRules_ || packaged) {
+        const QString prefix = removeRules_ ? "/etc" : "/usr/lib";
+        if ((removeRules_ ? local : vendor) != RuleState::Installed)
+            rulesStatus_->setText("Incomplete or modified console network rules in " + prefix +
+                                  ". Check both files before reconnecting.");
+        else if (removeRules_)
+            rulesStatus_->setText("Local console network rules installed. Removal leaves package files intact.");
+        else
+            rulesStatus_->setText("Console network rules installed by the system package.");
+    } else {
+        rulesStatus_->setText("Prevent generic wired connections on Hakchi consoles. Install once, then reconnect the console.");
+    }
 
-    if (hasActiveLinkLocalInterface()) {
+    const auto current = network::detect();
+    pendingLink_ = current.link;
+    if (current.multiple) {
+        netIcon_->setPixmap(QIcon::fromTheme("dialog-warning").pixmap(24, 24));
+        netTitle_->setText("Multiple consoles detected");
+        netDetail_->setText("Connect one console and click Refresh.");
+        netDetail_->show();
+        netActionBtn_->setEnabled(false);
+    } else if (current.active) {
         netIcon_->setPixmap(QIcon::fromTheme(QStringLiteral("dialog-ok-apply")).pixmap(24, 24));
         netTitle_->setText(QStringLiteral("USB link-local network active"));
         netDetail_->hide();
         netActionBtn_->setEnabled(false);
-    } else if (!pendingNmConnection_.isEmpty()) {
+    } else if (network::ConsoleNetwork::instance().busy()) {
+        netIcon_->setPixmap(QIcon::fromTheme("network-wired").pixmap(24, 24));
+        netTitle_->setText("Configuring console USB network…");
+        netDetail_->hide();
+        netActionBtn_->setEnabled(false);
+    } else if (pendingLink_.index > 0) {
         netIcon_->setPixmap(QIcon::fromTheme(QStringLiteral("dialog-warning")).pixmap(24, 24));
-        netTitle_->setText(QStringLiteral("USB network waiting for DHCP"));
-        netDetail_->setText(QStringLiteral("\"%1\" on %2 needs Link-Local IPv4.").arg(pendingNmConnection_, usbDev));
+        netTitle_->setText(QStringLiteral("Console needs link-local IPv4"));
+        netDetail_->setText(QStringLiteral("Configure %1 until the console disconnects. Saved profiles stay unchanged.").arg(pendingLink_.name));
         netDetail_->show();
-        netActionBtn_->setEnabled(true);
+        netActionBtn_->setEnabled(!setupRunning_);
     } else {
         netIcon_->setPixmap(QIcon::fromTheme(QStringLiteral("dialog-information")).pixmap(24, 24));
         netTitle_->setText(QStringLiteral("No console USB network detected"));
@@ -222,49 +203,66 @@ void LinuxSetupDialog::refreshStatus() {
     }
 }
 
-void LinuxSetupDialog::onInstallUdevRule() {
-    const QString src = findRulesSourcePath();
-    if (src.isEmpty()) {
-        QMessageBox::warning(this, QStringLiteral("Rules File Not Found"),
-                             QStringLiteral("Could not locate 99-hakchi.rules in the installation directory."));
-        return;
-    }
+LinuxSetupDialog::RuleState LinuxSetupDialog::networkRuleState(const QString& prefix) {
+    const QFileInfo config(prefix + "/NetworkManager/conf.d/90-cloverkit.conf");
+    const QFileInfo rule(prefix + "/udev/rules.d/70-cloverkit-console-net.rules");
+    // The installer refuses symlinks, including dangling ones.
+    if (config.isSymLink() || rule.isSymLink()) return RuleState::Incomplete;
+    if (!config.exists() && !rule.exists()) return RuleState::Missing;
+    const auto matches = [](const QFileInfo& info, const QByteArray& expected) {
+        QFile f(info.filePath());
+        return info.isFile() && f.open(QIODevice::ReadOnly) && f.read(expected.size() + 1) == expected;
+    };
+    return matches(config, rules::config) && matches(rule, rules::rename)
+        ? RuleState::Installed : RuleState::Incomplete;
+}
 
-    QProcess proc;
-    const QString script = QStringLiteral(
-        "install -m 644 \"$1\" /etc/udev/rules.d/99-hakchi.rules && "
-        "udevadm control --reload-rules && udevadm trigger");
-    proc.start(QStringLiteral("pkexec"),
-               {QStringLiteral("sh"), QStringLiteral("-c"), script, QStringLiteral("sh"), src});
-    proc.waitForFinished(-1);
-
-    if (proc.exitCode() != 0) {
-        const QString err = QString::fromUtf8(proc.readAllStandardError()).trimmed();
-        if (!err.isEmpty() && !err.contains(QStringLiteral("dismissed"), Qt::CaseInsensitive)) {
-            QMessageBox::warning(this, QStringLiteral("Installation Failed"), err);
-        }
-    }
+void LinuxSetupDialog::runSetup(const QString& script, const QString& action) {
+    if (setupRunning_) return;
+    setupRunning_ = true;
     refreshStatus();
+
+    // Closing the dialog must not kill a privileged install halfway through.
+    auto* proc = new QProcess(qApp);
+    connect(proc, &QProcess::finished, proc, &QObject::deleteLater);
+    connect(proc, &QProcess::errorOccurred, proc, [proc](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) proc->deleteLater();
+    });
+    const auto complete = [this, proc](int code, QProcess::ExitStatus status) {
+        setupRunning_ = false;
+        refreshStatus();
+        if (status == QProcess::NormalExit && code == 126) return; // authentication cancelled
+        const bool ok = status == QProcess::NormalExit && code == 0;
+        QString message = status == QProcess::NormalExit
+            ? QString::fromUtf8(proc->readAllStandardError()).trimmed() : proc->errorString();
+        if (ok) message = "Reconnect the console to apply the changes.";
+        else if (message.isEmpty()) message = "Could not apply USB rules.";
+        auto* result = new QMessageBox(ok ? QMessageBox::Information : QMessageBox::Warning,
+                                      ok ? "Setup Complete" : "Setup Failed", message, QMessageBox::Ok, this);
+        result->setTextFormat(Qt::PlainText);
+        result->setAttribute(Qt::WA_DeleteOnClose);
+        result->open();
+    };
+    connect(proc, &QProcess::finished, this, complete);
+    connect(proc, &QProcess::errorOccurred, this, [complete](QProcess::ProcessError error) {
+        // Crashes also emit finished. Failed starts do not.
+        if (error == QProcess::FailedToStart) complete(-1, QProcess::CrashExit);
+    });
+    proc->start("pkexec", {"/bin/sh", "-c", script, "cloverkit", action});
+}
+
+void LinuxSetupDialog::onInstallUdevRule() {
+    runSetup(QStringLiteral("set -e\ninstall -d /etc/udev/rules.d\n"
+                            "install -m 644 /dev/stdin /etc/udev/rules.d/99-hakchi.rules <<'RULES'\n")
+             + QString::fromUtf8(rules::permissions) + "RULES\nudevadm control --reload-rules", "install");
+}
+
+void LinuxSetupDialog::changeNetworkRules() {
+    runSetup(QString::fromUtf8(rules::networkSetup), removeRules_ ? "remove" : "install");
 }
 
 void LinuxSetupDialog::onConfigureLinkLocal() {
-    if (pendingNmConnection_.isEmpty()) return;
-
-    QProcess modProc;
-    modProc.start(QStringLiteral("nmcli"), {QStringLiteral("connection"), QStringLiteral("modify"),
-                                            pendingNmConnection_, QStringLiteral("ipv4.method"),
-                                            QStringLiteral("link-local")});
-    modProc.waitForFinished(5000);
-    if (modProc.exitCode() != 0) {
-        QMessageBox::warning(this, QStringLiteral("Network Configuration Failed"),
-                             QString::fromUtf8(modProc.readAllStandardError()).trimmed());
-        return;
-    }
-
-    QProcess upProc;
-    upProc.start(QStringLiteral("nmcli"), {QStringLiteral("connection"), QStringLiteral("up"), pendingNmConnection_});
-    upProc.waitForFinished(5000);
-    refreshStatus();
+    if (netActionBtn_->isEnabled()) network::ConsoleNetwork::instance().retry(pendingLink_);
 }
 
 } // namespace hakchi::ui
