@@ -99,8 +99,34 @@ Tools → Connection Troubleshooting, or manually:
 
 ```sh
 sudo cp udev/99-hakchi.rules /etc/udev/rules.d/
-sudo udevadm control --reload-rules && sudo udevadm trigger
+sudo udevadm control --reload-rules
 ```
+
+### USB networking and phone tethering
+
+RPM and DEB packages install a pair of rules for udev and NetworkManager.
+For AppImage or local builds, use **Tools → Connection Troubleshooting →
+Install Network Rules** once, then reconnect the console. **Remove Network
+Rules** removes local copies only. Reconnect after removal too. USB device
+permissions for FEL are a separate setting.
+
+The rules give Hakchi Classic USB interfaces a name like `hakchi21` and
+reserve them for **CloverKit USB**. With CloverKit closed, plugging in a
+console should be quiet. Your desktop may report **CloverKit USB** connecting
+or disconnecting. Closing the app leaves an established link up until unplug.
+Without the rules, the desktop may also try a generic wired connection.
+
+CloverKit checks for a Hakchi Classic at startup and while running. When
+one console needs an IPv4 address, CloverKit asks NetworkManager for a
+temporary link-local connection. It expires when the console disconnects.
+Saved profiles stay unchanged. If automatic setup fails, check the Activity
+Log and use **Tools → Connection Troubleshooting → Configure** to retry.
+
+Older versions could change a shared wired profile to link-local IPv4. If USB
+tethering stopped working, check which profile NetworkManager uses with the
+phone attached. In your network settings, change **only that profile** from
+**Link-Local** to **Automatic (DHCP)** if it previously used DHCP. Save and
+reconnect the phone. Leave intentional link-local profiles unchanged.
 
 ## Install
 

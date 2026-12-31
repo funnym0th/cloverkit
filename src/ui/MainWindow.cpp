@@ -12,6 +12,7 @@
 #include "ui/DesktopNotify.h"
 #include "ui/FolderManagerDialog.h"
 #include "ui/LinuxSetupDialog.h"
+#include "ui/ConsoleNetwork.h"
 #include "ui/ModHubDialog.h"
 #include "ui/SaveStateDialog.h"
 #include "ui/ScreenshotDialog.h"
@@ -120,6 +121,9 @@ MainWindow::MainWindow(QWidget* parent)
     connect(taskRunner_, &core::TaskRunner::finished, this, &MainWindow::onTaskFinished);
 
     onConsoleInfoUpdated(manager_->info());
+    auto& usb = network::ConsoleNetwork::instance();
+    connect(&usb, &network::ConsoleNetwork::logMessage, this, &MainWindow::onLogMessage);
+    usb.start();
     manager_->startMonitoring();
 }
 
