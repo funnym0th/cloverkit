@@ -57,6 +57,7 @@ private slots:
     void onAddCustomAppClicked();
     void onSyncGamesClicked();
     void onExportGamesClicked();
+    void onImportUsbGamesClicked();
     void onImportFromConsoleClicked();
     void onMembootFelClicked();
     void onInstallKernelClicked();
@@ -148,6 +149,7 @@ private:
     QAction* addCustomAppAction_ = nullptr;
     QAction* syncGamesAction_ = nullptr;
     QAction* exportGamesAction_ = nullptr;
+    QAction* importUsbGamesAction_ = nullptr;
     QAction* quitAction_ = nullptr;
     QAction* refreshAction_ = nullptr;
     QAction* installKernelAction_ = nullptr;

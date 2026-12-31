@@ -68,6 +68,8 @@ add_library(hakchi_core STATIC
     src/tasks/SaveTasks.cpp
     src/tasks/UsbVolume.cpp
     src/tasks/UsbVolume.h
+    src/tasks/UsbImport.cpp
+    src/tasks/UsbImport.h
     src/tasks/UsbLayout.cpp
     src/tasks/UsbLayout.h
     src/tasks/UsbExport.cpp
@@ -175,6 +177,10 @@ add_executable(test_games_sync
 )
 target_link_libraries(test_games_sync PRIVATE hakchi_core Qt6::Test)
 add_test(NAME test_games_sync COMMAND test_games_sync)
+
+add_executable(test_usb_import tests/test_usb_import.cpp)
+target_link_libraries(test_usb_import PRIVATE hakchi_core Qt6::Test)
+add_test(NAME test_usb_import COMMAND test_usb_import)
 
 add_executable(test_usb_export tests/test_usb_export.cpp)
 target_link_libraries(test_usb_export PRIVATE hakchi_core Qt6::Test)

@@ -154,6 +154,78 @@ private slots:
         QVERIFY(action->isEnabled());
     }
 
+    void offlineUsbImport_data() {
+        QTest::addColumn<QString>("scenario");
+        for (const auto* name : {"accept", "cancel", "superseded"})
+            QTest::newRow(name) << QString::fromLatin1(name);
+    }
+
+    void offlineUsbImport() {
+        QFETCH(QString, scenario);
+        saveTargetConsole(ConsoleType::SNES_USA);
+        QTemporaryDir drive, pc;
+        QVERIFY(drive.isValid() && pc.isValid());
+        const QString code = "CLV-U-TESTX";
+        const QString folder = drive.filePath("hakchi/games/001/" + code);
+        QVERIFY(QDir().mkpath(folder));
+        QFile desktop(folder + "/" + code + ".desktop");
+        QVERIFY(desktop.open(QIODevice::WriteOnly));
+        QVERIFY(desktop.write("[Desktop Entry]\nName=USB Test\nExec=/bin/test /var/games/CLV-U-TESTX/game.sfc\n"
+                              "[X-CLOVER Game]\nCode=CLV-U-TESTX\n") > 0);
+        desktop.close();
+        QFile rom(folder + "/game.sfc");
+        QVERIFY(rom.open(QIODevice::WriteOnly));
+        QCOMPARE(rom.write("fixture"), 7);
+        rom.close();
+
+        MainWindow window;
+        window.show();
+        auto* library = window.findChild<GameLibrary*>();
+        auto* runner = window.findChild<TaskRunner*>();
+        QVERIFY(library && runner);
+        library->setLibraryDir(pc.path());
+        QAction* action = nullptr;
+        for (auto* candidate : window.findChildren<QAction*>()) {
+            if (candidate->text().contains("Import Games from USB")) action = candidate;
+        }
+        QVERIFY(action && action->isEnabled());
+        QSignalSpy started(runner, &TaskRunner::started);
+        bool confirmed = false;
+        QTimer modal;
+        connect(&modal, &QTimer::timeout, &window, [&] {
+            auto* widget = QApplication::activeModalWidget();
+            if (auto* dialog = qobject_cast<QFileDialog*>(widget)) {
+                dialog->setDirectory(drive.path());
+                QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection);
+            } else if (auto* box = qobject_cast<QMessageBox*>(widget)) {
+                confirmed = box->text().contains("SNES Classic (USA)") && box->text().contains(drive.path())
+                    && box->defaultButton() == box->button(QMessageBox::Cancel);
+                if (scenario == "superseded" && confirmed) {
+                    runner->start("Other task", [](TaskContext&) { return true; });
+                    runner->wait();
+                }
+                if (confirmed && scenario != "cancel") box->button(QMessageBox::Yes)->click();
+                else box->reject();
+            } else if (widget) {
+                widget->close();
+            }
+        });
+        modal.start(25);
+        action->trigger();
+        QVERIFY(confirmed);
+        QCOMPARE(started.size(), scenario == "cancel" ? 0 : 1);
+        if (scenario == "accept") {
+            QTRY_VERIFY_WITH_TIMEOUT(library->findByCode(code), 5000);
+            QVERIFY(library->findByCode(code)->selected);
+            QVERIFY(QFileInfo::exists(pc.filePath(code + "/game.sfc")));
+        } else {
+            QVERIFY(!QFileInfo::exists(pc.filePath(code)));
+        }
+        QVERIFY(rom.open(QIODevice::ReadOnly));
+        QCOMPARE(rom.readAll(), QByteArray("fixture"));
+        QTRY_VERIFY(action->isEnabled());
+    }
+
     void recoveryDoesNotAdvertiseDisabledRefresh() {
         MainWindow window;
         auto* manager = window.findChild<HakchiManager*>();

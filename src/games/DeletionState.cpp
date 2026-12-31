@@ -521,6 +521,31 @@ bool rollbackRestore(const QDir& root, const QJsonObject& tx, const QString& sta
 }
 } // namespace
 
+bool DeletionStateStore::restoreExistingAlreadyLocked(const QString& libraryDir, const QString& code,
+                                                       const FreshDeletionSnapshot& state) {
+    const QDir root(libraryDir);
+    bool unchecked = false;
+    if (state.isUnavailable() || !isDeletionTrackableCode(code)
+        || !confirmedMissing(restorePath(root, code))
+        || !validateStagedGameDirectory(root.filePath(code), code)
+        || !selectionContains(libraryDir, code, unchecked)) return false;
+
+    const bool tombstone = state.tombstones.contains(code);
+    const bool pending = state.pendingDeletes.contains(code);
+    if (unchecked && !mutateUnselectedCodesUnlocked(libraryDir, {}, {code})) return false;
+    if (tombstone && !mutateTombstonesAlreadyLocked(libraryDir, {}, {code}, nullptr, nullptr)) {
+        if (unchecked) mutateUnselectedCodesUnlocked(libraryDir, {code}, {});
+        return false;
+    }
+    if (pending && !mutatePendingDeletesAlreadyLocked(libraryDir, {}, {code}, nullptr, nullptr)) {
+        if (tombstone) mutateTombstonesAlreadyLocked(libraryDir, {code}, {}, nullptr, nullptr);
+        if (unchecked) mutateUnselectedCodesUnlocked(libraryDir, {code}, {});
+        return false;
+    }
+    QFile::remove(root.filePath(".restore-hold-" + code));
+    return true;
+}
+
 bool DeletionStateStore::publishRestoreAlreadyLocked(const QString& libraryDir, const QString& code,
                                                      const QString& stage, const FreshDeletionSnapshot& state,
                                                      QString& retired, QString& cleanupJournal, QString& error) {
