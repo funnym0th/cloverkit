@@ -5,6 +5,7 @@
 #include "ui/SettingsDialog.h"
 #include "core/HakchiManager.h"
 
+#include <QBuffer>
 #include <QProcess>
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
@@ -209,6 +210,93 @@ private slots:
         QVERIFY(!approval.matches(info, 41));
         info.detectedConsole = ConsoleType::Unknown;
         QVERIFY(!approval.matches(info, 41));
+    }
+
+    void fullProfileUpgrade_data() {
+        QTest::addColumn<bool>("withDeletionHistory");
+        QTest::newRow("v0.1.3") << false;
+        QTest::newRow("with-deletion-history") << true;
+    }
+
+    void fullProfileUpgrade() {
+        QFETCH(bool, withDeletionHistory);
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        QSettings old;
+        old.setValue("usb/builtInNoteMode", 2);
+        old.setValue("sync/maxGamesPerFolder", 25);
+        old.setValue("import/compressRoms", false);
+        QMap<QString, QByteArray> files{
+            {".selection.json", R"({"unselected":["CLV-U-BBBBB","CLV-U-CCCCC"]})"},
+            {".pending_delete.json", R"({"CLV-U-CCCCC":true})"},
+            {"folders.json", R"({"enabled":true,"root":{"name":"Unscoped"}})"},
+            {"folders_snes-usa.json", R"({"enabled":true,"root":{"name":"Home","subfolders":[{"name":"Favorites","gameCodes":["CLV-U-AAAAA"]}]}})"}
+        };
+        // v0.1.3 did not write these two files. Also exercise a partially upgraded profile.
+        if (withDeletionHistory) {
+            files[".deleted.json"] = R"({"version":1,"deleted":["CLV-U-DDDDD"]})";
+            files[".seen_codes.json"] = R"({"version":1,"seen":["CLV-U-AAAAA","CLV-U-DDDDD"]})";
+        }
+        for (const QString code : {"CLV-U-AAAAA", "CLV-U-BBBBB", "CLV-U-CCCCC"}) {
+            QVERIFY(QDir(root.path()).mkdir(code));
+            files[code + "/" + code + ".desktop"] =
+                QString("[Desktop Entry]\nName=%1\nExec=/bin/test /var/games/%1/game.sfc\n").arg(code).toUtf8();
+            files[code + "/game.sfc"] = QByteArray(1024, 'x');
+        }
+        QImage cover(20, 20, QImage::Format_RGB32);
+        cover.fill(Qt::blue);
+        QBuffer image;
+        QVERIFY(image.open(QIODevice::WriteOnly));
+        QVERIFY(cover.save(&image, "PNG"));
+        files["CLV-U-AAAAA/CLV-U-AAAAA.png"] = image.data();
+        for (auto it = files.cbegin(); it != files.cend(); ++it) {
+            QFile file(root.filePath(it.key()));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QCOMPARE(file.write(it.value()), it.value().size());
+        }
+
+        QCOMPARE(AppSettings::load().targetConsole, ConsoleType::Unknown);
+        SettingsDialog dialog(AppSettings::load(), false, ConsoleType::Unknown, {});
+        auto* target = dialog.findChild<QComboBox*>("targetConsole");
+        QVERIFY(target);
+        target->setCurrentIndex(target->findData(static_cast<int>(ConsoleType::SNES_USA)));
+        dialog.settings().save();
+        const auto settings = AppSettings::load();
+        QCOMPARE(settings.targetConsole, ConsoleType::SNES_USA);
+        QVERIFY(!settings.compressRomsOnImport);
+        QCOMPARE(settings.maxGamesPerFolder, 25);
+        for (auto type : {settings.targetConsole, ConsoleType::NES, settings.targetConsole}) {
+            saveTargetConsole(type);
+            GameLibrary lib(LibraryRole::PcLibrary, root.path());
+            lib.setIncludeOriginalGames(false);
+            lib.setConsoleType(loadTargetConsole());
+            lib.reload();
+            QVERIFY(!lib.isDeletionStateDamaged());
+            QCOMPARE(lib.games().size(), 3);
+            const auto* selected = lib.findByCode("CLV-U-AAAAA");
+            QVERIFY(selected && selected->selected && !selected->coverPath.isEmpty());
+            const auto* unselected = lib.findByCode("CLV-U-BBBBB");
+            QVERIFY(unselected && !unselected->selected);
+            const auto* pending = lib.findByCode("CLV-U-CCCCC");
+            QVERIFY(pending && !pending->selected && lib.isPendingDelete(pending->code));
+            QVERIFY(lib.pendingDeletePreviousSelection(pending->code, false));
+            QCOMPARE(lib.isTombstoned("CLV-U-DDDDD"), withDeletionHistory);
+            QCOMPARE(lib.isSeenCode(selected->code), withDeletionHistory);
+            FolderStructure folders;
+            QCOMPARE(folders.load(FolderStructure::pathForLibrary(root.path(), lib.consoleType())),
+                     type == ConsoleType::SNES_USA);
+            if (type == ConsoleType::SNES_USA) {
+                QVERIFY(folders.enabled);
+                QCOMPARE(folders.root.subfolders.size(), 1);
+                QCOMPARE(folders.root.subfolders.first().name, "Favorites");
+                QVERIFY(folders.allAssignedCodes().contains(selected->code));
+            }
+        }
+        for (auto it = files.cbegin(); it != files.cend(); ++it) {
+            QFile file(root.filePath(it.key()));
+            QVERIFY2(file.open(QIODevice::ReadOnly), qPrintable(it.key()));
+            QCOMPARE(file.readAll(), it.value());
+        }
     }
 
     void perModelFolderLayouts() {
