@@ -1,6 +1,7 @@
 #include "core/HakchiAssets.h"
 #include "games/CartDatabase.h"
 #include "games/CoreRegistry.h"
+#include "games/DefaultCover.h"
 #include "games/DesktopFile.h"
 #include "games/FolderStructure.h"
 #include "games/GameGenie.h"
@@ -12,6 +13,7 @@
 #include "tasks/SaveTasks.h"
 #include "tasks/SyncTasks.h"
 
+#include <QCryptographicHash>
 #include <QProcess>
 #include <QThread>
 #include <QtTest/QtTest>
@@ -2463,6 +2465,54 @@ private slots:
         QVERIFY(QDir(uploadDir + QStringLiteral("/001/CLV-U-KEEP1")).exists());
     }
 
+    void testRegionalPlaceholderSurvivesLibraryReload() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        GameLibrary lib(tmp.filePath("lib"));
+        lib.setConsoleType(ConsoleType::SNES_USA);
+        lib.setIncludeOriginalGames(false);
+        lib.reload();
+        QFile rom(tmp.filePath("Sample (Europe).sfc"));
+        QVERIFY(rom.open(QIODevice::WriteOnly));
+        QCOMPARE(rom.write(QByteArray(65536, 'a')), 65536);
+        rom.close();
+        const auto code = lib.importRom(rom.fileName(), false).code;
+        lib.reload();
+        const auto* entry = lib.findByCode(code);
+        QVERIFY(entry);
+        QCOMPARE(entry->desktop.name, QString("Sample"));
+        QCOMPARE(entry->desktop.coverRegion, QString("E"));
+        QVERIFY(entry->coverPath.isEmpty());
+        QCOMPARE(QCryptographicHash::hash(defaultCover(*entry).mainPng, QCryptographicHash::Sha256).toHex(),
+                 QByteArray("7be45def04c14c32d5fc2f0bb0533f565f7c775e3ae9410badea90bca3c29149"));
+    }
+
+    void testDefaultCoverBySystem() {
+        struct Case { QString code, region, exec, image; };
+        const Case cases[] = {
+            {"CLV-U-ABCDE", "J", "", "snes-eu-jp"},
+            {"CLV-H-ABCDE", "", "", "nes"},
+            {"CLV-H-ABCDE", "J", "", "jp"},
+            {"CLV-H-ABCDE", "", "/bin/fceumm game.fds.7z", "fds"},
+            {"CLV-C-ABCDE", "", "/bin/gambatte game.gb.7z", "gb"},
+            {"CLV-C-ABCDE", "", "/bin/gambatte game.gbc", "gbc"},
+            {"CLV-A-ABCDE", "", "", "gba"},
+            {"CLV-6-ABCDE", "", "", "n64"},
+            {"CLV-X-ABCDE", "", "", "app"},
+        };
+        for (const auto& item : cases) {
+            GameEntry game;
+            game.code = item.code;
+            game.desktop.coverRegion = item.region;
+            game.desktop.exec = item.exec;
+            QFile expected(QFINDTESTDATA(QString("../data/default_covers/blank_%1.png").arg(item.image)));
+            QVERIFY(expected.open(QIODevice::ReadOnly));
+            const auto cover = defaultCover(game);
+            QCOMPARE(cover.mainPng, expected.readAll());
+            QCOMPARE(QImage::fromData(cover.smallPng).size(), QSize(28, 40));
+        }
+    }
+
     void testMissingGameCoverPngsEmitInlineFallbacksWithoutTouchingLibrary() {
         QTemporaryDir tmp;
         QVERIFY(tmp.isValid());
@@ -2518,7 +2568,7 @@ private slots:
             return nullptr;
         };
 
-        // 1. noArt gets inline fallback .png (204x204) and _small.png (40x40); PC dir is untouched
+        // 1. noArt gets the Hakchi2 CE US SNES cartridge and thumbnail; PC dir is untouched
         const SyncFileInfo* noArtMain = findEntry(QStringLiteral("./000/%1/%1.png").arg(noArt.code));
         const SyncFileInfo* noArtSmall = findEntry(QStringLiteral("./000/%1/%1_small.png").arg(noArt.code));
         QVERIFY(noArtMain != nullptr);
@@ -2529,8 +2579,10 @@ private slots:
         QImage decSmall;
         QVERIFY(decMain.loadFromData(noArtMain->inlineData, "PNG"));
         QVERIFY(decSmall.loadFromData(noArtSmall->inlineData, "PNG"));
-        QCOMPARE(decMain.size(), QSize(204, 204));
-        QCOMPARE(decSmall.size(), QSize(40, 40));
+        QCOMPARE(decMain.size(), QSize(140, 204));
+        QCOMPARE(decSmall.size(), QSize(28, 40));
+        QCOMPARE(QCryptographicHash::hash(noArtMain->inlineData, QCryptographicHash::Sha256).toHex(),
+                 QByteArray("ec8ca8113c370b857d949d1fbc3f28e91c299784e7d438ced955050c9aae5e5e"));
         QCOMPARE(QDir(noArt.directory).entryList(QDir::AllEntries | QDir::NoDotAndDotDot), noArtFilesBefore);
 
         // 2. mainOnly keeps its own disk .png and gets inline _small.png scaled from its own red cover; PC dir untouched

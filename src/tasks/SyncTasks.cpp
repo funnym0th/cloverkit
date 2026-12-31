@@ -1,5 +1,6 @@
 #include "tasks/SyncTasks.h"
 #include "games/TarBuilder.h"
+#include "games/DefaultCover.h"
 
 #include <QBuffer>
 #include <QCoreApplication>
@@ -53,37 +54,6 @@ QVector<SyncFileInfo> SyncTasks::parseRemoteStatOutput(const QString& output) {
 
 namespace {
 constexpr int64_t kGeneratedAssetMtime = 1585912351; // Stable timestamp so generated folder/fallback entries don't re-upload unnecessarily
-
-struct FallbackCoverPngs {
-    QByteArray mainPng;
-    QByteArray smallPng;
-};
-
-const FallbackCoverPngs& defaultGameCoverPngs() {
-    static const FallbackCoverPngs cached = []() {
-        FallbackCoverPngs out;
-        QImage img(204, 204, QImage::Format_RGB32);
-        img.fill(QColor(0x2a, 0x2e, 0x36));
-        const QRgb border = qRgb(0x45, 0x4b, 0x58);
-        for (int y = 0; y < img.height(); ++y) {
-            for (int x = 0; x < img.width(); ++x) {
-                if (x < 4 || x >= img.width() - 4 || y < 4 || y >= img.height() - 4) {
-                    img.setPixel(x, y, border);
-                }
-            }
-        }
-        QBuffer b1(&out.mainPng);
-        b1.open(QIODevice::WriteOnly);
-        img.save(&b1, "PNG");
-
-        const QImage smallImg = img.scaled(40, 40, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-        QBuffer b2(&out.smallPng);
-        b2.open(QIODevice::WriteOnly);
-        smallImg.save(&b2, "PNG");
-        return out;
-    }();
-    return cached;
-}
 
 QString findFolderImagesDir() {
     QStringList searchDirs = {
@@ -241,7 +211,7 @@ void appendGameFiles(QVector<SyncFileInfo>& set, const QString& folder, const ga
     // clover-mcp stalls ~11s when a game's Icon=/var/games/<code>/<code>.png or _small.png is missing.
     // Emit inline fallback PNGs without modifying the user's PC library directory.
     if (!hasMainPng) {
-        const auto& fallback = defaultGameCoverPngs();
+        const auto& fallback = games::defaultCover(game);
         if (!fallback.mainPng.isEmpty()) {
             SyncFileInfo info;
             info.relativePath = QStringLiteral("./%1/%2/%3").arg(folder, game.code, mainPngRel);
@@ -268,7 +238,7 @@ void appendGameFiles(QVector<SyncFileInfo>& set, const QString& folder, const ga
             }
         }
         if (smallData.isEmpty()) {
-            smallData = defaultGameCoverPngs().smallPng;
+            smallData = games::defaultCover(game).smallPng;
             smallMtime = kGeneratedAssetMtime;
         }
         if (!smallData.isEmpty()) {
