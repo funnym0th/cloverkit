@@ -59,6 +59,12 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.2.0" date="2026-12-31">
+      <description>
+        <p>Manage games offline, choose a target console and preview USB exports. Import games from USB, cancel pending deletions and check game files before synchronization. Direct USB permissions are now limited to FEL mode.</p>
+      </description>
+      <url type="details">https://github.com/funnym0th/cloverkit/releases/tag/v0.2.0</url>
+    </release>
     <release version="0.1.5" date="2026-12-31">
       <description>
         <p>Connect to Hakchi consoles automatically without changing saved phone tethering profiles. Show regional cartridge icons for games missing cover art.</p>
