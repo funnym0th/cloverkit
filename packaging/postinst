@@ -5,6 +5,11 @@ if command -v nmcli >/dev/null 2>&1; then
     nmcli general reload conf >/dev/null 2>&1 || echo "Reload NetworkManager configuration or reboot before reconnecting the console." >&2
 fi
 
+# A manual copy survives package upgrades. Never replace administrator files here.
+if [ -s /etc/udev/rules.d/99-hakchi.rules ]; then
+    echo "Legacy USB permissions remain. Open CloverKit → Tools → Connection Troubleshooting → Update Permissions." >&2
+fi
+
 if command -v udevadm >/dev/null 2>&1; then
     udevadm control --reload-rules >/dev/null 2>&1 || true
 fi

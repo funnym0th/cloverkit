@@ -3,5 +3,6 @@ namespace hakchi::ui::rules {
 inline constexpr char networkSetup[] = R"CK(@NETWORK_SETUP@)CK";
 inline constexpr char config[] = R"CK(@NETWORK_CONFIG@)CK";
 inline constexpr char rename[] = R"CK(@NETWORK_RULE@)CK";
+inline constexpr char felSetup[] = R"CK(@FEL_SETUP@)CK";
 inline constexpr char permissions[] = R"CK(@USB_RULE@)CK";
 }

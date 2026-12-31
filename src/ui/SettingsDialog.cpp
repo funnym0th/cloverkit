@@ -28,8 +28,6 @@ AppSettings AppSettings::load() {
     s.showAllCores = qs.value(QStringLiteral("library/showAllCores"), false).toBool();
     s.alwaysShowCommandLine = qs.value(QStringLiteral("library/alwaysShowCommandLine"), false).toBool();
     s.checkKernelUpdates = qs.value(QStringLiteral("updates/checkKernelPackage"), true).toBool();
-    s.usbBuiltInNoteMode = qs.value(QStringLiteral("usb/builtInNoteMode"), 0).toInt();
-    if (s.usbBuiltInNoteMode < 0 || s.usbBuiltInNoteMode > 3) s.usbBuiltInNoteMode = 0;
     return s;
 }
 
@@ -44,7 +42,6 @@ void AppSettings::save() const {
     qs.setValue(QStringLiteral("library/showAllCores"), showAllCores);
     qs.setValue(QStringLiteral("library/alwaysShowCommandLine"), alwaysShowCommandLine);
     qs.setValue(QStringLiteral("updates/checkKernelPackage"), checkKernelUpdates);
-    qs.setValue(QStringLiteral("usb/builtInNoteMode"), usbBuiltInNoteMode);
 }
 
 SettingsDialog::SettingsDialog(const AppSettings& current,
@@ -130,17 +127,8 @@ SettingsDialog::SettingsDialog(const AppSettings& current,
     updateCheckRow->addStretch(1);
     updateCheckRow->addWidget(checkNowBtn);
 
-    usbBuiltInNoteCombo_ = new QComboBox(libTab);
-    usbBuiltInNoteCombo_->addItem(QStringLiteral("Show all"), 0);
-    usbBuiltInNoteCombo_->addItem(QStringLiteral("Hide Canoe"), 1);
-    usbBuiltInNoteCombo_->addItem(QStringLiteral("Hide Kachikachi"), 2);
-    usbBuiltInNoteCombo_->addItem(QStringLiteral("Hide both"), 3);
-    const int noteIdx = usbBuiltInNoteCombo_->findData(current.usbBuiltInNoteMode);
-    usbBuiltInNoteCombo_->setCurrentIndex(noteIdx >= 0 ? noteIdx : 0);
-
     libForm->addRow(QStringLiteral("Target console:"), targetConsoleCombo_);
     libForm->addRow(QStringLiteral("Max games per folder:"), maxGamesSpin_);
-    libForm->addRow(QStringLiteral("Built-in emulator notes in USB Drive Manager:"), usbBuiltInNoteCombo_);
     libForm->addRow(QString(), autoPatchCheck_);
     libForm->addRow(QString(), compressRomsCheck_);
     libForm->addRow(QString(), compressBoxArtCheck_);
@@ -332,7 +320,6 @@ AppSettings SettingsDialog::settings() const {
     s.showAllCores = showAllCoresCheck_->isChecked();
     s.alwaysShowCommandLine = alwaysShowCommandLineCheck_->isChecked();
     s.checkKernelUpdates = checkKernelUpdatesCheck_->isChecked();
-    s.usbBuiltInNoteMode = usbBuiltInNoteCombo_->currentData().toInt();
     return s;
 }
 

@@ -1,0 +1,61 @@
+# Embedded in the application. Never install rules from a user-supplied path.
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 022
+dir=/etc/udev/rules.d
+rule=$dir/70-cloverkit-fel.rules
+old=$dir/99-hakchi.rules
+data='@USB_RULE@'
+die() { echo "$*" >&2; exit 1; }
+exec 9>/run/cloverkit-fel-setup.lock
+flock -n 9 || die "Another FEL setup is running."
+mkdir -p "$dir"
+if [ -L "$rule" ] || { [ -e "$rule" ] && { [ ! -f "$rule" ] || ! printf '%s' "$data" | cmp -s - "$rule"; }; }; then
+    die "Refusing to replace a custom file at $rule"
+fi
+
+# Check the effective override, including local copies left by previous versions.
+legacy=
+for base in "$dir" /run/udev/rules.d /usr/local/lib/udev/rules.d /usr/lib/udev/rules.d /lib/udev/rules.d; do
+    candidate=$base/99-hakchi.rules
+    if [ -L "$candidate" ]; then
+        [ "$(readlink "$candidate")" = /dev/null ] && break
+        die "Refusing to replace a symbolic link at $candidate"
+    fi
+    [ -e "$candidate" ] || continue
+    [ -f "$candidate" ] || die "Unexpected file at $candidate"
+    # Unmodified CloverKit v0.1.x and earlier Hakchi Linux rules, respectively.
+    digest=$(sha256sum "$candidate")
+    case "${digest%% *}" in
+        5de3298b143e916f4ea89404e258e3d6da8f44023c2a85aa440db1c81b83ded5|64da12b37e694662254c4dbcbff33e59bac45c4e519af6ab54578a906b65db7f)
+            legacy=$candidate ;;
+        *) die "Custom USB rules at $candidate. Review them manually before installing." ;;
+    esac
+    break
+done
+
+if [ "$legacy" = "$old" ] && { [ -e "$old.disabled" ] || [ -L "$old.disabled" ]; }; then
+    die "Cannot preserve $old. Check $old.disabled."
+fi
+stage=$(mktemp -d "$dir/.cloverkit-fel.XXXXXX")
+cleanup() {
+    rm -f "$stage/new" "$stage/mask"
+    rmdir "$stage"
+}
+trap cleanup EXIT
+if [ ! -e "$rule" ]; then
+    printf '%s' "$data" > "$stage/new"
+    ln -T "$stage/new" "$rule"
+fi
+if [ -n "$legacy" ]; then
+    # Mask the old filename so a packaged copy cannot become active again.
+    if [ "$legacy" = "$old" ]; then
+        ln -s /dev/null "$stage/mask"
+        ln -T "$old" "$old.disabled" || die "Cannot preserve $old. Check $old.disabled."
+        mv -Tf "$stage/mask" "$old"
+    else
+        ln -sT /dev/null "$old"
+    fi
+fi
+udevadm control --reload-rules || die "Rules saved. Reload udev or reboot before reconnecting."

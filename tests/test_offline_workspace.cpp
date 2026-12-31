@@ -68,6 +68,22 @@ private slots:
         QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     }
 
+    void offlineUsbActionsReplaceDriveManager() {
+        saveTargetConsole(ConsoleType::SNES_USA);
+        MainWindow window;
+        QStringList usbActions;
+        for (auto* action : window.findChildren<QAction*>()) {
+            const auto text = action->text().remove('&');
+            QVERIFY(!text.contains("USB Drive Manager"));
+            if (action->isEnabled() && (text.startsWith("Import Games from USB") ||
+                                        text.startsWith("Export to USB")))
+                usbActions.append(text.section('.', 0, 0));
+        }
+        usbActions.sort();
+        const QStringList expected{"Export to USB", "Import Games from USB"};
+        QCOMPARE(usbActions, expected);
+    }
+
     void offlineUsbExportPreviewsBeforeWriting_data() {
         QTest::addColumn<QString>("scenario");
         for (const char* name : {"apply", "previous-failure", "cancel-before-dialog",

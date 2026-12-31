@@ -126,7 +126,7 @@ private slots:
         QVERIFY(lib.games().first().isOriginal);
         QVERIFY(lib.games().first().code.startsWith(QStringLiteral("CLV-P-")));
 
-        // Disabling original games (used by USB Drive Manager) shows 0 stock games
+        // Disabling original games shows 0 stock games
         lib.setIncludeOriginalGames(false);
         QCOMPARE(lib.games().size(), 0);
     }
@@ -1819,6 +1819,39 @@ private slots:
                 GameLibrary::compatibilityWarning(multiEntry),
                 QStringLiteral("Canoe does not emulate one or more chips used by this file and it will probably not work without a patch or a RetroArch core."));
         }
+    }
+
+    void testUpgradeFrom013PendingDeletes() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        GameLibrary seed(LibraryRole::PcLibrary, tmp.path());
+        seed.setIncludeOriginalGames(false);
+        const QString checked = seed.createCustomApp("Legacy checked").code;
+        const QString unchecked = seed.createCustomApp("Legacy unchecked").code;
+        QVERIFY(checked != unchecked);
+        seed.setSelected(checked, false);
+        seed.setSelected(unchecked, false);
+        // v0.1.3 saved the previous selection directly as a code-to-bool object.
+        QFile state(tmp.filePath(".pending_delete.json"));
+        QVERIFY(state.open(QIODevice::WriteOnly));
+        const auto bytes = QJsonDocument(QJsonObject{{checked, true}, {unchecked, false}})
+                               .toJson(QJsonDocument::Compact);
+        QCOMPARE(state.write(bytes), bytes.size());
+        state.close();
+
+        GameLibrary upgraded(LibraryRole::PcLibrary, tmp.path());
+        upgraded.setIncludeOriginalGames(false);
+        upgraded.reload();
+        QVERIFY(!upgraded.isDeletionStateDamaged());
+        QCOMPARE(upgraded.pendingDeleteCodes().size(), 2);
+        QVERIFY(upgraded.pendingDeletePreviousSelection(checked, false));
+        QVERIFY(!upgraded.pendingDeletePreviousSelection(unchecked, true));
+        QVERIFY(upgraded.cancelPendingDelete(checked));
+        QVERIFY(upgraded.cancelPendingDelete(unchecked));
+        upgraded.reload();
+        QVERIFY(upgraded.pendingDeleteCodes().isEmpty());
+        QVERIFY(upgraded.findByCode(checked) && upgraded.findByCode(checked)->selected);
+        QVERIFY(upgraded.findByCode(unchecked) && !upgraded.findByCode(unchecked)->selected);
     }
 
     void testPendingDeletesPersistenceAndPruning() {

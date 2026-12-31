@@ -69,7 +69,6 @@ private slots:
     void onDumpStockKernelClicked();
     void onOpenSaveStateManagerClicked();
     void onOpenFolderManagerClicked();
-    void onOpenUsbDriveManagerClicked();
     void onTakeScreenshotClicked();
     void onOpenControllerBridgeClicked();
     void onOpenConsoleShellClicked();
@@ -162,7 +161,6 @@ private:
     QAction* dumpKernelAction_ = nullptr;
     QAction* saveStateManagerAction_ = nullptr;
     QAction* folderManagerAction_ = nullptr;
-    QAction* usbDriveManagerAction_ = nullptr;
     QAction* screenshotAction_ = nullptr;
     QAction* controllerBridgeAction_ = nullptr;
     QAction* openShellAction_ = nullptr;

@@ -106,10 +106,12 @@ endif()
 
 # Use the same files for native packages and the portable troubleshooting dialog.
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    packaging/90-cloverkit.conf udev/70-cloverkit-console-net.rules udev/99-hakchi.rules)
+    packaging/90-cloverkit.conf udev/70-cloverkit-console-net.rules udev/70-cloverkit-fel.rules)
 file(READ packaging/90-cloverkit.conf NETWORK_CONFIG)
 file(READ udev/70-cloverkit-console-net.rules NETWORK_RULE)
-file(READ udev/99-hakchi.rules USB_RULE)
+file(READ udev/70-cloverkit-fel.rules USB_RULE)
+configure_file(packaging/fel-setup.sh.in fel-setup.sh @ONLY)
+file(READ "${CMAKE_CURRENT_BINARY_DIR}/fel-setup.sh" FEL_SETUP)
 configure_file(packaging/network-setup.sh.in network-setup.sh @ONLY)
 file(READ "${CMAKE_CURRENT_BINARY_DIR}/network-setup.sh" NETWORK_SETUP)
 configure_file(src/ui/LinuxRules.h.in LinuxRules.h @ONLY)
@@ -142,8 +144,6 @@ add_library(cloverkit_ui STATIC
     src/ui/SfromEditorDialog.cpp
     src/ui/SettingsDialog.h
     src/ui/SettingsDialog.cpp
-    src/ui/UsbDriveDialog.h
-    src/ui/UsbDriveDialog.cpp
     src/ui/ConsoleNetwork.h
     src/ui/ConsoleNetwork.cpp
     src/ui/LinuxSetupDialog.h
@@ -204,6 +204,9 @@ add_test(NAME test_rom_archives COMMAND test_rom_archives)
 set_tests_properties(test_rom_archives PROPERTIES TIMEOUT 30)
 
 target_include_directories(cloverkit_ui PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME test_fel_rules COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fel_rules.sh"
+    "${CMAKE_CURRENT_BINARY_DIR}/fel-setup.sh" "${CMAKE_CURRENT_SOURCE_DIR}")
+
 add_test(NAME test_network_rules COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_network_rules.sh"
     "${CMAKE_CURRENT_BINARY_DIR}/network-setup.sh" "${CMAKE_CURRENT_SOURCE_DIR}")
 
@@ -232,10 +235,10 @@ install(TARGETS cloverkit RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES data/cloverkit.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES data/cloverkit.metainfo.xml DESTINATION ${CMAKE_INSTALL_DATADIR}/metainfo)
 install(FILES data/icons/cloverkit.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
-install(FILES udev/99-hakchi.rules DESTINATION ${CMAKE_INSTALL_DATADIR}/cloverkit/udev)
+install(FILES udev/70-cloverkit-fel.rules DESTINATION ${CMAKE_INSTALL_DATADIR}/cloverkit/udev)
 option(CLOVERKIT_INSTALL_UDEV_RULES "Install udev rules to <prefix>/lib/udev/rules.d" ON)
 if(CLOVERKIT_INSTALL_UDEV_RULES)
-    install(FILES udev/99-hakchi.rules DESTINATION lib/udev/rules.d)
+    install(FILES udev/70-cloverkit-fel.rules DESTINATION lib/udev/rules.d)
     # Only /usr is a shared vendor search prefix for both services.
     string(CONFIGURE [[
         if(CMAKE_INSTALL_PREFIX STREQUAL "/usr")

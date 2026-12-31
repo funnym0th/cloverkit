@@ -33,10 +33,17 @@ formats and specifications.
   Canoe `.sfrom`), edits Canoe SFROM headers and presets, manages Game Genie
   cheats, and warns about unsupported chips, mappers, PAL/60 Hz mismatches, or
   missing RetroArch core modules.
-- USB Drive Manager: prepares USB-HOST drives without a console connected, with
-  a mounted volume picker, drag-and-drop import, multi-folder (`000`, `001`,
-  …) splitting, `.7z` compression and decompression, cover art and metadata
-  editing, a platform column, and RetroArch/core reminders.
+- Manage games offline in the Games tab. Choose a target console in Settings,
+  then drag games into the library or use **Add More Games**.
+- **File → Import Games from USB** copies custom games from a trusted drive
+  without modifying it. Existing PC copies are kept. Matching deleted games
+  are restored and selected.
+- **Export to USB** previews changes before writing to the selected drive.
+  Select the root of the USB data partition. FAT32 is recommended.
+
+**USB testing status.** Import and export have been tested on a PC.
+Loading the exported menu and launching games from an external USB drive
+on a console are **untested**.
 - Kernel and backups: installs, repairs, resets, and uninstalls the custom
   kernel with optional update checks; dumps the stock kernel, partitions, or
   full NAND; boots the recovery kernel from RAM over FEL; flashes U-Boot or
@@ -94,13 +101,16 @@ cmake --build build
 ./build/cloverkit
 ```
 
-USB FEL and RNDIS access require the bundled udev rules. Install them from
-Tools → Connection Troubleshooting, or manually:
+Only FEL bootloader mode needs direct USB access. The bundled rule grants
+access to the active local user on systems with udev and logind. Normal
+console connections use networking.
 
-```sh
-sudo cp udev/99-hakchi.rules /etc/udev/rules.d/
-sudo udevadm control --reload-rules
-```
+After upgrading, check **Tools → Connection Troubleshooting**. If you see
+**Update Permissions**, use it to disable the old broad USB rules and install
+the FEL rule. A recognized local copy is preserved as
+`/etc/udev/rules.d/99-hakchi.rules.disabled`. Review custom rules manually.
+For a fresh portable install use **Install Rule**. Reconnect the device
+after applying changes.
 
 ### USB networking and phone tethering
 
@@ -122,11 +132,13 @@ temporary link-local connection. It expires when the console disconnects.
 Saved profiles stay unchanged. If automatic setup fails, check the Activity
 Log and use **Tools → Connection Troubleshooting → Configure** to retry.
 
-Older versions could change a shared wired profile to link-local IPv4. If USB
-tethering stopped working, check which profile NetworkManager uses with the
-phone attached. In your network settings, change **only that profile** from
-**Link-Local** to **Automatic (DHCP)** if it previously used DHCP. Save and
-reconnect the phone. Leave intentional link-local profiles unchanged.
+Older versions of Connection Troubleshooting could change a saved wired
+profile to link-local IPv4. This can affect any device that reuses the
+profile and needs DHCP, including a tethered phone or USB Ethernet adapter.
+Connect the affected device and check its active profile. If it previously
+used DHCP and now shows **Link-Local**, restore **Automatic (DHCP)** on that
+profile only, then reconnect the device. Leave intentional link-local
+profiles unchanged.
 
 ## Install
 

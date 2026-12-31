@@ -128,26 +128,29 @@ LinuxSetupDialog::LinuxSetupDialog(QWidget* parent)
 }
 
 void LinuxSetupDialog::refreshStatus() {
-    // 1. Check udev rule (manual /etc install or distro package /usr/lib|/lib)
-    const bool hasUdev = QFile::exists(QStringLiteral("/etc/udev/rules.d/99-hakchi.rules"))
-                      || QFile::exists(QStringLiteral("/usr/lib/udev/rules.d/99-hakchi.rules"))
-                      || QFile::exists(QStringLiteral("/lib/udev/rules.d/99-hakchi.rules"));
-    if (hasUdev) {
-        udevIcon_->setPixmap(QIcon::fromTheme(QStringLiteral("dialog-ok-apply")).pixmap(24, 24));
-        udevTitle_->setText(QStringLiteral("USB udev rule installed"));
-        udevDetail_->hide();
-        udevActionBtn_->setIcon(QIcon::fromTheme(QStringLiteral("view-refresh-symbolic"),
-                                                 QIcon::fromTheme(QStringLiteral("view-refresh"))));
-        udevActionBtn_->setText(QStringLiteral("Reinstall"));
-    } else {
-        udevIcon_->setPixmap(QIcon::fromTheme(QStringLiteral("dialog-warning")).pixmap(24, 24));
-        udevTitle_->setText(QStringLiteral("USB udev rule missing"));
-        udevDetail_->setText(QStringLiteral("Required for FEL mode without root."));
-        udevDetail_->show();
-        udevActionBtn_->setIcon(QIcon::fromTheme(QStringLiteral("object-locked-symbolic"),
-                                                 QIcon::fromTheme(QStringLiteral("dialog-password"))));
-        udevActionBtn_->setText(QStringLiteral("Install Rule"));
-    }
+    // Only the first file of a given name applies. A /dev/null link masks it.
+    const auto effectiveRule = [](const QString& name) {
+        for (const auto& prefix : {"/etc", "/run", "/usr/local/lib", "/usr/lib", "/lib"}) {
+            QFileInfo info(QString::fromLatin1(prefix) + "/udev/rules.d/" + name);
+            if (info.exists() || info.isSymLink()) return info;
+        }
+        return QFileInfo{};
+    };
+    const auto old = effectiveRule("99-hakchi.rules");
+    const bool legacy = !old.filePath().isEmpty() && old.symLinkTarget() != "/dev/null";
+    const auto info = effectiveRule("70-cloverkit-fel.rules");
+    QFile fel(info.filePath());
+    const bool installed = !info.isSymLink() && info.isFile() && fel.open(QIODevice::ReadOnly)
+        && fel.read(sizeof(rules::permissions)) == rules::permissions;
+    const bool ready = installed && !legacy;
+    udevIcon_->setPixmap(QIcon::fromTheme(ready ? "dialog-ok-apply" : "dialog-warning").pixmap(24, 24));
+    udevTitle_->setText(legacy ? "Legacy USB permissions detected" :
+                        installed ? "FEL permissions installed" : "FEL permissions need setup");
+    udevDetail_->setText(legacy
+        ? "Update to restrict access to FEL mode. Known local rules are preserved as 99-hakchi.rules.disabled."
+        : "Required for non-root access in FEL mode.");
+    udevDetail_->setVisible(!ready);
+    udevActionBtn_->setText(legacy ? "Update Permissions" : installed ? "Reinstall" : "Install Rule");
 
     const auto local = networkRuleState("/etc");
     const auto vendor = networkRuleState("/usr/lib");
@@ -252,9 +255,7 @@ void LinuxSetupDialog::runSetup(const QString& script, const QString& action) {
 }
 
 void LinuxSetupDialog::onInstallUdevRule() {
-    runSetup(QStringLiteral("set -e\ninstall -d /etc/udev/rules.d\n"
-                            "install -m 644 /dev/stdin /etc/udev/rules.d/99-hakchi.rules <<'RULES'\n")
-             + QString::fromUtf8(rules::permissions) + "RULES\nudevadm control --reload-rules", "install");
+    runSetup(QString::fromUtf8(rules::felSetup), "install");
 }
 
 void LinuxSetupDialog::changeNetworkRules() {
