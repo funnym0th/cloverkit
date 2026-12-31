@@ -32,6 +32,7 @@
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSplitter>
+#include <QTimer>
 #include <QStyledItemDelegate>
 #include <QTextStream>
 #include <QUrl>
@@ -1007,6 +1008,12 @@ void GamesPage::onItemChanged(QTreeWidgetItem* item, int column) {
 
     QScopedValueRollback<bool> guard(updatingUi_, true);
     QSignalBlocker treeBlocker(gamesTree_);
+    bool failed = false;
+    auto applyCheck = [&](const QString& code, bool checked, bool persist) {
+        if (checked && library_->isPendingDelete(code))
+            return library_->cancelPendingDelete(code, true);
+        return library_->setSelected(code, checked, persist);
+    };
     if (!item->parent()) {
         // Group header toggled -> apply to all checkable (custom) children and save selection state once
         const Qt::CheckState st = item->checkState(0);
@@ -1017,27 +1024,29 @@ void GamesPage::onItemChanged(QTreeWidgetItem* item, int column) {
                 child->setCheckState(0, st);
                 const QString code = child->data(0, Qt::UserRole).toString();
                 const bool checked = (st == Qt::Checked);
-                library_->setSelected(code, checked, false);
-                if (checked && library_->isPendingDelete(code)) {
-                    library_->setPendingDelete(code, false);
-                }
+                if (!applyCheck(code, checked, false)) failed = true;
                 if (const auto* g = library_->findByCode(code)) {
                     applySyncIndicator(child, *g);
                 }
             }
-            library_->saveSelectionState();
+            if (!library_->saveSelectionState()) failed = true;
         }
     } else {
         QString code = item->data(0, Qt::UserRole).toString();
         const bool checked = (item->checkState(0) == Qt::Checked);
-        library_->setSelected(code, checked);
-        if (checked && library_->isPendingDelete(code)) {
-            library_->setPendingDelete(code, false);
-        }
+        failed = !applyCheck(code, checked, true);
         updateGroupCheckState(item->parent());
         if (const auto* g = library_->findByCode(code)) {
             applySyncIndicator(item, *g);
         }
+    }
+    if (failed) {
+        // Leave the tree's itemChanged callback before replacing its items.
+        QTimer::singleShot(0, this, [this] {
+            library_->reload();
+            QMessageBox::warning(this, QStringLiteral("Selection Not Saved"),
+                QStringLiteral("Check library permissions and review the selection before synchronizing."));
+        });
     }
     updateCountLabel();
     emit syncStateChanged();
@@ -1126,10 +1135,7 @@ void GamesPage::onGamesContextMenu(const QPoint& pos) {
             auto* cancelDelAct = menu.addAction(
                 QIcon::fromTheme(QStringLiteral("edit-undo-symbolic"), QIcon::fromTheme(QStringLiteral("edit-undo"))),
                 QStringLiteral("Cancel Pending Deletion"), this, [this, pendingCodes]() {
-                    for (const QString& code : pendingCodes) {
-                        library_->cancelPendingDelete(code);
-                    }
-                    rebuildList();
+                    cancelPendingDeletes(pendingCodes);
                 });
             cancelDelAct->setEnabled(!busy_);
         }
@@ -1194,8 +1200,7 @@ void GamesPage::onGamesContextMenu(const QPoint& pos) {
                 auto* cancelDelAct = menu.addAction(
                     QIcon::fromTheme(QStringLiteral("edit-undo-symbolic"), QIcon::fromTheme(QStringLiteral("edit-undo"))),
                     QStringLiteral("Cancel Pending Deletion"), this, [this, code]() {
-                        library_->cancelPendingDelete(code);
-                        rebuildList();
+                        cancelPendingDeletes({code});
                     });
                 cancelDelAct->setEnabled(!busy_);
             }
@@ -1541,6 +1546,20 @@ void GamesPage::onBatchDecompressClicked() {
     if (!codes.isEmpty()) {
         emit compressGamesRequested(codes, false);
     }
+}
+
+void GamesPage::cancelPendingDeletes(const QStringList& codes) {
+    QStringList failed;
+    for (const auto& code : codes) {
+        if (!library_->cancelPendingDelete(code)) failed.append(code);
+    }
+    if (!failed.isEmpty()) {
+        library_->reload();
+        QMessageBox::warning(this, QStringLiteral("Pending Deletion"),
+            QStringLiteral("Could not cancel deletion for %1. Check library permissions and retry before synchronizing.")
+                .arg(failed.join(", ")));
+    }
+    rebuildList();
 }
 
 void GamesPage::onRemoveClicked() {

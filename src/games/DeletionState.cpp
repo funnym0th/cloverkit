@@ -529,6 +529,26 @@ bool rollbackRestore(const QDir& root, const QJsonObject& tx, const QString& sta
 }
 } // namespace
 
+bool DeletionStateStore::cancelPending(const QString& libraryDir, const QString& code, bool forceSelected, bool& selected) {
+    return withStateLockAndFreshDeletionState(libraryDir, [&](const FreshDeletionSnapshot& state) {
+        bool unchecked = false;
+        if (state.isUnavailable() || !state.pendingDeletes.contains(code)
+            || !selectionContains(libraryDir, code, unchecked)) return false;
+        selected = forceSelected || state.pendingDeletes.value(code);
+        auto persist = [&](bool checked) {
+            return checked ? mutateUnselectedCodesUnlocked(libraryDir, {}, {code})
+                           : mutateUnselectedCodesUnlocked(libraryDir, {code}, {});
+        };
+        // Pending intent remains authoritative until the old selection is durable.
+        const bool wasSelected = !unchecked;
+        const bool changed = selected != wasSelected;
+        if (changed && !persist(selected)) return false;
+        if (mutatePendingDeletesAlreadyLocked(libraryDir, {}, {code}, nullptr, nullptr)) return true;
+        if (changed) persist(wasSelected);
+        return false;
+    });
+}
+
 bool DeletionStateStore::restoreExistingAlreadyLocked(const QString& libraryDir, const QString& code,
                                                        const FreshDeletionSnapshot& state) {
     const QDir root(libraryDir);

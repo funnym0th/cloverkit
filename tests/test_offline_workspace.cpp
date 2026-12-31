@@ -319,6 +319,53 @@ private slots:
         QVERIFY(QFileInfo(path).isFile());
     }
 
+    void pendingCheckboxFailure_data() {
+        QTest::addColumn<bool>("group");
+        QTest::newRow("game") << false;
+        QTest::newRow("group") << true;
+    }
+
+    void pendingCheckboxFailure() {
+        QFETCH(bool, group);
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        GameLibrary library(LibraryRole::PcLibrary, tmp.path());
+        const auto code = library.createCustomApp("Pending", "/bin/test").code;
+        QCOMPARE(library.deleteGames({code}, {code}).markedPending, QStringList{code});
+        GamesPage page(&library);
+        page.show();
+        auto* tree = page.findChild<QTreeWidget*>();
+        QVERIFY(tree && tree->topLevelItemCount() == 1);
+        auto row = [&] {
+            auto* header = tree->topLevelItem(0);
+            return group ? header : header->child(0);
+        };
+        QCOMPARE(row()->checkState(0), Qt::Unchecked);
+        struct Guard { ~Guard() { DeletionStateStore::setWriteHookForTesting({}); } } guard;
+        DeletionStateStore::setWriteHookForTesting([](const QString& path) {
+            return !path.endsWith(".selection.json");
+        });
+        bool warned = false;
+        QTimer modal;
+        connect(&modal, &QTimer::timeout, &page, [&] {
+            if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+                warned = box->windowTitle() == "Selection Not Saved";
+                box->accept();
+            }
+        });
+        modal.start(10);
+        row()->setCheckState(0, Qt::Checked);
+        QTRY_VERIFY(warned);
+        modal.stop();
+        QVERIFY(library.isPendingDelete(code));
+        QCOMPARE(row()->checkState(0), Qt::Unchecked);
+        DeletionStateStore::setWriteHookForTesting({});
+        row()->setCheckState(0, Qt::Checked);
+        library.reload();
+        QVERIFY(!library.isPendingDelete(code));
+        QVERIFY(library.findByCode(code)->selected);
+    }
+
     void testOfflineWorkspaceHidesOriginalsAndPreservesPendingStatus() {
         QTemporaryDir tmp;
         QVERIFY(tmp.isValid());

@@ -1634,8 +1634,8 @@ bool GameLibrary::setSelected(const QString& code, bool selected, bool persist) 
     return true;
 }
 
-void GameLibrary::saveSelectionState() const {
-    if (role_ != LibraryRole::PcLibrary) return;
+bool GameLibrary::saveSelectionState() const {
+    if (role_ != LibraryRole::PcLibrary) return false;
 
     QSet<QString> addUnselected;
     QSet<QString> removeUnselected;
@@ -1647,7 +1647,7 @@ void GameLibrary::saveSelectionState() const {
             addUnselected.insert(g.code);
         }
     }
-    DeletionStateStore::mutateUnselectedCodes(libraryDir_, addUnselected, removeUnselected);
+    return DeletionStateStore::mutateUnselectedCodes(libraryDir_, addUnselected, removeUnselected);
 }
 
 void GameLibrary::loadSelectionState() {
@@ -1697,17 +1697,13 @@ void GameLibrary::setPendingDelete(const QString& code, bool pending, bool prevS
     }
 }
 
-bool GameLibrary::cancelPendingDelete(const QString& code) {
+bool GameLibrary::cancelPendingDelete(const QString& code, bool forceSelected) {
     if (role_ != LibraryRole::PcLibrary) return false;
-    auto it = pendingDeletes_.constFind(code);
-    if (it == pendingDeletes_.constEnd()) return false;
-    const bool prevSelected = it.value();
-    if (!DeletionStateStore::mutatePendingDeletes(
-            libraryDir_, {}, {code}, &pendingDeletes_, &pendingDeletesStatus_)) {
-        return false;
-    }
-    setSelected(code, prevSelected, true);
-    return true;
+    bool selected = false;
+    if (!pendingDeletes_.contains(code) || !findByCode(code)
+        || !DeletionStateStore::cancelPending(libraryDir_, code, forceSelected, selected)) return false;
+    pendingDeletes_.remove(code);
+    return setSelected(code, selected, false);
 }
 
 bool GameLibrary::clearPendingDeletes(const QStringList& codes) {

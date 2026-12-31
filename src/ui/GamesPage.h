@@ -82,6 +82,7 @@ private slots:
     void onBatchCompressClicked();
     void onBatchDecompressClicked();
     void onRemoveClicked();
+    void cancelPendingDeletes(const QStringList& codes);
 
 private:
     QStringList selectedCustomCodes() const;

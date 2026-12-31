@@ -110,14 +110,14 @@ public:
     int removeGames(const QStringList& codes);
 
     bool setSelected(const QString& code, bool selected, bool persist = true);
-    void saveSelectionState() const;
+    bool saveSelectionState() const;
 
     bool isPendingDelete(const QString& code) const;
     QStringList pendingDeleteCodes() const;
     QSet<QString> pendingDeleteCodeSet() const;
     bool pendingDeletePreviousSelection(const QString& code, bool fallback = true) const;
     void setPendingDelete(const QString& code, bool pending, bool prevSelected = true);
-    bool cancelPendingDelete(const QString& code);
+    bool cancelPendingDelete(const QString& code, bool forceSelected = false);
     bool clearPendingDeletes(const QStringList& codes);
     bool isPendingDeleteStateDamaged() const { return pendingDeletesStatus_.damaged; }
     bool isPendingDeleteStateBusy() const { return pendingDeletesStatus_.busy; }

@@ -51,6 +51,14 @@ struct StagedImportResult {
     bool ok() const { return failedCount == 0 && !stateUnavailable; }
 };
 
+struct SyncApproval {
+    explicit SyncApproval(const games::GameLibrary& library);
+    bool matches(const games::GameLibrary& library) const;
+private:
+    QSet<QString> pending, tombstones;
+    QHash<QString, bool> selection;
+};
+
 struct SyncConsoleResult {
     bool syncSucceeded = false;
     bool removalVerified = false;

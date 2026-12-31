@@ -1821,6 +1821,74 @@ private slots:
         }
     }
 
+    void cancellationSurvivesSelectionAndPendingWriteFailures() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        GameLibrary lib(LibraryRole::PcLibrary, tmp.path());
+        const auto code = lib.createCustomApp("Cancel", "/bin/test").code;
+        QCOMPARE(lib.deleteGames({code}, {code}).markedPending, QStringList{code});
+        struct Guard { ~Guard() { DeletionStateStore::setWriteHookForTesting({}); } } guard;
+        for (const auto& blocked : {DeletionStateStore::selectionFilePath(tmp.path()),
+                                    DeletionStateStore::pendingDeletesFilePath(tmp.path())}) {
+            DeletionStateStore::setWriteHookForTesting([&](const QString& path) { return path != blocked; });
+            QVERIFY(!lib.cancelPendingDelete(code));
+            if (blocked.endsWith(".selection.json")) QVERIFY(!lib.saveSelectionState());
+            DeletionStateStore::setWriteHookForTesting({});
+            lib.reload();
+            QVERIFY(lib.isPendingDelete(code));
+            QVERIFY(lib.pendingDeletePreviousSelection(code));
+            QVERIFY(!lib.findByCode(code)->selected);
+        }
+        QVERIFY(lib.cancelPendingDelete(code));
+        lib.reload();
+        QVERIFY(lib.findByCode(code)->selected);
+        QVERIFY(!computeConsoleRemovalCodes(lib.games(), lib.pendingDeleteCodeSet(),
+                                            lib.tombstonedCodes()).contains(code));
+    }
+
+    void checkingPendingGameRequiresDurableSelection() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        GameLibrary lib(LibraryRole::PcLibrary, tmp.path());
+        const auto code = lib.createCustomApp("Check", "/bin/test").code;
+        QVERIFY(lib.setSelected(code, false));
+        QCOMPARE(lib.deleteGames({code}, {code}).markedPending, QStringList{code});
+        struct Guard { ~Guard() { DeletionStateStore::setWriteHookForTesting({}); } } guard;
+        DeletionStateStore::setWriteHookForTesting([](const QString& path) {
+            return !path.endsWith(".selection.json");
+        });
+        QVERIFY(!lib.cancelPendingDelete(code, true));
+        QVERIFY(lib.isPendingDelete(code));
+        DeletionStateStore::setWriteHookForTesting({});
+        QVERIFY(lib.cancelPendingDelete(code, true));
+        lib.reload();
+        QVERIFY(!lib.isPendingDelete(code));
+        QVERIFY(lib.findByCode(code)->selected);
+    }
+
+    void syncApprovalRejectsAdditionalRemovals() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        GameLibrary ui(LibraryRole::PcLibrary, tmp.path());
+        const auto code = ui.createCustomApp("One", "/bin/one").code;
+        const SyncApproval approved(ui);
+        GameLibrary other(LibraryRole::PcLibrary, tmp.path());
+        other.reload();
+        QVERIFY(approved.matches(other));
+        const auto added = other.createCustomApp("Two", "/bin/two").code;
+        QVERIFY(approved.matches(other)); // pre-sync import
+        QVERIFY(other.setSelected(added, false));
+        QVERIFY(!approved.matches(other));
+        QVERIFY(other.setSelected(added, true));
+        QVERIFY(other.setSelected(code, false));
+        ui.reload();
+        QVERIFY(!approved.matches(ui));
+        QVERIFY(other.setSelected(code, true));
+        QVERIFY(DeletionStateStore::mutateTombstones(tmp.path(), {"CLV-U-GONE"}, {}, nullptr, nullptr));
+        ui.reload();
+        QVERIFY(!approved.matches(ui));
+    }
+
     void incompleteReplacementPreservesGame_data() {
         QTest::addColumn<QByteArray>("desktop");
         QTest::addColumn<bool>("restore");

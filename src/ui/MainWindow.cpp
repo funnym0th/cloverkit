@@ -2112,6 +2112,12 @@ void MainWindow::onSyncGamesClicked() {
         return;
     }
 
+    if (!library_->saveSelectionState()) {
+        QMessageBox::warning(this, QStringLiteral("Synchronization Stopped"),
+            QStringLiteral("Could not save the selection. Check library permissions and retry."));
+        return;
+    }
+    const tasks::SyncApproval approved(*library_);
     int origCount = 0;
     int customCount = 0;
     int uncheckedOnConsoleCount = 0;
@@ -2177,7 +2183,11 @@ void MainWindow::onSyncGamesClicked() {
     opts.customFolders.load(
         games::FolderStructure::pathForLibrary(library_->libraryDir(), consoleType));
 
-    library_->saveSelectionState();
+    if (!approved.matches(*library_)) {
+        QMessageBox::warning(this, QStringLiteral("Synchronization Stopped"),
+            QStringLiteral("The confirmed selection changed. Check the library and retry."));
+        return;
+    }
     const QString libDir = library_->libraryDir();
     const QStringList pendingDeletes = library_->pendingDeleteCodes();
     const bool canAutoImport = games::canRunAutomaticImport(
@@ -2187,7 +2197,7 @@ void MainWindow::onSyncGamesClicked() {
     const QSet<QString> skipCodes = games::computeAutoImportSkipCodes(
         library_->tombstonedCodes(), library_->pendingDeleteCodeSet());
 
-    runAsyncTask(QStringLiteral("Synchronizing games..."), [this, confirmation, opts, libDir, consoleType, pendingDeletes, canAutoImport, skipCodes](core::TaskContext& ctx) {
+    runAsyncTask(QStringLiteral("Synchronizing games..."), [this, confirmation, approved, opts, libDir, consoleType, pendingDeletes, canAutoImport, skipCodes](core::TaskContext& ctx) {
         if (!manager_->shell()->isOnline() || !confirmation.matches(manager_->info(), manager_->shell()->sessionId())) {
             ctx.log(QStringLiteral("Console connection changed. Please reconnect and retry."));
             return false;
@@ -2245,8 +2255,8 @@ void MainWindow::onSyncGamesClicked() {
                         : QStringLiteral("Library deletion state is unreadable; aborting sync."));
             return false;
         }
-        if (syncLib.pendingDeleteCodeSet() != QSet<QString>(pendingDeletes.begin(), pendingDeletes.end())) {
-            ctx.log(QStringLiteral("Pending deletions changed. Reload the library and retry synchronization."));
+        if (!approved.matches(syncLib)) {
+            ctx.log(QStringLiteral("Selection or deletion state changed. Reload the library and retry synchronization."));
             return false;
         }
         for (const QString& code : pendingDeletes) {

@@ -22,6 +22,25 @@
 
 namespace hakchi::tasks {
 
+SyncApproval::SyncApproval(const games::GameLibrary& library)
+    : pending(library.pendingDeleteCodeSet()), tombstones(library.tombstonedCodes()) {
+    for (const auto& game : library.games()) {
+        if (!game.isOriginal) selection.insert(game.code, game.selected);
+    }
+}
+
+bool SyncApproval::matches(const games::GameLibrary& library) const {
+    if (pending != library.pendingDeleteCodeSet() || tombstones != library.tombstonedCodes()) return false;
+    qsizetype found = 0;
+    for (const auto& game : library.games()) {
+        if (game.isOriginal) continue;
+        // The pre-sync import can add games, but must never introduce a removal.
+        if (selection.value(game.code, true) != game.selected) return false;
+        if (selection.contains(game.code)) ++found;
+    }
+    return found == selection.size();
+}
+
 bool SyncFileInfo::matches(const SyncFileInfo& other) const {
     return relativePath == other.relativePath
         && fileSize == other.fileSize
