@@ -1,3 +1,4 @@
+#include "games/DefaultCover.h"
 #include "tasks/UsbLayout.h"
 #include "tasks/UsbVolume.h"
 #include "ui/UsbDriveDialog.h"
@@ -1318,19 +1319,10 @@ void UsbDriveDialog::loadInspector(const QString& folderName, const games::GameE
     updateCommandLineVisibility();
     updateCompatibilityBanner(entry, entry->desktop.exec);
 
-    if (!entry->coverPath.isEmpty()) {
-        QPixmap pm(entry->coverPath);
-        if (!pm.isNull()) {
-            coverPreview_->setPixmap(
-                pm.scaled(coverPreview_->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
-        } else {
-            coverPreview_->setPixmap(QPixmap());
-            coverPreview_->setText(QStringLiteral("No box art"));
-        }
-    } else {
-        coverPreview_->setPixmap(QPixmap());
-        coverPreview_->setText(QStringLiteral("No box art"));
-    }
+    QPixmap cover;
+    if (!entry->coverPath.isEmpty()) cover.load(entry->coverPath);
+    if (cover.isNull()) cover.loadFromData(games::defaultCover(*entry).mainPng, "PNG");
+    coverPreview_->setPixmap(cover.scaled(coverPreview_->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
     clearCoverBtn_->setEnabled(!entry->coverPath.isEmpty());
 }
 

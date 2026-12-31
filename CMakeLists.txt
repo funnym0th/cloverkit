@@ -29,6 +29,9 @@ add_library(hakchi_core STATIC
     src/core/HakchiManager.cpp
     src/core/TaskRunner.h
     src/core/TaskRunner.cpp
+    src/default_covers.qrc
+    src/games/DefaultCover.h
+    src/games/DefaultCover.cpp
     src/games/DesktopFile.h
     src/games/DesktopFile.cpp
     src/games/DeletionState.h

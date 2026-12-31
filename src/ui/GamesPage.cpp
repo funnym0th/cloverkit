@@ -1,3 +1,4 @@
+#include "games/DefaultCover.h"
 #include "ui/GamesPage.h"
 #include "games/CoreRegistry.h"
 #include "games/RomPatcher.h"
@@ -1272,18 +1273,10 @@ void GamesPage::loadInspector(const games::GameEntry* entry) {
     populateInspectorCoreCombo(entry, entry->desktop.exec);
     updateCommandLineVisibility();
 
-    if (!entry->coverPath.isEmpty()) {
-        QPixmap pm(entry->coverPath);
-        if (!pm.isNull()) {
-            coverPreview_->setPixmap(pm.scaled(coverPreview_->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
-        } else {
-            coverPreview_->setPixmap(QPixmap());
-            coverPreview_->setText(QStringLiteral("No box art"));
-        }
-    } else {
-        coverPreview_->setPixmap(QPixmap());
-        coverPreview_->setText(QStringLiteral("No box art"));
-    }
+    QPixmap cover;
+    if (!entry->coverPath.isEmpty()) cover.load(entry->coverPath);
+    if (cover.isNull()) cover.loadFromData(games::defaultCover(*entry).mainPng, "PNG");
+    coverPreview_->setPixmap(cover.scaled(coverPreview_->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
 
     updateCompatibilityBanner(entry, entry->desktop.exec);
 }

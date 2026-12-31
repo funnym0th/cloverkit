@@ -1,0 +1,14 @@
+<RCC>
+    <qresource prefix="/default_covers">
+        <file alias="blank_app.png">../data/default_covers/blank_app.png</file>
+        <file alias="blank_fds.png">../data/default_covers/blank_fds.png</file>
+        <file alias="blank_gb.png">../data/default_covers/blank_gb.png</file>
+        <file alias="blank_gba.png">../data/default_covers/blank_gba.png</file>
+        <file alias="blank_gbc.png">../data/default_covers/blank_gbc.png</file>
+        <file alias="blank_jp.png">../data/default_covers/blank_jp.png</file>
+        <file alias="blank_n64.png">../data/default_covers/blank_n64.png</file>
+        <file alias="blank_nes.png">../data/default_covers/blank_nes.png</file>
+        <file alias="blank_snes-eu-jp.png">../data/default_covers/blank_snes-eu-jp.png</file>
+        <file alias="blank_snes-us.png">../data/default_covers/blank_snes-us.png</file>
+    </qresource>
+</RCC>
