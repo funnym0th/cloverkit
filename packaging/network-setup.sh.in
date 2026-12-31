@@ -1,0 +1,66 @@
+# Embedded by CMake. Do not read rule contents from a user-writable location.
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 022
+nm=/etc/NetworkManager/conf.d/90-cloverkit.conf
+rule=/etc/udev/rules.d/70-cloverkit-console-net.rules
+die() { echo "$*" >&2; exit 1; }
+check() {
+    if [ -L "$1" ] || { [ -e "$1" ] && { [ ! -f "$1" ] || ! printf '%s' "$2" | cmp -s - "$1"; }; }; then
+        die "Refusing to change a custom file at $1"
+    fi
+}
+nm_data='@NETWORK_CONFIG@'
+rule_data='@NETWORK_RULE@'
+# Serialize setup from multiple application instances.
+exec 9>/run/cloverkit-network-setup.lock
+flock -n 9 || die "Another network setup is running."
+check "$nm" "$nm_data"
+check "$rule" "$rule_data"
+reload_nm() { nmcli general reload conf; }
+reload_udev() { udevadm control --reload-rules; }
+
+# Publish each complete file without overwriting a concurrent installation.
+publish() {
+    tmp=$(mktemp "$1.XXXXXX")
+    printf '%s' "$2" > "$tmp"
+    chmod 644 "$tmp"
+    ln -T "$tmp" "$1"
+    rm "$tmp"
+    tmp=
+}
+tmp=
+had_nm=no
+had_rule=no
+if [ -f "$nm" ]; then had_nm=yes; fi
+if [ -f "$rule" ]; then had_rule=yes; fi
+rollback() {
+    trap - EXIT HUP INT TERM
+    set +e
+    if [ -n "$tmp" ]; then rm "$tmp"; fi
+    if [ "$had_rule" = no ] && [ -f "$rule" ]; then rm "$rule"; reload_udev; fi
+    if [ "$had_nm" = no ] && [ -f "$nm" ]; then rm "$nm"; reload_nm; fi
+    if [ "$had_nm" = yes ] && [ ! -f "$nm" ]; then publish "$nm" "$nm_data"; reload_nm; fi
+    if [ "$had_rule" = yes ] && [ ! -f "$rule" ]; then publish "$rule" "$rule_data"; reload_udev; fi
+    die "Network setup failed. Check NetworkManager and udev, then refresh."
+}
+trap rollback EXIT
+trap 'exit 1' HUP INT TERM
+case "$1" in
+    install)
+        mkdir -p "${nm%/*}" "${rule%/*}"
+        if [ "$had_nm" = no ]; then publish "$nm" "$nm_data"; fi
+        reload_nm
+        if [ "$had_rule" = no ]; then publish "$rule" "$rule_data"; fi
+        reload_udev
+        ;;
+    remove)
+        if [ "$had_rule" = yes ]; then rm "$rule"; fi
+        reload_udev
+        if [ "$had_nm" = yes ]; then rm "$nm"; fi
+        reload_nm
+        ;;
+    *) die "Invalid action" ;;
+esac
+trap - EXIT HUP INT TERM

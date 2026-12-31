@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(cloverkit VERSION 0.1.3 LANGUAGES CXX)
+project(cloverkit VERSION 0.1.5 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -29,6 +29,9 @@ add_library(hakchi_core STATIC
     src/core/HakchiManager.cpp
     src/core/TaskRunner.h
     src/core/TaskRunner.cpp
+    src/default_covers.qrc
+    src/games/DefaultCover.h
+    src/games/DefaultCover.cpp
     src/games/DesktopFile.h
     src/games/DesktopFile.cpp
     src/games/DeletionState.h
@@ -65,10 +68,13 @@ add_library(hakchi_core STATIC
     src/tasks/SaveTasks.cpp
     src/tasks/UsbVolume.cpp
     src/tasks/UsbVolume.h
+    src/tasks/UsbImport.cpp
+    src/tasks/UsbImport.h
     src/tasks/UsbLayout.cpp
     src/tasks/UsbLayout.h
     src/tasks/UsbExport.cpp
     src/tasks/UsbExport.h
+    src/tasks/UsbExportError_p.h
     src/tasks/SyncTasks.h
     src/tasks/SyncTasks.cpp
     src/fel/FelProtocol.h
@@ -97,6 +103,16 @@ target_link_libraries(hakchi_core PUBLIC
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(hakchi_core PRIVATE -Wall -Wextra)
 endif()
+
+# Use the same files for native packages and the portable troubleshooting dialog.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    packaging/90-cloverkit.conf udev/70-cloverkit-console-net.rules udev/99-hakchi.rules)
+file(READ packaging/90-cloverkit.conf NETWORK_CONFIG)
+file(READ udev/70-cloverkit-console-net.rules NETWORK_RULE)
+file(READ udev/99-hakchi.rules USB_RULE)
+configure_file(packaging/network-setup.sh.in network-setup.sh @ONLY)
+file(READ "${CMAKE_CURRENT_BINARY_DIR}/network-setup.sh" NETWORK_SETUP)
+configure_file(src/ui/LinuxRules.h.in LinuxRules.h @ONLY)
 
 # Native Linux Qt6 GUI application
 add_library(cloverkit_ui STATIC
@@ -128,6 +144,8 @@ add_library(cloverkit_ui STATIC
     src/ui/SettingsDialog.cpp
     src/ui/UsbDriveDialog.h
     src/ui/UsbDriveDialog.cpp
+    src/ui/ConsoleNetwork.h
+    src/ui/ConsoleNetwork.cpp
     src/ui/LinuxSetupDialog.h
     src/ui/LinuxSetupDialog.cpp
     src/ui/WaitingConsoleDialog.h
@@ -172,6 +190,10 @@ add_executable(test_games_sync
 target_link_libraries(test_games_sync PRIVATE hakchi_core Qt6::Test)
 add_test(NAME test_games_sync COMMAND test_games_sync)
 
+add_executable(test_usb_import tests/test_usb_import.cpp)
+target_link_libraries(test_usb_import PRIVATE hakchi_core Qt6::Test)
+add_test(NAME test_usb_import COMMAND test_usb_import)
+
 add_executable(test_usb_export tests/test_usb_export.cpp)
 target_link_libraries(test_usb_export PRIVATE hakchi_core Qt6::Test)
 add_test(NAME test_usb_export COMMAND test_usb_export)
@@ -180,6 +202,16 @@ add_executable(test_rom_archives tests/test_rom_archives.cpp)
 target_link_libraries(test_rom_archives PRIVATE hakchi_core Qt6::Test)
 add_test(NAME test_rom_archives COMMAND test_rom_archives)
 set_tests_properties(test_rom_archives PROPERTIES TIMEOUT 30)
+
+target_include_directories(cloverkit_ui PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME test_network_rules COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_network_rules.sh"
+    "${CMAKE_CURRENT_BINARY_DIR}/network-setup.sh" "${CMAKE_CURRENT_SOURCE_DIR}")
+
+add_executable(test_console_network tests/test_console_network.cpp)
+target_include_directories(test_console_network PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(test_console_network PRIVATE cloverkit_ui Qt6::Test)
+add_test(NAME test_console_network COMMAND test_console_network)
+set_tests_properties(test_console_network PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 45)
 
 add_executable(test_target_console tests/test_target_console.cpp)
 target_link_libraries(test_target_console PRIVATE cloverkit_ui Qt6::Test)
@@ -204,6 +236,16 @@ install(FILES udev/99-hakchi.rules DESTINATION ${CMAKE_INSTALL_DATADIR}/cloverki
 option(CLOVERKIT_INSTALL_UDEV_RULES "Install udev rules to <prefix>/lib/udev/rules.d" ON)
 if(CLOVERKIT_INSTALL_UDEV_RULES)
     install(FILES udev/99-hakchi.rules DESTINATION lib/udev/rules.d)
+    # Only /usr is a shared vendor search prefix for both services.
+    string(CONFIGURE [[
+        if(CMAKE_INSTALL_PREFIX STREQUAL "/usr")
+            file(INSTALL DESTINATION "${CMAKE_INSTALL_PREFIX}/lib/udev/rules.d" TYPE FILE
+                FILES "@CMAKE_CURRENT_SOURCE_DIR@/udev/70-cloverkit-console-net.rules")
+            file(INSTALL DESTINATION "${CMAKE_INSTALL_PREFIX}/lib/NetworkManager/conf.d" TYPE FILE
+                FILES "@CMAKE_CURRENT_SOURCE_DIR@/packaging/90-cloverkit.conf")
+        endif()
+    ]] network_install @ONLY)
+    install(CODE "${network_install}")
 endif()
 install(FILES
     data/fes1.bin
@@ -240,6 +282,8 @@ set(CPACK_RPM_PACKAGE_RECOMMENDS "p7zip-plugins")
 set(CPACK_RPM_POST_INSTALL_SCRIPT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/packaging/postinst")
 set(CPACK_RPM_POST_UNINSTALL_SCRIPT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/packaging/postrm")
 set(CPACK_RPM_EXCLUDE_FROM_AUTO_FILELIST_ADDITION
+    /usr/lib/NetworkManager
+    /usr/lib/NetworkManager/conf.d
     /usr/lib/udev
     /usr/lib/udev/rules.d
     /usr/share/applications

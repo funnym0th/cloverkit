@@ -1,0 +1,1 @@
+SUBSYSTEM=="net", ACTION=="add", SUBSYSTEMS=="usb", ATTRS{manufacturer}=="hakchi", ATTRS{product}=="classic", ENV{IFINDEX}=="?*", NAME="hakchi$env{IFINDEX}"

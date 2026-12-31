@@ -156,6 +156,9 @@ public:
     static bool publishRestoreAlreadyLocked(const QString& libraryDir, const QString& code,
                                             const QString& stage, const FreshDeletionSnapshot& state,
                                             QString& retired, QString& cleanupJournal, QString& error);
+    // Explicit USB restore keeps the existing PC files, including local edits.
+    static bool restoreExistingAlreadyLocked(const QString& libraryDir, const QString& code,
+                                             const FreshDeletionSnapshot& state);
     static QStringList retireGames(const QString& libraryDir, const QStringList& codes,
                                    bool pendingOnly, StateFileStatus& status);
     static void reconcileExisting(const QString& libraryDir, const QSet<QString>& candidates,

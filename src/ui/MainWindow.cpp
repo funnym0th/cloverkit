@@ -9,11 +9,13 @@
 #include "tasks/ModTasks.h"
 #include "tasks/SyncTasks.h"
 #include "tasks/UsbExport.h"
+#include "tasks/UsbImport.h"
 #include "ui/AboutDialog.h"
 #include "ui/ControllerBridgeDialog.h"
 #include "ui/DesktopNotify.h"
 #include "ui/FolderManagerDialog.h"
 #include "ui/LinuxSetupDialog.h"
+#include "ui/ConsoleNetwork.h"
 #include "ui/ModHubDialog.h"
 #include "ui/SaveStateDialog.h"
 #include "ui/ScreenshotDialog.h"
@@ -133,6 +135,13 @@ MainWindow::MainWindow(QWidget* parent)
     }
 }
 
+void MainWindow::startMonitoring() {
+    auto& usb = network::ConsoleNetwork::instance();
+    connect(&usb, &network::ConsoleNetwork::logMessage, this, &MainWindow::onLogMessage, Qt::UniqueConnection);
+    usb.start();
+    manager_->startMonitoring();
+}
+
 MainWindow::~MainWindow() {
     if (taskRunner_) {
         taskRunner_->disconnect(this);
@@ -162,6 +171,10 @@ void MainWindow::setupActions() {
                                    QStringLiteral("S&ynchronize"), this);
     syncGamesAction_->setToolTip(QStringLiteral("Synchronize games to console"));
     connect(syncGamesAction_, &QAction::triggered, this, &MainWindow::onSyncGamesClicked);
+
+    importUsbGamesAction_ = new QAction(QIcon::fromTheme(QStringLiteral("document-import")),
+                                        QStringLiteral("&Import Games from USB..."), this);
+    connect(importUsbGamesAction_, &QAction::triggered, this, &MainWindow::onImportUsbGamesClicked);
 
     exportGamesAction_ = new QAction(QIcon::fromTheme(QStringLiteral("document-export-symbolic"),
                                                       QIcon::fromTheme(QStringLiteral("document-export"))),
@@ -379,6 +392,7 @@ void MainWindow::setupMenus() {
     fileMenu->addAction(addGamesAction_);
     fileMenu->addAction(addCustomAppAction_);
     fileMenu->addAction(syncGamesAction_);
+    fileMenu->addAction(importUsbGamesAction_);
     fileMenu->addAction(exportGamesAction_);
     fileMenu->addSeparator();
     fileMenu->addAction(quitAction_);
@@ -865,6 +879,7 @@ void MainWindow::updateActionStates() {
 
     // Tier 1: Always enabled when idle (offline / FEL-capable / local tools)
     addGamesAction_->setEnabled(!busy);
+    importUsbGamesAction_->setEnabled(!busy);
     exportGamesAction_->setEnabled(!busy);
     addCustomAppAction_->setEnabled(!busy);
     fetchMissingArtAction_->setEnabled(!busy);
@@ -2326,6 +2341,47 @@ void MainWindow::onSyncGamesClicked() {
     },
     TaskCancelPolicy::FileOperation,
     QStringLiteral("Stopping synchronization now may leave the console's game list or menus partially updated until you synchronize again."));
+}
+
+void MainWindow::onImportUsbGamesClicked() {
+    if (taskRunner_->isRunning() || !ensureTargetConsoleSelected(QStringLiteral("importing USB games"))) return;
+    const auto target = library_->consoleType();
+    const auto libDir = library_->libraryDir();
+    const auto taskId = taskRunner_->currentTaskId();
+    const auto current = [&] {
+        return !taskRunner_->isRunning() && taskRunner_->currentTaskId() == taskId
+            && target == library_->consoleType() && libDir == library_->libraryDir();
+    };
+    const auto root = QFileDialog::getExistingDirectory(
+        this, QStringLiteral("Select USB Drive Root Folder"), QDir::homePath());
+    if (root.isEmpty() || !current()) return;
+
+    QMessageBox confirm(QMessageBox::Question, QStringLiteral("Import Games from USB"),
+        QStringLiteral("Import custom games for %1 from %2?").arg(core::consoleTypeDisplayName(target), root),
+        QMessageBox::Yes | QMessageBox::Cancel, this);
+    confirm.setTextFormat(Qt::PlainText);
+    confirm.setInformativeText(QStringLiteral(
+        "Only import games from a trusted drive. Existing PC copies will be kept. "
+        "Matching deleted games will be restored and selected. The drive will stay unchanged."));
+    confirm.setDefaultButton(QMessageBox::Cancel);
+    if (confirm.exec() != QMessageBox::Yes || !current()) return;
+
+    runAsyncTask(QStringLiteral("Importing USB games..."), [this, root, target, libDir](core::TaskContext& ctx) {
+        const auto result = tasks::importUsbGames(root, target, libDir, ctx);
+        QMetaObject::invokeMethod(this, [this, libDir, result] {
+            if (library_->libraryDir() == libDir && (!result.added.isEmpty() || !result.restored.isEmpty()))
+                library_->reload();
+            if (closingAfterCancel_ || result.cancelled) return;
+            if (!result.failed.isEmpty()) {
+                QMessageBox::warning(this, QStringLiteral("USB Import Issues"),
+                    result.summary() + QStringLiteral("\nSee the Activity Log for details."));
+            } else if (result.added.isEmpty() && result.restored.isEmpty()) {
+                QMessageBox::information(this, QStringLiteral("No New USB Games"), result.summary());
+            }
+        }, Qt::QueuedConnection);
+        return result.ok();
+    }, TaskCancelPolicy::FileOperation,
+    QStringLiteral("Games already imported will remain in the PC library. The drive will stay unchanged."));
 }
 
 void MainWindow::onExportGamesClicked() {

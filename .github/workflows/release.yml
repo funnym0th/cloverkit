@@ -59,7 +59,7 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends curl libxcb-cursor0 qt6-wayland
           DESTDIR="$PWD/AppDir" cmake --install build --prefix /usr
-          rm -rf AppDir/usr/lib/udev
+          rm -rf AppDir/usr/lib/udev AppDir/usr/lib/NetworkManager
           curl -fSL -o linuxdeploy-x86_64.AppImage \
             https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
           curl -fSL -o linuxdeploy-plugin-qt-x86_64.AppImage \

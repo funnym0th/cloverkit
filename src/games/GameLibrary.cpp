@@ -1,6 +1,7 @@
 #include "games/GameLibrary.h"
 #include "games/CartDatabase.h"
 #include "games/CoreRegistry.h"
+#include "games/DefaultCover.h"
 #include "games/RomPatcher.h"
 
 #include <QCoreApplication>
@@ -506,8 +507,16 @@ void GameLibrary::reloadInternal(bool reconcileTombstones) {
                 entry.desktop.code = code;
             }
             QString cover = QDir(dirPath).filePath(code + QStringLiteral(".png"));
-            if (QFile::exists(cover)) {
-                entry.coverPath = cover;
+            const QFileInfo info(cover);
+            if (info.isFile()) {
+                // USB and console imports can bring the exported placeholder back.
+                // Keep the file intact but leave the game eligible for Fetch Missing Art.
+                const auto placeholder = defaultCover(entry).mainPng;
+                QFile file(cover);
+                if (placeholder.isEmpty() || info.size() != placeholder.size() ||
+                    !file.open(QIODevice::ReadOnly) || file.read(placeholder.size() + 1) != placeholder) {
+                    entry.coverPath = cover;
+                }
             }
             entry.totalSize = directorySize(dirPath);
             games_.push_back(std::move(entry));
@@ -1154,6 +1163,11 @@ GameEntry GameLibrary::importRom(const QString& romFilePath,
     } else {
         df.code = code;
         df.name = cleanGameTitleFromFilename(romFilePath);
+        const QString originalName = QFileInfo(romFilePath).completeBaseName();
+        if ((isSnesRom || isNesRom) && (originalName.contains("(J)") || originalName.contains("(Japan)")))
+            df.coverRegion = "J";
+        else if (isSnesRom && (originalName.contains("(E)") || originalName.contains("(Europe)")))
+            df.coverRegion = "E";
         df.sortName = df.name.toLower();
         df.exec = execLine;
         df.profilePath = QStringLiteral("/var/saves");

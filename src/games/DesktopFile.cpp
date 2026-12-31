@@ -55,6 +55,8 @@ DesktopFile DesktopFile::parse(const QString& text) {
 
         if (key == QStringLiteral("exec")) {
             df.exec = val;
+        } else if (key == QStringLiteral("x-cloverkit-coverregion")) {
+            if (val == "J" || val == "E") df.coverRegion = val;
         } else if (key == QStringLiteral("ceprefix")) {
             df.cePrefix = val;
         } else if (key == QStringLiteral("path")) {
@@ -121,6 +123,7 @@ QString DesktopFile::serialize(bool snesExtraFields, bool omitProfilePathCode) c
     out += QStringLiteral("Exec=%1\n").arg(exec);
     out += QStringLiteral("Path=%1%2\n").arg(profilePath, omitProfilePathCode ? QString() : (QLatin1Char('/') + code));
     out += QStringLiteral("Name=%1\n").arg(name.isEmpty() ? code : name);
+    if (!coverRegion.isEmpty()) out += QStringLiteral("X-CloverKit-CoverRegion=%1\n").arg(coverRegion);
     out += QStringLiteral("CePrefix=%1\n").arg(cePrefix);
     out += QStringLiteral("Icon=%1/%2/%3\n").arg(iconPath, code, iconFilename);
     out += QStringLiteral("\n");

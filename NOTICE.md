@@ -12,6 +12,7 @@ CloverKit is an independent native Linux (C++20 / Qt 6) desktop manager compatib
   - Bundled GPLv3 data, scripts, and assets derived from Hakchi2-CE:
     - `data/desktop_entries/` (NES/Famicom/SNES/Super Famicom Mini `.desktop` metadata entries)
     - `data/snescarts.xml`, `data/nescarts.xml`, `data/GameGenieDB.xml`
+    - `data/default_covers/` (unmodified cartridge and app placeholders from [Hakchi2 CE images](https://github.com/TeamShinkansen/Hakchi2-CE/tree/4fb3092c29cd39a85504bd75889ffb18e749a704/hakchi_gui/images))
     - `data/folder_images/` (stock folder icon graphics)
     - `data/patches/` (`.ips` ROM compatibility patches)
     - `data/fes1.bin`, `data/splash.gz`

@@ -27,6 +27,7 @@ struct DesktopFile {
     QString publisher = QStringLiteral("UNKNOWN");
     QString copyright;
 
+    QString coverRegion; // Original filename hint, retained after title cleanup and ROM conversion
     QString regionTag;
     QString genre;
     QString index;
